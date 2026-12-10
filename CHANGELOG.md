@@ -15,7 +15,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - Conformance testing with `bind json` and `bind cli` (protocols `meta-decision/v1` and `meta-machine/v1`). Test vectors and traces are synthesized from the verified model, run in parallel, and failing traces are shrunk against the real implementation.
 - `layers`, `files … must have acyclic imports` (shortest cycle reported), and `json` assertions on structured files.
 - `include` for sharing types, functions and laws between specs.
-- `meta compile --emit tla|smt2|agent-prompt`. Markdown output renders machines as Mermaid diagrams and decision tables as truth tables.
+- `meta compile --emit tla|smt2|agent-prompt`. The TLA+ module states laws as `ASSUME`s and machines as `Init`/`Next`/`Spec`; the SMT-LIB file restates laws, tables and inductive invariant preservation. Both translate `match`, and leave out (with a comment) anything they cannot encode exactly, including everything that depends on it. Markdown output renders machines as Mermaid diagrams and decision tables as truth tables.
 - `meta lsp`, a built-in language server; `--format sarif`.
 - The `examples/escrow` showcase.
 

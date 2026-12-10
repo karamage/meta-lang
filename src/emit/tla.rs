@@ -5,9 +5,9 @@
 //! operator per invariant. Untranslatable definitions are left out with a
 //! comment rather than approximated.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::{sanitize_ident, REPO_URL};
+use super::{collect_calls, definition_order, sanitize_ident, REPO_URL};
 use crate::ir::Gate;
 use crate::sema::eval::{explicit_int_bounds, sample_type_domain};
 use crate::sema::{SemanticModel, Ty, Val};
@@ -30,35 +30,52 @@ pub(super) fn tla(gate: &Gate, spec_rel: &str) -> String {
         out.push('\n');
     }
 
-    let base = Tla {
+    let mut base = Tla {
         model,
         prefix: String::new(),
         state: Vec::new(),
         post: false,
+        unavailable: BTreeMap::new(),
     };
-    for (name, sig) in &model.fns {
-        let params: Vec<&str> = sig.params.iter().map(|(n, _)| n.as_str()).collect();
-        match base.expr(&sig.body) {
-            Ok(body) => {
-                if calls(&sig.body, name) {
-                    let holes = vec!["_"; params.len()].join(", ");
-                    out.push_str(&format!("RECURSIVE {name}({holes})\n"));
-                }
-                out.push_str(&format!("{name}({}) == {body}\n", params.join(", ")));
-            }
-            Err(why) => out.push_str(&format!("\\* fn {name} not translated: {why}\n")),
-        }
-    }
-    for (_, dec) in &model.decisions {
-        match base.decision(dec) {
+    for name in definition_order(model) {
+        let def = if let Some(sig) = model.fns.get(&name) {
+            let params: Vec<&str> = sig.params.iter().map(|(n, _)| n.as_str()).collect();
+            base.expr(&sig.body).map(|body| {
+                let mut calls = BTreeSet::new();
+                collect_calls(&sig.body, &mut calls);
+                let rec = if calls.contains(&name) {
+                    format!("RECURSIVE {name}({})\n", vec!["_"; params.len()].join(", "))
+                } else {
+                    String::new()
+                };
+                format!("{rec}{name}({}) == {body}\n", params.join(", "))
+            })
+        } else if let Some((_, dec)) = model.decisions.iter().find(|(_, d)| d.name.name == name) {
+            base.decision(dec)
+        } else {
+            continue;
+        };
+        match def {
             Ok(def) => out.push_str(&def),
-            Err(why) => out.push_str(&format!(
-                "\\* decision {} not translated: {why}\n",
-                dec.name.name
-            )),
+            Err(why) => {
+                out.push_str(&format!("\\* `{name}` not translated: {why}\n"));
+                base.unavailable.insert(name, why);
+            }
         }
     }
     if !model.fns.is_empty() || !model.decisions.is_empty() {
+        out.push('\n');
+    }
+    // Laws are constant formulas: TLC evaluates every `ASSUME` before it
+    // explores any state, so a false law stops the run.
+    for (_, law) in &model.laws {
+        let name = &law.name.name;
+        match base.expr(&law.body) {
+            Ok(body) => out.push_str(&format!("{name} == {body}\nASSUME {name}\n")),
+            Err(why) => out.push_str(&format!("\\* law {name} not translated: {why}\n")),
+        }
+    }
+    if !model.laws.is_empty() {
         out.push('\n');
     }
 
@@ -73,6 +90,7 @@ pub(super) fn tla(gate: &Gate, spec_rel: &str) -> String {
             },
             state: vm.state_fields.iter().map(|(f, _)| f.clone()).collect(),
             post: false,
+            unavailable: base.unavailable.clone(),
         };
         out.push_str(&cx.machine(vm));
         out.push('\n');
@@ -84,28 +102,14 @@ pub(super) fn tla(gate: &Gate, spec_rel: &str) -> String {
     out
 }
 
-fn calls(e: &Expr, name: &str) -> bool {
-    match e {
-        Expr::Call { func, args, .. } => func.name == name || args.iter().any(|a| calls(a, name)),
-        Expr::Unary { expr, .. } => calls(expr, name),
-        Expr::Binary { lhs, rhs, .. } => calls(lhs, name) || calls(rhs, name),
-        Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-            ..
-        } => calls(cond, name) || calls(then_branch, name) || calls(else_branch, name),
-        Expr::LetIn { value, body, .. } => calls(value, name) || calls(body, name),
-        _ => false,
-    }
-}
-
 struct Tla<'a> {
     model: &'a SemanticModel,
     prefix: String,
     state: Vec<String>,
     /// Inside `ensure`: bare state names are primed, `old.x` is not.
     post: bool,
+    /// Definitions that could not be translated, with the reason.
+    unavailable: BTreeMap<String, String>,
 }
 
 impl Tla<'_> {
@@ -235,6 +239,7 @@ impl Tla<'_> {
             prefix: self.prefix.clone(),
             state: self.state.clone(),
             post: true,
+            unavailable: self.unavailable.clone(),
         }
     }
 
@@ -371,6 +376,9 @@ impl Tla<'_> {
             Expr::Int(n, _) => n.to_string(),
             Expr::Bool(b, _) => if *b { "TRUE" } else { "FALSE" }.into(),
             Expr::Str(s) => format!("{:?}", s.value),
+            Expr::Var(id) if id.name == "None" => {
+                return Err("`Option` values are not encoded".into())
+            }
             Expr::Var(id) => {
                 if self.model.variant_owner.contains_key(&id.name) {
                     format!("\"{}\"", id.name)
@@ -419,9 +427,7 @@ impl Tla<'_> {
                 let l = self.expr(lhs)?;
                 // `x in [a, b]` is set membership in TLA+.
                 let r = match (op, rhs.as_ref()) {
-                    (BinOp::In | BinOp::NotIn, Expr::List(xs, _)) => {
-                        format!("{{{}}}", self.list(xs)?)
-                    }
+                    (BinOp::In | BinOp::NotIn, rhs) => self.collection(rhs)?,
                     _ => self.expr(rhs)?,
                 };
                 let sym = match op {
@@ -492,6 +498,12 @@ impl Tla<'_> {
                     .collect::<Result<_, String>>()?;
                 format!("({q} {} : {})", bs.join(", "), self.expr(body)?)
             }
+            Expr::Call { func, .. } if self.unavailable.contains_key(&func.name) => {
+                return Err(format!(
+                    "uses `{}`, which was not translated ({})",
+                    func.name, self.unavailable[&func.name]
+                ))
+            }
             Expr::Call { func, args, .. } => {
                 let a: Vec<String> = args
                     .iter()
@@ -501,8 +513,8 @@ impl Tla<'_> {
                     ("abs", [x]) => format!("(IF {x} < 0 THEN -{x} ELSE {x})"),
                     ("min", [x, y]) => format!("(IF {x} <= {y} THEN {x} ELSE {y})"),
                     ("max", [x, y]) => format!("(IF {x} >= {y} THEN {x} ELSE {y})"),
-                    ("len", [x]) => format!("Len({x})"),
-                    ("contains", [xs, x]) => format!("({x} \\in {xs})"),
+                    ("len", [_]) if matches!(args[0], Expr::List(..)) => format!("Len({})", a[0]),
+                    ("contains", [_, x]) => format!("({x} \\in {})", self.collection(&args[0])?),
                     (name, _)
                         if self.model.fns.contains_key(name)
                             || self.model.decision_signature(name).is_some() =>
@@ -512,13 +524,59 @@ impl Tla<'_> {
                     (name, _) => return Err(format!("built-in `{name}` is not encoded")),
                 }
             }
-            Expr::Index { .. } | Expr::Match { .. } => {
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                // `CASE` picks any true guard, so each guard excludes the
+                // earlier arms to keep first-match semantics.
+                let v = "match_value";
+                let mut earlier: Vec<String> = Vec::new();
+                let mut cases = Vec::new();
+                let mut other = None;
+                for arm in arms {
+                    let body = self.expr(&arm.body)?;
+                    let g = self.pat(&arm.pat, v)?;
+                    if g == "TRUE" {
+                        other = Some(body);
+                        break;
+                    }
+                    let guard = earlier
+                        .iter()
+                        .map(|e| format!("~({e})"))
+                        .chain(std::iter::once(g.clone()))
+                        .collect::<Vec<_>>()
+                        .join(" /\\ ");
+                    cases.push(format!("{guard} -> {body}"));
+                    earlier.push(g);
+                }
+                let mut case = format!("CASE {}", cases.join(" [] "));
+                if let Some(o) = other {
+                    case = if cases.is_empty() {
+                        o
+                    } else {
+                        format!("{case} [] OTHER -> {o}")
+                    };
+                }
+                format!("(LET {v} == {} IN {case})", self.expr(scrutinee)?)
+            }
+            Expr::Index { .. } => {
                 return Err(format!(
                     "`{}` is not encoded",
                     crate::syntax::pretty::expr_top(e)
                 ))
             }
         })
+    }
+
+    /// A collection as a TLA+ set. Lists are written as the set of their
+    /// elements; anything that is not a literal is left out, because its
+    /// type (sequence or set) is not known here.
+    fn collection(&self, e: &Expr) -> Tr {
+        match e {
+            Expr::List(xs, _) | Expr::Set(xs, _) => Ok(format!("{{{}}}", self.list(xs)?)),
+            Expr::Range { .. } => self.expr(e),
+            _ => Err("membership in a non-literal collection is not encoded".into()),
+        }
     }
 
     fn list(&self, xs: &[Expr]) -> Tr {

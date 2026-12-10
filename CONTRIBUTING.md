@@ -32,6 +32,18 @@ Every change must pass `meta check`. That runs `cargo fmt --check`, `cargo clipp
 
 Layers only depend downwards, in the order listed under `layers` in [`gate.meta`](gate.meta), and the module graph has no cycles. The gate enforces both.
 
+## Validating the exporters
+
+`--emit tla` and `--emit smt2` are not exercised by the gate, because TLC and z3 are not dependencies. When you change `src/emit/`, run them by hand:
+
+```sh
+meta compile examples/escrow/escrow.meta --emit tla > escrow.tla
+printf 'SPECIFICATION Spec\nINVARIANTS TypeOK Conservation\n' > escrow.cfg
+java -cp tla2tools.jar tlc2.TLC escrow           # expect: No error has been found, 7 distinct states
+
+meta compile examples/escrow/escrow.meta --emit smt2 | z3 -in   # expect: unsat on every line
+```
+
 ## Adding a check kind
 
 1. Parse it in `src/syntax/parser/` and add it to the AST.

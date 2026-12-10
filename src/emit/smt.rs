@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::{collect_calls, definition_order};
 use crate::ir::Gate;
 use crate::sema::{SemanticModel, Ty};
 use crate::syntax::ast::*;
@@ -84,76 +85,6 @@ pub(super) fn smt2(gate: &Gate, spec_rel: &str) -> String {
 
 /// Functions and decision tables, callees first, so every `define-fun` only
 /// refers to names already defined.
-fn definition_order(model: &SemanticModel) -> Vec<String> {
-    let mut bodies: BTreeMap<String, Vec<&Expr>> = BTreeMap::new();
-    for (name, sig) in &model.fns {
-        bodies.insert(name.clone(), vec![&sig.body]);
-    }
-    for (_, d) in &model.decisions {
-        bodies.insert(
-            d.name.name.clone(),
-            d.rows.iter().map(|r| &r.output).collect(),
-        );
-    }
-    fn visit(
-        name: &str,
-        bodies: &BTreeMap<String, Vec<&Expr>>,
-        seen: &mut BTreeSet<String>,
-        out: &mut Vec<String>,
-    ) {
-        if !seen.insert(name.to_string()) {
-            return;
-        }
-        let mut calls = BTreeSet::new();
-        for e in bodies.get(name).into_iter().flatten() {
-            collect_calls(e, &mut calls);
-        }
-        for c in calls {
-            if bodies.contains_key(&c) {
-                visit(&c, bodies, seen, out);
-            }
-        }
-        out.push(name.to_string());
-    }
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for name in bodies.keys() {
-        visit(name, &bodies, &mut seen, &mut out);
-    }
-    out
-}
-
-fn collect_calls(e: &Expr, out: &mut BTreeSet<String>) {
-    match e {
-        Expr::Call { func, args, .. } => {
-            out.insert(func.name.clone());
-            args.iter().for_each(|a| collect_calls(a, out));
-        }
-        Expr::Unary { expr, .. } => collect_calls(expr, out),
-        Expr::Binary { lhs, rhs, .. } => {
-            collect_calls(lhs, out);
-            collect_calls(rhs, out);
-        }
-        Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            collect_calls(cond, out);
-            collect_calls(then_branch, out);
-            collect_calls(else_branch, out);
-        }
-        Expr::LetIn { value, body, .. } => {
-            collect_calls(value, out);
-            collect_calls(body, out);
-        }
-        Expr::Quantifier { body, .. } => collect_calls(body, out),
-        Expr::List(xs, _) | Expr::Set(xs, _) => xs.iter().for_each(|x| collect_calls(x, out)),
-        _ => {}
-    }
-}
-
 struct Smt<'a> {
     model: &'a SemanticModel,
     /// Variable renames in effect (state field -> `next_field`, binder -> var).
@@ -410,6 +341,35 @@ impl Smt<'_> {
         Ok(out)
     }
 
+    /// True when the arms end in `_` or name every variant of one enum.
+    fn match_is_exhaustive(&self, arms: &[MatchArm]) -> bool {
+        fn idents<'p>(p: &'p DecisionPat, out: &mut Vec<&'p str>) -> bool {
+            match p {
+                DecisionPat::Wildcard(_) => false,
+                DecisionPat::Ident(id) => {
+                    out.push(&id.name);
+                    true
+                }
+                DecisionPat::Or(alts, _) => alts.iter().all(|a| idents(a, out)),
+                _ => false,
+            }
+        }
+        if matches!(arms.last().map(|a| &a.pat), Some(DecisionPat::Wildcard(_))) {
+            return true;
+        }
+        let mut named = Vec::new();
+        if !arms.iter().all(|a| idents(&a.pat, &mut named)) {
+            return false;
+        }
+        let Some(owner) = named.first().and_then(|v| self.model.variant_owner.get(*v)) else {
+            return false;
+        };
+        self.model
+            .enums
+            .get(owner)
+            .is_some_and(|e| e.variants.iter().all(|v| named.contains(&v.as_str())))
+    }
+
     fn membership(&mut self, x: &str, set: &Expr) -> Tr {
         match set {
             Expr::Range {
@@ -438,6 +398,9 @@ impl Smt<'_> {
             Expr::Int(n, _) => int(*n),
             Expr::Bool(b, _) => b.to_string(),
             Expr::Str(s) => string(&s.value),
+            Expr::Var(id) if id.name == "None" => {
+                return Err("`Option` values are not encoded".into())
+            }
             Expr::Var(id) => self
                 .renames
                 .get(&id.name)
@@ -568,13 +531,28 @@ impl Smt<'_> {
                     _ => return Err(format!("built-in `{name}` is not encoded")),
                 }
             }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                if !self.match_is_exhaustive(arms) {
+                    return Err("a `match` without a final `_` arm that covers every variant is not encoded".into());
+                }
+                let v = "match_value";
+                let scrut = self.expr(scrutinee)?;
+                // The last arm is the fallback: the match was checked to be exhaustive.
+                let mut body = self.expr(&arms[arms.len() - 1].body)?;
+                for arm in arms[..arms.len() - 1].iter().rev() {
+                    let g = self.pat(&arm.pat, v)?;
+                    body = format!("(ite {g} {} {body})", self.expr(&arm.body)?);
+                }
+                format!("(let (({v} {scrut})) {body})")
+            }
             Expr::List(..)
             | Expr::Set(..)
             | Expr::Record { .. }
             | Expr::With { .. }
             | Expr::Index { .. }
-            | Expr::Range { .. }
-            | Expr::Match { .. } => {
+            | Expr::Range { .. } => {
                 return Err(format!(
                     "`{}` is not encoded",
                     crate::syntax::pretty::expr_top(e)

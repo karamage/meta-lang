@@ -10,8 +10,11 @@
 //! - `agent-prompt` (`prompt`): implementation contract prompt for AI coding agents
 //! - `github-actions` (`gha`): GitHub Actions CI workflow
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::ir::*;
-use crate::sema::Ty;
+use crate::sema::{SemanticModel, Ty};
+use crate::syntax::ast::{Expr, QuantDomain};
 use crate::syntax::pretty;
 
 mod smt;
@@ -526,5 +529,106 @@ fn sanitize_ident(s: &str) -> String {
         "Spec".into()
     } else {
         out
+    }
+}
+
+/// Every `fn` and decision table, callees before callers, so each
+/// definition only refers to ones already emitted.
+pub(super) fn definition_order(model: &SemanticModel) -> Vec<String> {
+    let mut bodies: BTreeMap<String, Vec<&Expr>> = BTreeMap::new();
+    for (name, sig) in &model.fns {
+        bodies.insert(name.clone(), vec![&sig.body]);
+    }
+    for (_, d) in &model.decisions {
+        bodies.insert(
+            d.name.name.clone(),
+            d.rows.iter().map(|r| &r.output).collect(),
+        );
+    }
+    fn visit(
+        name: &str,
+        bodies: &BTreeMap<String, Vec<&Expr>>,
+        seen: &mut BTreeSet<String>,
+        out: &mut Vec<String>,
+    ) {
+        if !seen.insert(name.to_string()) {
+            return;
+        }
+        let mut calls = BTreeSet::new();
+        for e in bodies.get(name).into_iter().flatten() {
+            collect_calls(e, &mut calls);
+        }
+        for c in calls {
+            if bodies.contains_key(&c) {
+                visit(&c, bodies, seen, out);
+            }
+        }
+        out.push(name.to_string());
+    }
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for name in bodies.keys() {
+        visit(name, &bodies, &mut seen, &mut out);
+    }
+    out
+}
+
+pub(super) fn collect_calls(e: &Expr, out: &mut BTreeSet<String>) {
+    let mut go = |x: &Expr| collect_calls(x, out);
+    match e {
+        Expr::Call { func, args, .. } => {
+            args.iter().for_each(&mut go);
+            out.insert(func.name.clone());
+        }
+        Expr::Unary { expr, .. } => go(expr),
+        Expr::Field { base, .. } => go(base),
+        Expr::Binary { lhs, rhs, .. }
+        | Expr::Index {
+            base: lhs,
+            index: rhs,
+            ..
+        } => {
+            go(lhs);
+            go(rhs);
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            go(cond);
+            go(then_branch);
+            go(else_branch);
+        }
+        Expr::LetIn { value, body, .. } => {
+            go(value);
+            go(body);
+        }
+        Expr::Quantifier { bindings, body, .. } => {
+            for b in bindings {
+                if let QuantDomain::Expr(d) = &b.domain {
+                    go(d);
+                }
+            }
+            go(body);
+        }
+        Expr::Range { lo, hi, .. } => {
+            go(lo);
+            go(hi);
+        }
+        Expr::List(xs, _) | Expr::Set(xs, _) => xs.iter().for_each(go),
+        Expr::Record { fields, .. } => fields.iter().for_each(|(_, v)| go(v)),
+        Expr::With { base, updates, .. } => {
+            go(base);
+            updates.iter().for_each(|(_, v)| go(v));
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            go(scrutinee);
+            arms.iter().for_each(|a| go(&a.body));
+        }
+        Expr::Int(..) | Expr::Bool(..) | Expr::Str(_) | Expr::Var(_) => {}
     }
 }

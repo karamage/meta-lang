@@ -345,7 +345,7 @@ step 3: the implementation accepted `release()` although `require status == Fund
 | Law | `proved exhaustively` or `holds on N boundary-partitioned instances` | every quantified domain was enumerated |
 | Machine properties | `proved over the full state space` or `checked (bounded: …)` | the search finished below `depth`/`max_states` with every action input enumerated |
 
-For unbounded proofs, `meta compile --emit smt2` restates laws, decision tables and inductive invariant preservation for every action as SMT-LIB 2 for z3 or cvc5, and `--emit tla` produces a TLA+ module (`TypeOK`, `Init`, `Next`, `Spec`, one operator per invariant) for TLC or Apalache. Constructs the exporters do not cover are left out with a comment, never approximated.
+For unbounded proofs, `meta compile --emit smt2` restates laws, decision tables and inductive invariant preservation for every action as SMT-LIB 2 for z3 or cvc5, and `--emit tla` produces a TLA+ module (`TypeOK`, `Init`, `Next`, `Spec`, one operator per invariant, and every law as an `ASSUME`) for TLC or Apalache. Both exporters are checked against the real tools: TLC explores the same 7 states for `examples/escrow` that `meta verify` does, and z3 proves every obligation `unsat`. Constructs the exporters do not cover are left out with a comment, never approximated.
 
 ## Values and `let`
 

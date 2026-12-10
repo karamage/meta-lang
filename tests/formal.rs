@@ -282,6 +282,7 @@ fn compile_emits_tla_smt2_markdown_and_agent_prompt() {
     let t = tla.stdout();
     assert!(t.contains("---- MODULE"), "{t}");
     assert!(t.contains("Conservation =="), "{t}");
+    assert!(t.contains("ASSUME FeeNeverExceedsAmount"), "{t}");
 
     let smt = r.meta(&["compile", "escrow.meta", "--emit", "smt2"]);
     assert_eq!(smt.code(), 0, "{}", smt.all());
@@ -299,31 +300,51 @@ fn compile_emits_tla_smt2_markdown_and_agent_prompt() {
 }
 
 #[test]
-fn smt_export_skips_what_it_cannot_encode_instead_of_assuming_it() {
+fn exporters_translate_match_and_skip_what_they_cannot_encode() {
     let r = Repo::new();
     r.write(
         "gate.meta",
-        r#"spec s {
+        r#"type Tier = Free | Pro | Team
+fn price(t: Tier, n: Int) -> Int = match t { Free => 0, Pro => 12 * n, Team => 10 * n }
+fn bonus(o: Option<Int>) -> Int = unwrap_or(o, 0)
+spec s {
+  law Monotone { forall t in Tier, a in 1..=5, b in 1..=5: a <= b implies price(t, a) <= price(t, b) }
+  law UsesBonus { forall n in 0..=3: bonus(Some(n)) >= 0 }
   law Strings { forall n in 0..=3: len("abc") >= n }
-  law Arith { forall n in 0..=3: n % 2 >= 0 }
 }
 "#,
     );
-    let out = r.meta(&["compile", "gate.meta", "--emit", "smt2"]);
-    assert_eq!(out.code(), 0, "{}", out.all());
-    let s = out.stdout();
+    let smt = r.meta(&["compile", "gate.meta", "--emit", "smt2"]);
+    assert_eq!(smt.code(), 0, "{}", smt.all());
+    let s = smt.stdout();
     assert!(
-        s.contains("; skipped: ") && s.contains("`len`"),
-        "the string law must be skipped with a reason:\n{s}"
+        s.contains("(define-fun price") && s.contains("(ite (= match_value Free)"),
+        "{s}"
     );
+    assert!(s.contains("; `bonus` not translated"), "{s}");
     assert!(
-        s.contains("(mod n 2)"),
-        "the arithmetic law must be encoded:\n{s}"
+        s.contains("; skipped: uses `bonus`"),
+        "a law calling an untranslated fn is skipped:\n{s}"
     );
+    assert!(s.contains("; skipped: ") && s.contains("`len`"), "{s}");
     assert!(
         !s.contains("(assert true)"),
         "nothing may be approximated as true:\n{s}"
     );
+
+    let tla = r.meta(&["compile", "gate.meta", "--emit", "tla"]);
+    assert_eq!(tla.code(), 0, "{}", tla.all());
+    let t = tla.stdout();
+    assert!(
+        t.contains("price(t, n) == (LET match_value == t IN CASE"),
+        "{t}"
+    );
+    assert!(t.contains("ASSUME Monotone"), "{t}");
+    assert!(
+        t.contains("\\* law UsesBonus not translated: uses `bonus`"),
+        "{t}"
+    );
+    assert!(!t.contains("ASSUME UsesBonus"), "{t}");
 }
 
 #[test]
