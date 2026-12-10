@@ -1,20 +1,26 @@
 # Diagnostics
 
-Every compiler message has a stable code. Errors (`E`) stop compilation, so the gate never runs with a broken spec; warnings (`W`) are reported and compilation continues.
+Every compiler message has a stable code. Errors (`E`) stop compilation, so a gate never runs from a broken or unproved spec. Warnings (`W`) are reported and compilation continues.
 
 ```text
-error[E0301]: unknown tier `critcal`
- --> gate.meta:2:8
-  |
-2 |   tier critcal
-  |        ^^^^^^^ expected one of: prototype, standard, critical
-  |
-  = help: did you mean `critical`?
+error[E0534]: invariant `NoCarsOnWalk` violated in machine `Crossing` after 2 step(s)
+  --> gate.meta:15:7
+   |
+15 |       not (walk and car == Green)
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^^^ false in the last state below
+   |
+   = note: counterexample trace (shortest path, 2 transition(s)):
+             state 0 (init):   { car: Red, walk: false }
+             step  1:          go()
+             state 1:          { car: Green, walk: false }
+             step  2:          press()
+             state 2 (broken): { car: Green, walk: true }
+   = help: strengthen `press`'s `require` guard or fix its `step` transition
 ```
 
-Use `meta compile --message-format json` (or `meta check --format json`) for machine-readable diagnostics with `code`, `severity`, `message`, `file`, `line`, `column`, `label`, `help` and `notes`.
+`meta check --format json`, `meta verify --format json` and `meta compile --message-format json` emit the same diagnostics as JSON with `code`, `severity`, `message`, `file`, `line`, `column`, `label`, `help` and `notes`. `--format sarif` produces SARIF 2.1.0 for code-scanning tools.
 
-## Lexical (E00xx)
+## Lexical (E000x)
 
 | Code | Meaning |
 |---|---|
@@ -24,32 +30,38 @@ Use `meta compile --message-format json` (or `meta check --format json`) for mac
 | E0004 | Unknown escape sequence in a string |
 | E0005 | Unterminated regex literal |
 
-## Syntax (E001x–E002x)
+## Syntax (E001x–E004x)
 
 | Code | Meaning |
 |---|---|
-| E0010 | Expected a specific token (`{`, `}`, `=`, …) |
-| E0011 | Expected a specific keyword, with a suggestion for near misses |
+| E0010 | Expected a specific token or keyword (`{`, `=`, `:`, …) |
 | E0012 | Expected a name |
 | E0013 | Expected a string |
 | E0014 | Expected a number |
-| E0015 | Only `spec` and `let` are allowed at the top level |
+| E0015 | Unknown top-level item (only `include`, `let`, `type`, `fn`, `law` and `spec`) |
 | E0016 | Expected a value (string, regex, name or list) |
-| E0017 | Expected a spec name |
-| E0018 | Unknown spec item (with "did you mean") |
-| E0019 | Unknown requirement item (with "did you mean") |
-| E0020 | `expect` used after a check that does not run a command |
+| E0018 | Unknown item in a `spec` block (with "did you mean") |
+| E0019 | Unknown item in a `req` block (with "did you mean") |
 | E0021 | `file` must be followed by `exists` or `absent` |
 | E0022 | Incomplete `files … must` rule |
 | E0023 | `timeout` needs a duration such as `30s` |
-| E0024 | An expectation must start with `exit`, `stdout` or `stderr` |
-| E0025 | Unknown stream assertion (`contains`, `matches`, `equals`, `is empty`) |
-| E0026 | Malformed table row |
-| E0027 | Missing or invalid table header |
-| E0028 | Invalid item in a `forall` body, or more than one `run` |
-| E0029 | Invalid generator argument |
+| E0024 | Malformed expectation (must start with `exit`, `stdout` or `stderr`; unknown stream assertion) |
+| E0026 | Malformed `cases` table header or cell |
+| E0028 | Invalid item in a `forall` body, more than one `run`, or a bad generator argument |
+| E0030 | Unknown decision `policy` (use `disjoint` or `first_match`) |
+| E0031 | Decision row has fewer cells than the table has inputs |
+| E0032 | Expected a pattern in a decision cell |
+| E0033 | Unknown `bind` protocol (use `cli` or `json`) |
+| E0034 | Unknown option in a `bind { … }` block (`traces`, `steps`, `seed`) |
+| E0035 | Unknown item in a `machine` block |
+| E0036 | Unknown item in an `action` block |
+| E0037 | Unknown option in a `verify { … }` block |
+| E0038 | Expected `true` or `false` |
+| E0039 | Expected an expression |
+| E0040 | Unknown operator after a JSON selector |
+| E0041 | Expected a JSON literal (`true`, `false`, `null`, a number or a string) |
 
-## Names and types (E01xx–E02xx)
+## Names and values (E01xx, E020x)
 
 | Code | Meaning |
 |---|---|
@@ -57,10 +69,34 @@ Use `meta compile --message-format json` (or `meta check --format json`) for mac
 | E0102 | Unknown name (with "did you mean") |
 | W0103 | A `let` binding is never used |
 | E0201 | Wrong kind of value (e.g. a regex where a glob is expected) |
-| E0202 | Invalid or empty glob |
+| E0202 | Invalid or empty glob, or invalid import pattern |
 | E0203 | A path or glob escapes the gate root (absolute or `..`) |
 | E0204 | Unknown regex flag |
 | E0205 | Invalid or empty regex / search string |
+
+## Includes, types and expressions (E021x–E024x)
+
+| Code | Meaning |
+|---|---|
+| E0210 | `include` path cannot be resolved or leaves the workspace |
+| E0211 | Circular `include` |
+| E0212 | Included file cannot be read |
+| E0213 | Included file has syntax errors |
+| E0214 | Included file defines a `spec` (includes share `type`, `fn`, `law` and `let` only) |
+| E0220 | Function defined twice, or shadows a built-in function |
+| E0221 | Duplicate parameter |
+| E0222 | Unknown variable, enum variant or function (with "did you mean") |
+| E0223 | Wrong number of arguments |
+| E0230 | Type mismatch |
+| E0231 | Unknown or missing record field, or `with` on a non-record |
+| E0232 | Indexing a value that cannot be indexed |
+| E0233 | Quantifier over something that is not a type, range, `List` or `Set` |
+| E0234 | `match` with no arms |
+| E0240 | Type defined twice, or redefines a built-in type |
+| E0241 | Enum variant already used by another enum |
+| E0242 | Cyclic type alias |
+| E0243 | Duplicate record field |
+| E0244 | Unknown type, or wrong number of type arguments |
 
 ## Spec structure (E03xx)
 
@@ -80,6 +116,8 @@ Use `meta compile --message-format json` (or `meta check --format json`) for mac
 | E0311 | A `run` option is repeated or invalid |
 | W0312 | `{placeholder}` that names no column or variable |
 | E0313 | Exit code outside 0–255 |
+| E0314 | `json` block without assertions |
+| E0315 | `layers` with fewer than two layers |
 | E0320 | Duplicate table column |
 | W0321 | Table column never used in the command |
 | E0322 | Table has no rows |
@@ -101,5 +139,45 @@ These only fire in `tier critical`.
 | E0411 | Requirement without `trace` |
 | E0412 | `advisory` check |
 | E0413 | Command without explicit `timeout` |
-| E0414 | Check outside a requirement |
+| E0414 | Check, law, decision or machine outside a requirement |
 | E0415 | Requirement without an id |
+
+## Verification (E05xx)
+
+These come from `meta verify`, which `meta check` and `meta compile` also run before anything else. Every one carries a concrete witness: an input, a pair of overlapping rows, or a shortest trace from the initial state.
+
+### Decision tables and laws
+
+| Code | Meaning |
+|---|---|
+| E0501 | Table header does not match the decision's parameters |
+| E0502 | Decision table has no rows |
+| E0503 | Pattern does not fit the column's type (e.g. a `Bool` pattern in an `Int` column, an unknown variant) |
+| E0505 | Uninhabited type: a refinement no value satisfies, or an empty parameter domain |
+| E0506 | A `law` is false; the note gives the counterexample |
+| E0507 | Evaluating a `law` failed (division by zero, overflow, recursion limit); the note gives the input |
+| W0501 | A `law` quantifies over an empty domain |
+| W0502 | A `law` of the form `A implies B` holds only because `A` was never true |
+| E0510 | Decision table is not exhaustive; the note gives an input no row matches |
+| E0511 | Two rows overlap and disagree (policy `disjoint`); the note gives the shared input |
+| E0512 | A row can never fire (shadowed by earlier rows, or matches no valid input) |
+| E0513 | A row's output violates the declared return type |
+| E0514 | Evaluating a row's output failed for some input |
+
+### State machines
+
+| Code | Meaning |
+|---|---|
+| E0520 | Missing `state` block or duplicate state field |
+| E0521 | `init` misses a field, sets one twice, or names an unknown one |
+| E0522 | No actions, or an action defined twice |
+| E0523 | Action has neither `step` nor `ensure`, or assigns an unknown field |
+| E0530 | `init` violates a field's type, or evaluating a `require` failed |
+| E0531 | An invariant is already false in the initial state |
+| E0532 | An action can drive a field outside its type; the label points at the assignment |
+| E0533 | An action can violate its `ensure` |
+| E0534 | An invariant is violated in a reachable state |
+| E0535 | Deadlock: a reachable non-terminal state with no enabled action |
+| E0536 | An action is never enabled within the search bound |
+| W0536 | The same, reported as a warning in `tier prototype` |
+| E0537 | A relational action (`ensure` without `step`) has too many candidate successor states to enumerate |

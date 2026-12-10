@@ -35,10 +35,11 @@ pub struct Diagnostic {
     pub severity: Severity,
     pub code: &'static str,
     pub message: String,
-    #[serde(skip)]
     pub span: Span,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secondary: Option<(Span, String)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub help: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -53,6 +54,7 @@ impl Diagnostic {
             message: message.into(),
             span,
             label: None,
+            secondary: None,
             help: None,
             notes: Vec::new(),
         }
@@ -67,6 +69,11 @@ impl Diagnostic {
 
     pub fn label(mut self, label: impl Into<String>) -> Self {
         self.label = Some(label.into());
+        self
+    }
+
+    pub fn secondary(mut self, span: Span, label: impl Into<String>) -> Self {
+        self.secondary = Some((span, label.into()));
         self
     }
 
@@ -109,8 +116,13 @@ impl Source {
         }
     }
 
+    pub fn line_count(&self) -> usize {
+        self.line_starts.len()
+    }
+
     /// Zero-based line index containing `offset`.
     pub fn line_index(&self, offset: usize) -> usize {
+        let offset = offset.min(self.text.len());
         match self.line_starts.binary_search(&offset) {
             Ok(i) => i,
             Err(i) => i - 1,
@@ -124,6 +136,20 @@ impl Source {
         let start = self.line_starts[line];
         let col = self.text[start..offset].chars().count() + 1;
         (line + 1, col)
+    }
+
+    /// Byte offset from zero-based `(line, char_col)` (used by LSP).
+    pub fn offset_of(&self, line: usize, char_col: usize) -> usize {
+        let Some(&start) = self.line_starts.get(line) else {
+            return self.text.len();
+        };
+        let text = self.line_text(line);
+        let byte_in_line = text
+            .char_indices()
+            .nth(char_col)
+            .map(|(idx, _)| idx)
+            .unwrap_or(text.len());
+        start + byte_in_line
     }
 
     /// Text of the zero-based line, without its newline.
@@ -147,6 +173,50 @@ impl Source {
     }
 }
 
+struct SpanMarker<'a> {
+    span: Span,
+    label: Option<&'a str>,
+    ch: char,
+    tone: Tone,
+}
+
+fn render_span_line(
+    out: &mut String,
+    src: &Source,
+    marker: SpanMarker<'_>,
+    gutter: usize,
+    color: bool,
+) {
+    let SpanMarker {
+        span,
+        label,
+        ch,
+        tone,
+    } = marker;
+    let (line, col) = src.line_col(span.start);
+    let pad = " ".repeat(gutter);
+    let bar = paint("|", Tone::Accent, color);
+    let text = src.line_text(line - 1);
+    out.push_str(&format!(
+        "{} {bar} {text}\n",
+        paint(&format!("{line:>gutter$}"), Tone::Accent, color)
+    ));
+    let width = {
+        let first_line_end = src.line_starts[line - 1] + text.len();
+        let start = span.start.min(src.text.len());
+        let end = span.end.min(first_line_end).max(start);
+        src.text[start..end].chars().count().max(1)
+    };
+    let mut underline = format!("{}{}", " ".repeat(col - 1), ch.to_string().repeat(width));
+    if let Some(l) = label {
+        if !l.is_empty() {
+            underline.push(' ');
+            underline.push_str(l);
+        }
+    }
+    out.push_str(&format!("{pad} {bar} {}\n", paint(&underline, tone, color)));
+}
+
 /// Render a diagnostic in the familiar rustc layout.
 pub fn render(diag: &Diagnostic, src: &Source, color: bool) -> String {
     let (tone, word) = match diag.severity {
@@ -154,7 +224,12 @@ pub fn render(diag: &Diagnostic, src: &Source, color: bool) -> String {
         Severity::Warning => (Tone::Warn, "warning"),
     };
     let (line, col) = src.line_col(diag.span.start);
-    let gutter = line.to_string().len();
+    let max_line = diag
+        .secondary
+        .as_ref()
+        .map(|(s, _)| src.line_col(s.start).0.max(line))
+        .unwrap_or(line);
+    let gutter = max_line.to_string().len();
     let pad = " ".repeat(gutter);
     let bar = paint("|", Tone::Accent, color);
 
@@ -169,40 +244,86 @@ pub fn render(diag: &Diagnostic, src: &Source, color: bool) -> String {
     ));
     out.push_str(&format!("{pad} {bar}\n"));
 
-    let text = src.line_text(line - 1);
-    out.push_str(&format!(
-        "{} {bar} {text}\n",
-        paint(&format!("{line:>gutter$}"), Tone::Accent, color)
-    ));
-
-    // Underline: clamp multi-line spans to the end of the first line.
-    let width = {
-        let first_line_end = src.line_starts[line - 1] + text.len();
-        let end = diag.span.end.min(first_line_end).max(diag.span.start);
-        src.text[diag.span.start..end].chars().count().max(1)
-    };
-    let mut underline = format!("{}{}", " ".repeat(col - 1), "^".repeat(width));
-    if let Some(label) = &diag.label {
-        underline.push(' ');
-        underline.push_str(label);
+    if let Some((sec_span, sec_label)) = &diag.secondary {
+        let sec_line = src.line_col(sec_span.start).0;
+        if sec_line < line {
+            render_span_line(
+                &mut out,
+                src,
+                SpanMarker {
+                    span: *sec_span,
+                    label: Some(sec_label.as_str()),
+                    ch: '-',
+                    tone: Tone::Accent,
+                },
+                gutter,
+                color,
+            );
+            if sec_line + 1 < line {
+                out.push_str(&format!("{} {bar}\n", paint("...", Tone::Accent, color)));
+            }
+        }
     }
-    out.push_str(&format!("{pad} {bar} {}\n", paint(&underline, tone, color)));
+
+    render_span_line(
+        &mut out,
+        src,
+        SpanMarker {
+            span: diag.span,
+            label: diag.label.as_deref(),
+            ch: '^',
+            tone,
+        },
+        gutter,
+        color,
+    );
+
+    if let Some((sec_span, sec_label)) = &diag.secondary {
+        let sec_line = src.line_col(sec_span.start).0;
+        if sec_line > line {
+            if line + 1 < sec_line {
+                out.push_str(&format!("{} {bar}\n", paint("...", Tone::Accent, color)));
+            }
+            render_span_line(
+                &mut out,
+                src,
+                SpanMarker {
+                    span: *sec_span,
+                    label: Some(sec_label.as_str()),
+                    ch: '-',
+                    tone: Tone::Accent,
+                },
+                gutter,
+                color,
+            );
+        }
+    }
+
     if !diag.notes.is_empty() || diag.help.is_some() {
         out.push_str(&format!("{pad} {bar}\n"));
     }
 
+    let eq = paint("=", Tone::Accent, color);
     for note in &diag.notes {
-        out.push_str(&format!(
-            "{pad} {} note: {note}\n",
-            paint("=", Tone::Accent, color)
-        ));
+        let mut lines = note.lines();
+        if let Some(first) = lines.next() {
+            out.push_str(&format!("{pad} {eq} note: {first}\n"));
+            for rest in lines {
+                out.push_str(&format!("{pad}         {rest}\n"));
+            }
+        }
     }
     if let Some(help) = &diag.help {
-        out.push_str(&format!(
-            "{pad} {} {}: {help}\n",
-            paint("=", Tone::Accent, color),
-            paint("help", Tone::Strong, color)
-        ));
+        let mut lines = help.lines();
+        if let Some(first) = lines.next() {
+            out.push_str(&format!(
+                "{pad} {eq} {}: {first}\n",
+                paint("help", Tone::Strong, color)
+            ));
+            for rest in lines {
+                out.push_str(&format!("{pad}         {rest}\n"));
+            }
+        }
     }
     out
 }
@@ -254,6 +375,7 @@ mod tests {
         let off = src.text.find('x').unwrap();
         assert_eq!(src.line_col(off), (2, 7));
         assert_eq!(src.line_text(1), "こんにちは x");
+        assert_eq!(src.offset_of(1, 6), off);
     }
 
     #[test]
@@ -269,16 +391,19 @@ mod tests {
     }
 
     #[test]
-    fn renders_caret_under_span() {
-        let src = Source::new("gate.meta", "spec x {\n  tier critcal\n}\n");
-        let start = src.text.find("critcal").unwrap();
-        let d = Diagnostic::error("E0301", "unknown tier", Span::new(start, start + 7))
-            .label("here")
-            .help("did you mean `critical`?");
+    fn renders_caret_and_secondary_span() {
+        let src = Source::new("gate.meta", "spec x {\n  let a = 1\n  let a = 2\n}\n");
+        let first = src.text.find("let a = 1").unwrap();
+        let second = src.text.find("let a = 2").unwrap();
+        let d = Diagnostic::error("E0201", "duplicate binding", Span::new(second, second + 9))
+            .label("redefined here")
+            .secondary(Span::new(first, first + 9), "first defined here")
+            .note("trace:\n  step 1\n  step 2")
+            .help("rename one binding");
         let out = render(&d, &src, false);
-        assert!(out.contains("error[E0301]: unknown tier"), "{out}");
-        assert!(out.contains("--> gate.meta:2:8"), "{out}");
-        assert!(out.contains("       ^^^^^^^ here"), "{out}");
-        assert!(out.contains("= help: did you mean `critical`?"), "{out}");
+        assert!(out.contains("error[E0201]: duplicate binding"), "{out}");
+        assert!(out.contains("--------- first defined here"), "{out}");
+        assert!(out.contains("^^^^^^^^^ redefined here"), "{out}");
+        assert!(out.contains("         step 1"), "{out}");
     }
 }

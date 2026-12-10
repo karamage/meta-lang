@@ -1,0 +1,465 @@
+//! `meta lsp`: built-in Language Server Protocol (JSON-RPC 2.0 over stdio)
+//! providing real-time syntax, type, and formal model-checking diagnostics,
+//! hover proof summaries, document symbols, and format-on-save.
+
+use std::collections::HashMap;
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+
+use serde_json::{json, Value};
+
+use crate::compile::compile_with_dir;
+use crate::diag::{Severity, Source, Span};
+use crate::fmt;
+use crate::syntax::ast::*;
+use crate::syntax::parse;
+
+#[derive(Default)]
+pub struct LspState {
+    docs: HashMap<String, String>,
+    shutdown: bool,
+}
+
+pub fn serve_stdio() -> io::Result<()> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = stdin.lock();
+    let mut writer = stdout.lock();
+    let mut state = LspState::default();
+
+    while let Some(msg) = read_rpc(&mut reader)? {
+        let (responses, should_exit) = state.handle(msg);
+        for resp in responses {
+            write_rpc(&mut writer, &resp)?;
+        }
+        if should_exit {
+            break;
+        }
+    }
+    Ok(())
+}
+
+impl LspState {
+    pub fn handle(&mut self, msg: Value) -> (Vec<Value>, bool) {
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = msg.get("id").cloned();
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+
+        let mut out = Vec::new();
+        match method {
+            "initialize" => {
+                if let Some(id) = id {
+                    out.push(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "capabilities": {
+                                "textDocumentSync": 1, // Full sync
+                                "hoverProvider": true,
+                                "documentSymbolProvider": true,
+                                "documentFormattingProvider": true,
+                            },
+                            "serverInfo": {
+                                "name": "meta-lang",
+                                "version": env!("CARGO_PKG_VERSION"),
+                            }
+                        }
+                    }));
+                }
+            }
+            "initialized" => {}
+            "shutdown" => {
+                self.shutdown = true;
+                if let Some(id) = id {
+                    out.push(json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null }));
+                }
+            }
+            "exit" => return (out, true),
+            "textDocument/didOpen" => {
+                if let (Some(uri), Some(text)) = (
+                    params.pointer("/textDocument/uri").and_then(Value::as_str),
+                    params.pointer("/textDocument/text").and_then(Value::as_str),
+                ) {
+                    self.docs.insert(uri.to_string(), text.to_string());
+                    out.push(publish_diagnostics(uri, text));
+                }
+            }
+            "textDocument/didChange" => {
+                if let (Some(uri), Some(text)) = (
+                    params.pointer("/textDocument/uri").and_then(Value::as_str),
+                    params
+                        .pointer("/contentChanges/0/text")
+                        .and_then(Value::as_str),
+                ) {
+                    self.docs.insert(uri.to_string(), text.to_string());
+                    out.push(publish_diagnostics(uri, text));
+                }
+            }
+            "textDocument/didSave" => {
+                if let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) {
+                    if let Some(text) = self.docs.get(uri) {
+                        out.push(publish_diagnostics(uri, text));
+                    }
+                }
+            }
+            "textDocument/didClose" => {
+                if let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) {
+                    self.docs.remove(uri);
+                    out.push(json!({
+                        "jsonrpc": "2.0",
+                        "method": "textDocument/publishDiagnostics",
+                        "params": { "uri": uri, "diagnostics": [] }
+                    }));
+                }
+            }
+            "textDocument/hover" => {
+                if let Some(id) = id {
+                    let hover = self.compute_hover(&params);
+                    out.push(json!({ "jsonrpc": "2.0", "id": id, "result": hover }));
+                }
+            }
+            "textDocument/documentSymbol" => {
+                if let Some(id) = id {
+                    let syms = self.compute_symbols(&params);
+                    out.push(json!({ "jsonrpc": "2.0", "id": id, "result": syms }));
+                }
+            }
+            "textDocument/formatting" => {
+                if let Some(id) = id {
+                    let edits = self.compute_formatting(&params);
+                    out.push(json!({ "jsonrpc": "2.0", "id": id, "result": edits }));
+                }
+            }
+            _ => {
+                if let Some(id) = id {
+                    out.push(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32601, "message": format!("method not found: {method}") }
+                    }));
+                }
+            }
+        }
+        (out, false)
+    }
+
+    fn compute_hover(&self, params: &Value) -> Value {
+        let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+            return Value::Null;
+        };
+        let Some(text) = self.docs.get(uri) else {
+            return Value::Null;
+        };
+        let line = params
+            .pointer("/position/line")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let ch = params
+            .pointer("/position/character")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+
+        let src = Source::new(uri, text.clone());
+        let offset = src.offset_of(line, ch);
+        let dir = uri_to_dir(uri);
+        let compiled = compile_with_dir(&src, dir.as_deref());
+        let Some(gate) = compiled.gate else {
+            return Value::Null;
+        };
+
+        for m in &gate.proof.machines {
+            if contains_offset(m.decl.span, offset) {
+                let md = format!(
+                    "**`machine {}`** *(formally verified)*\n\n\
+                     - Reachable states: **{}**\n\
+                     - Transitions explored: **{}**\n\
+                     - Invariants proved: **{}** (`{}`)\n\
+                     - Actions reachable: **{}** (`{}`)\n\
+                     - Conformance traces synthesized: **{}**",
+                    m.name,
+                    m.reachable_states,
+                    m.transitions_explored,
+                    m.invariants_proved.len(),
+                    m.invariants_proved.join("`, `"),
+                    m.actions_reachable.len(),
+                    m.actions_reachable.join("`, `"),
+                    m.traces.len()
+                );
+                return hover_md(&src, m.decl.name.span, md);
+            }
+        }
+
+        for d in &gate.proof.decisions {
+            if contains_offset(d.decl.span, offset) {
+                let md = format!(
+                    "**`decision {}`** → `{}` *(formally verified)*\n\n\
+                     - Policy: **{}**\n\
+                     - Rows: **{}** (exhaustive, 0 dead rows)\n\
+                     - Domain partitions proved: **{}**\n\
+                     - Conformance vectors synthesized: **{}**",
+                    d.name,
+                    d.ret_ty.display(),
+                    d.policy,
+                    d.row_count,
+                    d.combinations_proved,
+                    d.vectors.len()
+                );
+                return hover_md(&src, d.decl.name.span, md);
+            }
+        }
+
+        for (fname, sig) in &gate.model.fns {
+            if contains_offset(sig.span, offset) {
+                let ps = sig
+                    .params
+                    .iter()
+                    .map(|(n, t)| format!("{n}: {}", t.display()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return hover_md(
+                    &src,
+                    sig.span,
+                    format!("```meta\nfn {fname}({ps}) -> {}\n```", sig.ret_ty.display()),
+                );
+            }
+        }
+
+        for (tname, &tspan) in &gate.model.type_spans {
+            if contains_offset(tspan, offset) {
+                let detail = if let Some(edef) = gate.model.enums.get(tname) {
+                    format!("type {tname} = {}", edef.variants.join(" | "))
+                } else if let Some(ty) = gate.model.aliases.get(tname) {
+                    format!("type {tname} = {}", ty.display())
+                } else {
+                    format!("type {tname}")
+                };
+                return hover_md(&src, tspan, format!("```meta\n{detail}\n```"));
+            }
+        }
+
+        Value::Null
+    }
+
+    fn compute_symbols(&self, params: &Value) -> Value {
+        let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+            return json!([]);
+        };
+        let Some(text) = self.docs.get(uri) else {
+            return json!([]);
+        };
+        let src = Source::new(uri, text.clone());
+        let parsed = parse(text);
+        let mut syms = Vec::new();
+        for item in &parsed.file.items {
+            match item {
+                Item::Type(t) => syms.push(doc_sym(&src, &t.name.name, 23, t.span, t.name.span)),
+                Item::Fn(f) => syms.push(doc_sym(&src, &f.name.name, 12, f.span, f.name.span)),
+                Item::Law(l) => syms.push(doc_sym(&src, &l.name.name, 14, l.span, l.name.span)),
+                Item::Let(l) => syms.push(doc_sym(&src, &l.name.name, 13, l.span, l.name.span)),
+                Item::Spec(s) => {
+                    let mut children = Vec::new();
+                    for si in &s.items {
+                        match si {
+                            SpecItem::Type(t) => {
+                                children.push(doc_sym(&src, &t.name.name, 23, t.span, t.name.span))
+                            }
+                            SpecItem::Fn(f) => {
+                                children.push(doc_sym(&src, &f.name.name, 12, f.span, f.name.span))
+                            }
+                            SpecItem::Law(l) => {
+                                children.push(doc_sym(&src, &l.name.name, 14, l.span, l.name.span))
+                            }
+                            SpecItem::Decision(d) => {
+                                children.push(doc_sym(&src, &d.name.name, 12, d.span, d.name.span))
+                            }
+                            SpecItem::Machine(m) => {
+                                children.push(doc_sym(&src, &m.name.name, 5, m.span, m.name.span))
+                            }
+                            SpecItem::Req(r) => {
+                                let label =
+                                    r.id.as_ref()
+                                        .map(|i| i.name.clone())
+                                        .or_else(|| r.title.as_ref().map(|t| t.value.clone()))
+                                        .unwrap_or_else(|| "req".into());
+                                let sel = r.id.as_ref().map(|i| i.span).unwrap_or(r.span);
+                                children.push(doc_sym(&src, &label, 19, r.span, sel));
+                            }
+                            _ => {}
+                        }
+                    }
+                    let mut sp_sym = doc_sym(&src, &s.name, 2, s.span, s.name_span);
+                    sp_sym["children"] = Value::Array(children);
+                    syms.push(sp_sym);
+                }
+                Item::Include(_, _) => {}
+            }
+        }
+        Value::Array(syms)
+    }
+
+    fn compute_formatting(&self, params: &Value) -> Value {
+        let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+            return Value::Null;
+        };
+        let Some(text) = self.docs.get(uri) else {
+            return Value::Null;
+        };
+        let Ok(formatted) = fmt::format(text) else {
+            return json!([]);
+        };
+        if &formatted == text {
+            return json!([]);
+        }
+        let src = Source::new(uri, text.clone());
+        let end_line = src.line_count();
+        json!([{
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": end_line, "character": 0 }
+            },
+            "newText": formatted
+        }])
+    }
+}
+
+fn publish_diagnostics(uri: &str, text: &str) -> Value {
+    let src = Source::new(uri, text.to_string());
+    let dir = uri_to_dir(uri);
+    let compiled = compile_with_dir(&src, dir.as_deref());
+    let diags: Vec<Value> = compiled
+        .diagnostics
+        .iter()
+        .map(|d| {
+            let sev = match d.severity {
+                Severity::Error => 1,
+                Severity::Warning => 2,
+            };
+            let mut msg = d.message.clone();
+            for n in &d.notes {
+                msg.push('\n');
+                msg.push_str(n);
+            }
+            if let Some(h) = &d.help {
+                msg.push_str(&format!("\nhelp: {h}"));
+            }
+            json!({
+                "range": lsp_range(&src, d.span),
+                "severity": sev,
+                "code": d.code,
+                "source": "meta-lang",
+                "message": msg,
+            })
+        })
+        .collect();
+    json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/publishDiagnostics",
+        "params": {
+            "uri": uri,
+            "diagnostics": diags,
+        }
+    })
+}
+
+fn contains_offset(span: Span, offset: usize) -> bool {
+    offset >= span.start && offset <= span.end
+}
+
+fn hover_md(src: &Source, span: Span, markdown: String) -> Value {
+    json!({
+        "contents": { "kind": "markdown", "value": markdown },
+        "range": lsp_range(src, span),
+    })
+}
+
+fn doc_sym(src: &Source, name: &str, kind: u32, span: Span, sel: Span) -> Value {
+    json!({
+        "name": name,
+        "kind": kind,
+        "range": lsp_range(src, span),
+        "selectionRange": lsp_range(src, sel),
+    })
+}
+
+fn lsp_range(src: &Source, span: Span) -> Value {
+    let (sl, sc) = src.line_col(span.start);
+    let (el, ec) = src.line_col(span.end.max(span.start));
+    json!({
+        "start": { "line": sl.saturating_sub(1), "character": sc.saturating_sub(1) },
+        "end": { "line": el.saturating_sub(1), "character": ec.saturating_sub(1) },
+    })
+}
+
+fn uri_to_dir(uri: &str) -> Option<PathBuf> {
+    let path = uri.strip_prefix("file://")?;
+    PathBuf::from(path).parent().map(|p| p.to_path_buf())
+}
+
+fn read_rpc(reader: &mut impl BufRead) -> io::Result<Option<Value>> {
+    let mut content_len: Option<usize> = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.eq_ignore_ascii_case("Content-Length") {
+                content_len = v.trim().parse().ok();
+            }
+        }
+    }
+    let Some(len) = content_len else {
+        return Ok(None);
+    };
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf)?;
+    let val: Value =
+        serde_json::from_slice(&buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(Some(val))
+}
+
+fn write_rpc(writer: &mut impl Write, msg: &Value) -> io::Result<()> {
+    let body = serde_json::to_vec(msg)?;
+    write!(writer, "Content-Length: {}\r\n\r\n", body.len())?;
+    writer.write_all(&body)?;
+    writer.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lsp_publishes_counterexample_diagnostics_and_hover() {
+        let mut lsp = LspState::default();
+        let (init_res, _) = lsp.handle(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        }));
+        assert!(init_res[0]["result"]["capabilities"]["hoverProvider"] == true);
+
+        let bad_spec = "type Role = Guest | Admin\nspec t {\n  decision allow(r: Role) -> Bool {\n    | r | -> | Bool |\n    | Guest | -> | false |\n  }\n}\n";
+        let (open_res, _) = lsp.handle(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": { "uri": "file:///tmp/t.meta", "text": bad_spec }
+            }
+        }));
+        let diags = open_res[0]["params"]["diagnostics"].as_array().unwrap();
+        assert!(
+            diags.iter().any(
+                |d| d["code"] == "E0510" && d["message"].as_str().unwrap().contains("r: Admin")
+            ),
+            "expected E0510 in LSP diagnostics, got: {diags:?}"
+        );
+    }
+}

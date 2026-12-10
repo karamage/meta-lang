@@ -1,7 +1,9 @@
 //! # meta-lang
 //!
-//! A specification language whose programs compile into deterministic Quality
-//! Gates. See the repository README for the language tour.
+//! A formal specification language whose models are verified at compile time
+//! (refinement types, algebraic laws, exhaustive/conflict-free decision tables,
+//! bounded model-checked state machines) and compiled directly into
+//! deterministic Quality Gates.
 
 pub mod compile;
 pub mod diag;
@@ -13,6 +15,9 @@ pub mod hook;
 pub mod init;
 pub mod ir;
 pub mod lock;
+pub mod lsp;
 pub mod report;
+pub mod sema;
 pub mod style;
 pub mod syntax;
+pub mod verify;

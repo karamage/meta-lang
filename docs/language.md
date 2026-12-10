@@ -1,9 +1,21 @@
 # The meta-lang language reference
 
-A `.meta` file describes **one Quality Gate**: the conditions a change must meet before it may ship. `meta check` compiles the file and runs it. Compilation validates every name, regex, glob, template and policy first, so a gate that compiles cannot silently misbehave because of a typo.
+A `.meta` file has two halves that share one type system:
+
+- **Formal models**: types, pure functions, laws, decision tables and state machines. `meta verify` checks them before anything runs and rejects the spec with a concrete counterexample when they are wrong.
+- **Gate checks**: what the codebase and its commands must satisfy. `meta check` compiles them into a Quality Gate and runs it. A `bind` clause connects the two halves: it holds a real implementation to a verified decision table or state machine.
+
+A spec that compiles cannot silently misbehave. Every name, regex, glob, template and policy is validated, every model is verified, and only then does anything execute.
 
 - [Lexical structure](#lexical-structure)
 - [Files, specs and tiers](#files-specs-and-tiers)
+- [Types](#types)
+- [Expressions](#expressions)
+- [Functions and laws](#functions-and-laws)
+- [Decision tables](#decision-tables)
+- [State machines](#state-machines)
+- [Conformance: `bind`](#conformance-bind)
+- [What `meta verify` proves](#what-meta-verify-proves)
 - [Values and `let`](#values-and-let)
 - [Requirements](#requirements)
 - [Static checks](#static-checks)
@@ -19,33 +31,38 @@ A `.meta` file describes **one Quality Gate**: the conditions a change must meet
 | Token | Examples | Notes |
 |---|---|---|
 | Comment | `// note` | To end of line. Preserved by `meta fmt`. |
-| Identifier | `spec`, `PAY-001`, `src_files` | Letters, digits, `_` and `-`; must not start with a digit. Keywords are contextual. |
+| Identifier | `spec`, `PAY-001`, `src_files` | Letters, digits, `_` and `-`; must not start with a digit. Keywords are contextual. A `-` between identifiers is part of the name (`PAY-001`); write `a - b` with spaces to subtract. |
 | String | `"src/**/*.ts"`, `"line\n"` | Escapes: `\n \t \r \0 \\ \"`. |
 | Multi-line string | `"""` … `"""` | No escapes. Leading newline, trailing blank line and common indentation are removed. |
-| Regex | `/parse(Float\|Int)/i` | Rust [`regex`](https://docs.rs/regex) syntax (no look-around or backreferences). Escape a slash as `\/`. Flags: `i` case-insensitive, `m` multi-line, `s` dot matches newline, `x` verbose, `U` lazy. |
-| Integer | `42`, `-5`, `1_000` | |
+| Regex | `/parse(Float\|Int)/i` | Rust [`regex`](https://docs.rs/regex) syntax (no look-around or backreferences). Escape a slash as `\/`. Flags: `i` case-insensitive, `m` multi-line, `s` dot matches newline, `x` verbose, `U` lazy. A `/` after a value is division. |
+| Integer | `42`, `-5`, `10_000` | 64-bit signed. `_` separators are kept by `meta fmt`. |
 | Duration | `500ms`, `30s`, `5m`, `1h` | Used by `timeout`. |
-| Punctuation | `{ } [ ] ( ) , = \|` | |
+| Operators | `+ - * / % == != < <= > >= => <=> -> .. ..=` | `and or not implies iff in` are word operators. |
+| Punctuation | `{ } [ ] ( ) , : = \| .` | |
 
-Whitespace and newlines are insignificant, except inside `cases` tables where each row is one line.
+Whitespace and newlines are insignificant, except inside tables (`cases` and `decision`), where each row is one line.
 
 ## Files, specs and tiers
 
-A file contains exactly one `spec` block and any number of top-level `let` bindings.
+A file contains exactly one `spec` block, plus any number of top-level `include`, `let`, `type`, `fn` and `law` items.
 
 ```meta
-let sources = "src/**/*.ts"
+include "shared/money.meta"     // types, fns, laws and lets from another file
+
+type Cents = Int where self >= 0
 
 spec checkout {
   tier critical          // prototype | standard (default) | critical
   base "origin/main"     // diff base for added lines and changed files (default "HEAD")
   protect "tests/acceptance/**", "tsconfig.json"
 
-  // requirements, checks and lets
+  // types, fns, laws, decisions, machines, requirements, checks and lets
 }
 ```
 
 The spec name is an identifier or a string. All paths and globs are relative to the directory containing the spec (override with `meta check --root DIR`). Absolute paths and `..` are rejected at compile time.
+
+`include "path"` is resolved relative to the including file. Included files may define `type`, `fn`, `law` and `let`, but not a `spec`. Cycles are reported (E0211).
 
 ### Tiers
 
@@ -59,10 +76,276 @@ Tiers change **what the compiler accepts**, so the strictness of a gate matches 
 | Every requirement has a `trace` | | | ✓ (E0411) |
 | Every command has an explicit `timeout` | | | ✓ (E0413) |
 | `advisory` is forbidden | | | ✓ (E0412) |
-| Checks must live inside a `req` | | | ✓ (E0414) |
+| Checks, laws, decisions and machines must live inside a `req` | | | ✓ (E0414) |
 | A selection that matches no files | warn | warn | **fail** |
 | Diff checks outside a git repository | skip | skip | **fail** |
 | Missing `meta.lock` | skip | skip | **fail** |
+
+
+## Types
+
+```meta
+type Plan   = Free | Pro | Team                          // enum
+type Cents  = Int where self >= 0 and self <= 10_000     // refinement
+type Even   = Int where n: n % 2 == 0                    // named binder
+type Account {                                           // record
+  plan: Plan,
+  seats: Int where self >= 1,
+  coupon: Option<Cents>,
+}
+```
+
+| Type | Values |
+|---|---|
+| `Int` | 64-bit signed integers. Overflow is an error, never a wrap. |
+| `Bool` | `true`, `false` |
+| `Str` | Strings; `len` counts characters |
+| `List<T>`, `Set<T>`, `Option<T>` | `[1, 2]`, `{1, 2}`, `Some(x)` / `None` |
+| Enum | `type T = A \| B \| C`. Variant names are global and must be unique across enums. |
+| Record | `type R { field: T, ... }`, literal `R { field: v }` |
+| Refinement | `T where predicate`. `self` (or the binder named before `:`) is the value. |
+
+Refinements are checked everywhere a value flows into the type: parameters, decision outputs, machine state after every step, and data a bound implementation returns. `meta verify` also proves every refinement is inhabited (E0505), so `Int where self > 100 and self < 50` is rejected instead of silently making every check vacuous.
+
+## Expressions
+
+The expression language is pure and total: no side effects, no I/O, and every runtime error (division by zero, overflow, a recursion depth over 64) is reported with the input that caused it.
+
+| Precedence (loose → tight) | Operators |
+|---|---|
+| 1 | `iff`, `<=>` |
+| 2 | `implies`, `=>` (right-associative) |
+| 3 | `or`, `\|\|` |
+| 4 | `and`, `&&` |
+| 5 | `== != < <= > >=`, `in`, `not in` |
+| 6 | `+ -` |
+| 7 | `* / %` |
+| 8 | unary `-`, `not`, `!` |
+| 9 | `f(x)`, `r.field`, `xs[i]` |
+
+`/` and `%` are **Euclidean**: `-7 / 2 == -4` and `-7 % 2 == 1`, so `%` is never negative. This is the convention of SMT-LIB and Dafny, which keeps `--emit smt2` exact.
+
+| Form | Example |
+|---|---|
+| Conditional | `if seats >= 10 then 9 else 10` |
+| Local binding | `let base = 10 * seats in base - base / 10` |
+| Match | `match plan { Free => 0, Pro => 12, _ => 10 }` (patterns as in decision tables) |
+| Quantifiers | `forall x in Cents, p in Plan: f(p, x) <= x`, `exists i in 0..=9: g(i)` |
+| Membership | `status in [Funded, Disputed]`, `n in 1..=5`, `x not in xs` |
+| Records | `Account { plan: Pro, seats: 3, coupon: None }`, `a with { seats: 4 }`, `a.plan` |
+
+Quantifiers range over a type, a range (`lo..=hi`, `lo..hi`), a `List` or a `Set`.
+
+Built-in functions: `abs(x)`, `min(a, b)`, `max(a, b)`, `clamp(x, lo, hi)`, `len(xs)`, `is_empty(xs)`, `sum(xs)`, `contains(xs, x)`, `starts_with(s, p)`, `ends_with(s, p)`, `is_some(o)`, `is_none(o)`, `unwrap_or(o, default)`, `Some(x)`.
+
+## Functions and laws
+
+```meta
+fn price(plan: Plan, seats: Int) -> Int =
+  match plan {
+    Free => 0,
+    Pro => 12 * seats,
+    Team => let base = 10 * seats in if seats >= 10 then base - base / 10 else base,
+  }
+
+law PriceIsMonotone "More seats never cost less" {
+  forall p in Plan, a in 1..=50, b in 1..=50: a <= b implies price(p, a) <= price(p, b)
+}
+```
+
+A `fn` is a pure function. A `law` is a closed boolean formula that must hold, usually a `forall`. Laws may call functions and decision tables. `meta verify` evaluates the law over its domains:
+
+- Finite domains (enums, `Bool`, small integer ranges) are enumerated completely, and the result says `proved exhaustively`.
+- Large integer domains are partitioned at every constant that appears in the law, the functions it calls and the decision tables it uses (each constant `c` contributes `c - 1`, `c`, `c + 1`), plus the domain's bounds. The result then says `holds on N boundary-partitioned instances`: strong evidence, not a proof. Use `meta compile --emit smt2` to discharge the law for all integers with an SMT solver.
+
+A falsified law is E0506 with the counterexample. A law `A implies B` where `A` was never true is W0502, because it proves nothing.
+
+## Decision tables
+
+```meta
+decision fee(plan: Plan, amount: Cents) -> Cents {
+  doc "Platform fee in cents."
+  | plan | amount         | -> | fee |
+  | Free | 0..=999        | -> | 0   |
+  | Free | 1_000..=10_000 | -> | 50  |
+  | Pro  | _              | -> | 0   |
+}
+```
+
+The header names the input columns (they must match the parameters, in order) and the output column after `->`. Each row is one line. Output cells are expressions and may use the parameters.
+
+| Pattern | Matches |
+|---|---|
+| `_` | anything |
+| `Free`, `true`, `42`, `"text"` | that value |
+| `0..=999`, `0..1000` | an integer range (inclusive / exclusive) |
+| `< 10`, `<= 10`, `> 10`, `>= 10`, `!= 0` | an integer comparison |
+| `Free, Pro` or `(Free \| Pro)` | any of the alternatives |
+| `Some(p)`, `None` | an `Option` |
+
+`policy disjoint` (the default) means rows must not overlap unless they agree, so the order of rows does not matter. `policy first_match` means the first matching row wins and overlaps are allowed.
+
+`meta verify` proves, for every table:
+
+| Property | Error | Witness |
+|---|---|---|
+| **Complete**: every input matches some row | E0510 | an input no row matches |
+| **Consistent**: overlapping rows agree (`disjoint`) | E0511 | the shared input and both outputs |
+| **No dead rows**: every row fires for some input | E0512 | the shadowed row |
+| **Well-typed output**: every output satisfies the return type | E0513 | the input and the bad output |
+
+These proofs are exact for the patterns above. Each column's domain is split at every constant in the table, and patterns are constant between consecutive split points, so checking one representative per segment covers every input. Output expressions are evaluated at the partition points, so E0513 is exact for constant outputs and boundary-checked for computed ones.
+
+A decision table is a function: laws, functions and machine guards can call `fee(plan, amount)`.
+
+## State machines
+
+```meta
+machine Escrow {
+  state {
+    status: Status,
+    held: Cents,
+  }
+
+  init {
+    status: Open,
+    held: 0,
+  }
+
+  terminal {
+    status in [Released, Refunded]
+  }
+
+  invariant Conservation {
+    status in [Funded, Disputed] iff held > 0
+  }
+
+  action deposit(amount: Int where self in [100, 2_500]) {
+    require status == Open
+    step {
+      status = Funded
+      held = amount
+    }
+  }
+
+  action release() {
+    require status == Funded
+    step {
+      status = Released
+      held = 0
+    }
+    ensure held == 0 and old.held > 0
+  }
+
+  verify {
+    depth 12
+    max_states 10_000
+  }
+}
+```
+
+| Item | Meaning |
+|---|---|
+| `state { f: T, ... }` | The state variables and their (refinement) types |
+| `init { f: v, ... }` | The initial state; every field exactly once |
+| `terminal { p }` | States where stopping is fine (excluded from deadlock checking) |
+| `invariant Name { p }` | Must hold in every reachable state |
+| `action a(params) { ... }` | A transition. Parameters may be refined to bound the inputs. |
+| `require p` | Guard: the action is enabled only when `p` holds. Bare names are the current state. |
+| `step { f = e ... }` | Simultaneous assignment. Right-hand sides read the current state; unassigned fields keep their value. |
+| `ensure p` | Postcondition. **Bare names are the post-state; `old.f` is the pre-state.** Without `step`, `ensure` alone defines the transition relationally. |
+| `verify { ... }` | Search limits: `depth N` (default 10), `max_states N` (5000), `deadlocks true\|false` (default: on when `terminal` is given), `reachability true\|false` (default on) |
+
+`meta verify` explores the state space breadth-first from `init`, firing every action with every input from its parameter domain, and checks:
+
+| Property | Error |
+|---|---|
+| `init` satisfies the field types and every invariant | E0530, E0531 |
+| No step drives a field outside its type | E0532 |
+| Every `ensure` holds | E0533 |
+| Every invariant holds in every reachable state | E0534 |
+| No reachable non-terminal state is stuck | E0535 |
+| Every action is enabled somewhere | E0536 |
+
+Because the search is breadth-first, every counterexample is a **shortest** trace from `init`. The result states whether it covered the complete state space (`proved over the full state space`) or stopped at a bound (`checked (bounded: depth 10, sampled action inputs)`). Integer parameters with more than 8 values are sampled at their boundaries; refine them (`amount: Int where self in [100, 2_500]`) to make the search exhaustive.
+
+## Conformance: `bind`
+
+A verified model is a precise oracle. `bind` turns it into a conformance test of a real implementation, in any language, run by `meta check`.
+
+```meta
+decision fee(plan: Plan, amount: Cents) -> Cents {
+  ...
+  bind json "python3 escrow.py fee" timeout 10s
+}
+
+machine Escrow {
+  ...
+  bind json "python3 escrow.py machine" {
+    traces 20     // seeded random walks (default 16)
+    steps 8       // steps per walk (default 6)
+    seed 7        // default 2026
+  }
+}
+```
+
+`bind` accepts the same options as `run` (`in`, `timeout`, `env`, `stdin`).
+
+### Decision tables
+
+`meta verify` synthesizes test vectors from the proof: every partition point of every row, which puts vectors on both sides of every boundary (up to 16 per row). `meta check` runs them in parallel.
+
+- `bind json "cmd"`: each vector is sent on stdin as
+  `{"protocol": "meta-decision/v1", "decision": "fee", "args": {"plan": "Free", "amount": 999}}`.
+  The command prints the result as JSON (`0`, `"Approved"`, `{"field": ...}`), or `{"result": ...}`.
+- `bind cli "cmd {plan} {amount}"`: arguments are substituted (shell-quoted) and stdout is compared with the expected value, as JSON or as a bare word (`Approved`, `true`, `50`).
+
+A mismatch names the row: `` `fee` row 1: (plan: Free, amount: 999) expected `0`, got `50` ``.
+
+### State machines
+
+`meta verify` synthesizes traces that cover every action, every explored transition (each with every disabled action probed for rejection at both ends), and seeded random walks. Each trace is one request on stdin (or substituted for `{trace}` with `bind cli`):
+
+```json
+{"protocol": "meta-machine/v1", "machine": "Escrow",
+ "steps": [{"action": "deposit", "args": {"amount": 100}}, {"action": "release", "args": {}}]}
+```
+
+The implementation replays the steps against a fresh instance and answers:
+
+```json
+{"init": {"status": "Open", "held": 0},
+ "steps": [{"ok": true, "state": {"status": "Funded", "held": 100}},
+           {"ok": false, "error": "funds are not releasable", "state": {"status": "Funded", "held": 100}}]}
+```
+
+`init` is optional. For each step `meta check` re-evaluates the model:
+
+- `require` true: the implementation must accept (`ok: true`) and return exactly the state `step` predicts, satisfying every field type, `ensure` and invariant.
+- `require` false: it must reject (`ok: false`) and leave the state unchanged.
+
+When a trace fails, `meta check` shrinks it before reporting: it cuts the trace at the failing step, deletes steps that are not needed to reproduce the failure, and moves integer arguments toward the smallest values their types allow. Every candidate is replayed against the implementation and judged by the model again, so the reported trace is a real, minimal failure:
+
+```text
+step 3: the implementation accepted `release()` although `require status == Funded` is false in { held: 100, status: Disputed }
+  │ 0. init -> { held: 0, status: Open }
+  │ 1. deposit(amount: 100) -> ok { held: 100, status: Funded }
+  │ 2. dispute() -> ok { held: 100, status: Disputed }
+  │ 3. release() -> accepted, but `require status == Funded` is false here; expected a rejection
+```
+
+## What `meta verify` proves
+
+`meta verify` is a model checker and a decision-table prover, not a theorem prover. It is exact where the domains are finite or the structure allows it, and says so in its output:
+
+| Construct | Result | Exact when |
+|---|---|---|
+| Refinement inhabitation | proved | always (a witness is found) or reported |
+| Decision table completeness, consistency, dead rows | proved | always, for the patterns above |
+| Law | `proved exhaustively` or `holds on N boundary-partitioned instances` | every quantified domain was enumerated |
+| Machine properties | `proved over the full state space` or `checked (bounded: …)` | the search finished below `depth`/`max_states` with every action input enumerated |
+
+For unbounded proofs, `meta compile --emit smt2` restates laws, decision tables and inductive invariant preservation for every action as SMT-LIB 2 for z3 or cvc5, and `--emit tla` produces a TLA+ module (`TypeOK`, `Init`, `Next`, `Spec`, one operator per invariant) for TLC or Apalache. Constructs the exporters do not cover are left out with a comment, never approximated.
 
 ## Values and `let`
 
@@ -102,6 +385,7 @@ req PAY-001 "Money is integer cents" {
 - `doc` attaches rationale, which shows up in `meta compile --emit markdown`.
 - `trace "glob"` adds a check: at least one file matching the glob must mention the id as a whole word (`PAY-001` does not match `PAY-0010`). It proves a test exists for the requirement.
 - A requirement with no checks is a compile error (E0306): a requirement that can never fail cannot gate anything.
+- Laws, decision tables and machines may live inside a requirement. Their proofs are reported under it, and so are their `bind` conformance results.
 
 Checks can also be written directly in the spec body (outside the critical tier); they are reported under "Spec-level checks".
 
@@ -165,6 +449,26 @@ each "src/**/{name}.rs" requires "tests/{name}_test.rs", "docs/{name}.md"
 ```
 
 The source template may contain `{captures}` (one path segment each) and glob wildcards. Every file it matches must have every required counterpart. Required templates must be concrete once captures are filled in, and may only use captures from the source template (E0309).
+
+### Architecture and structured files: `layers`, `acyclic imports`, `json`
+
+Beyond `must not import`, three checks cover whole-architecture rules and structured files:
+
+```meta
+layers ["src/domain/**", "src/app/**", "src/infra/**"]   // each layer may import only the ones before it
+files "src/**/*.ts" must have acyclic imports            // reports the shortest import cycle
+
+json "package.json" {
+  ".scripts.test" exists
+  ".private" == true
+  "/engines/node" contains ">=20"
+  ".version" matches /^\d+\.\d+\.\d+$/
+}
+```
+
+`layers` lists layers from the bottom up; an import from a layer into any later layer is a violation, reported at the importing line. Cycles are found with Tarjan's strongly connected components and reported as the shortest cycle.
+
+JSON selectors are JSON Pointers (`/a/0/b`) or dot paths (`.a.b[0]`). Operators: `exists`, `absent`, `== v`, `!= v`, `< n`, `<= n`, `> n`, `>= n`, `contains "s"`, `matches /re/`, `has_key "k"`, `not has_key "k"`.
 
 ## Command checks
 
@@ -291,38 +595,86 @@ They are ordinary regex values: use them anywhere a pattern is expected.
 
 ## Execution model
 
-1. **Compile.** Parse, resolve names, validate every regex, glob, template, generator and tier policy. Any error stops here with exit code 2.
-2. **Ruler.** Check protected files against the diff base and `meta.lock`.
-3. **Static checks** in parallel.
-4. **Command checks** sequentially, in spec order. They are skipped if the ruler failed, or after the first failure with `--fail-fast`.
-5. **Report**, always in spec order: `human`, `agent`, `json` or `github`.
+1. **Compile.** Parse, expand `include`s, resolve names, type-check every expression, validate every regex, glob, template, generator and tier policy.
+2. **Verify.** Prove refinements inhabited, laws, decision tables and state machines, and synthesize conformance vectors and traces. Any error in steps 1–2 stops here with exit code 2 and a counterexample. `meta verify` stops after this step.
+3. **Ruler.** Check protected files against the diff base and `meta.lock`.
+4. **Static checks** in parallel.
+5. **Command checks** (`run`, `cases`, `forall`, `bind`) in spec order; vectors and traces inside one `bind` run in parallel. They are skipped if the ruler failed, or after the first failure with `--fail-fast`.
+6. **Report**, always in spec order: `human`, `agent`, `json`, `github` or `sarif`.
 
-Exit codes: `0` the gate passed (warnings allowed), `1` the gate failed, `2` spec or usage error.
+Exit codes: `0` the gate passed (warnings allowed), `1` the gate failed, `2` spec or usage error. The repository's own `gate.meta` holds the `meta` binary to exactly this contract with a decision table and `bind cli`.
 
 ## Grammar
 
 ```ebnf
-file        = { let | spec } ;
+file        = { top_item } ;
+top_item    = "include" STRING | let | type | fn | law | spec ;
 spec        = "spec" ( IDENT | STRING ) "{" { spec_item } "}" ;
-spec_item   = "tier" IDENT | "base" STRING | "protect" values | let | req | check ;
+spec_item   = "tier" IDENT | "base" STRING | "protect" values
+            | let | type | fn | law | decision | machine | req | check ;
 let         = "let" IDENT "=" value ;
 value       = STRING | REGEX | IDENT | "[" [ value { "," value } [ "," ] ] "]" ;
 values      = value { "," value } ;
 req         = "req" [ IDENT ] [ STRING ] "{" { req_item } "}" ;
-req_item    = "doc" STRING | "trace" values | check ;
+req_item    = "doc" STRING | "trace" values | law | decision | machine | check ;
 
+(* formal models *)
+type        = "type" IDENT ( "=" [ "|" ] IDENT "|" IDENT { "|" IDENT }      (* enum *)
+                           | "=" type_expr                                   (* alias / refinement *)
+                           | "{" { IDENT ":" type_expr [ "," ] } "}" ) ;      (* record *)
+type_expr   = IDENT [ "<" type_expr { "," type_expr } ">" ] [ "where" [ IDENT ":" ] expr ] ;
+fn          = "fn" IDENT params "->" type_expr "=" expr ;
+params      = "(" [ IDENT ":" type_expr { "," IDENT ":" type_expr } ] ")" ;
+law         = "law" IDENT [ STRING ] "{" [ "doc" STRING ] expr "}" ;
+decision    = "decision" IDENT params "->" type_expr "{"
+                { "doc" STRING | "policy" ( "disjoint" | "first_match" ) }
+                header_row { decision_row } [ bind ] "}" { modifier } ;
+header_row  = "|" IDENT { "|" IDENT } "|" [ "->" "|" ] IDENT "|" ;
+decision_row= "|" cell_pat { "|" cell_pat } "|" [ "->" "|" ] expr "|" ;
+cell_pat    = pat { "," pat } ;
+pat         = "_" | INT [ ( ".." | "..=" ) INT ] | ( "<" | "<=" | ">" | ">=" | "!=" ) INT
+            | STRING | "true" | "false" | IDENT | "Some" "(" pat ")" | "(" pat { ( "|" | "," ) pat } ")" ;
+machine     = "machine" IDENT "{" { machine_item } "}" { modifier } ;
+machine_item= "doc" STRING
+            | "state" "{" { IDENT ":" type_expr [ "," ] } "}"
+            | "init" "{" { IDENT ":" expr [ "," ] } "}"
+            | "terminal" "{" expr "}"
+            | "invariant" IDENT [ STRING ] "{" expr "}"
+            | "action" IDENT params "{" [ "require" expr ] [ "step" "{" { IDENT "=" expr } "}" ] [ "ensure" expr ] "}"
+            | "verify" "{" { ( "depth" | "max_states" ) INT | ( "deadlocks" | "reachability" ) BOOL } "}"
+            | bind ;
+bind        = "bind" ( "cli" | "json" ) STRING { run_opt } [ "{" { ( "traces" | "steps" | "seed" ) INT } "}" ] ;
+
+expr        = "if" expr "then" expr "else" expr
+            | "let" IDENT "=" expr "in" expr
+            | ( "forall" | "exists" ) IDENT "in" domain { "," IDENT "in" domain } ":" expr
+            | "match" expr "{" { pat "=>" expr [ "," ] } "}"
+            | binary ;                                 (* precedence table above *)
+binary      = unary { BINOP unary } ;
+unary       = ( "-" | "not" | "!" ) unary | postfix ;
+postfix     = primary { "." IDENT | "[" expr "]" | "with" "{" fields "}" } ;
+primary     = INT | STRING | "true" | "false" | IDENT [ "(" [ expr { "," expr } ] ")" ]
+            | IDENT "{" fields "}" | "{" fields "}" | "{" [ expr { "," expr } ] "}"
+            | "[" [ expr { "," expr } ] "]" | "(" expr ")" | expr ( ".." | "..=" ) expr ;
+fields      = IDENT ":" expr { "," IDENT ":" expr } [ "," ] ;
+
+(* gate checks *)
 check       = check_head { modifier } ;
 modifier    = "hint" STRING | "advisory" ;
 check_head  = "file" value ( "exists" | "absent" )
             | "files" selection "must" files_rule
             | "added" "lines" "in" selection "must" "not" "contain" value
             | "each" STRING "requires" STRING { "," STRING }
+            | "layers" ( "[" values "]" | values )
+            | "json" value "{" { STRING json_op [ "," ] } "}"
             | run
             | "cases" STRING { run_opt } "{" table "}" { expect }
             | "forall" binding { "," binding } "{" { forall_item } "}" ;
 selection   = values [ "except" values ] ;
 files_rule  = "contain" value | "not" "contain" value | "not" "import" values
-            | "have" "at" "most" INT "lines" ;
+            | "have" "acyclic" "imports" | "have" "at" "most" INT "lines" ;
+json_op     = "exists" | "absent" | ( "==" | "!=" ) JSON | ( "<" | "<=" | ">" | ">=" ) INT
+            | "contains" STRING | "matches" value | [ "not" ] "has_key" STRING ;
 
 run         = "run" STRING { run_opt } { expect } ;
 run_opt     = "in" STRING | "timeout" DURATION | "env" IDENT "=" STRING | "stdin" STRING ;

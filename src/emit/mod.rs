@@ -1,0 +1,530 @@
+//! `meta compile --emit ...`: multi-target code & specification generation from
+//! a verified `.meta` specification.
+//!
+//! Supported targets:
+//! - `plan`: verification certificate + execution plan
+//! - `json`: machine-readable Gate IR + ProofCertificate JSON
+//! - `markdown` (`md`): living spec with Mermaid `stateDiagram-v2` & truth tables
+//! - `tla`: TLA+ (`.tla`) formal specification module for TLC / Apalache
+//! - `smt2`: SMT-LIB2 (`.smt2`) proof obligations for Z3 / cvc5
+//! - `agent-prompt` (`prompt`): implementation contract prompt for AI coding agents
+//! - `github-actions` (`gha`): GitHub Actions CI workflow
+
+use crate::ir::*;
+use crate::sema::Ty;
+use crate::syntax::pretty;
+
+mod smt;
+mod tla;
+
+pub const REPO_URL: &str = "https://github.com/karamage/meta-lang";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Emit {
+    Plan,
+    Json,
+    Markdown,
+    Tla,
+    Smt2,
+    AgentPrompt,
+    GithubActions,
+}
+
+impl Emit {
+    pub const NAMES: [&'static str; 7] = [
+        "plan",
+        "json",
+        "markdown",
+        "tla",
+        "smt2",
+        "agent-prompt",
+        "github-actions",
+    ];
+
+    pub fn parse(s: &str) -> Option<Emit> {
+        Some(match s {
+            "plan" => Emit::Plan,
+            "json" => Emit::Json,
+            "markdown" | "md" => Emit::Markdown,
+            "tla" | "tlaplus" => Emit::Tla,
+            "smt2" | "smt" | "smtlib2" => Emit::Smt2,
+            "agent-prompt" | "prompt" | "agent" => Emit::AgentPrompt,
+            "github-actions" | "gha" => Emit::GithubActions,
+            _ => return None,
+        })
+    }
+}
+
+pub fn emit(gate: &Gate, spec_rel: &str, what: Emit) -> String {
+    match what {
+        Emit::Plan => plan(gate, spec_rel),
+        Emit::Json => {
+            let v = serde_json::json!({ "schema": 1, "spec": spec_rel, "gate": gate });
+            serde_json::to_string_pretty(&v).expect("gate serializes") + "\n"
+        }
+        Emit::Markdown => markdown(gate, spec_rel),
+        Emit::Tla => tla::tla(gate, spec_rel),
+        Emit::Smt2 => smt::smt2(gate, spec_rel),
+        Emit::AgentPrompt => agent_prompt(gate, spec_rel),
+        Emit::GithubActions => github_actions(gate, spec_rel),
+    }
+}
+
+fn phase(c: &Check) -> &'static str {
+    if c.is_ruler() {
+        "ruler"
+    } else if matches!(c.kind, CheckKind::FormalProof { .. }) {
+        "proof"
+    } else if c.is_exec() {
+        "exec"
+    } else {
+        "static"
+    }
+}
+
+fn details(c: &Check) -> String {
+    match &c.kind {
+        CheckKind::Run(p) => timeout_note(p),
+        CheckKind::Cases(p) => timeout_note(&p.run),
+        CheckKind::DecisionConform(p) => timeout_note(&p.run),
+        CheckKind::MachineConform(p) => timeout_note(&p.run),
+        CheckKind::Forall(p) => format!("{} runs, seed {}{}", p.runs, p.seed, {
+            let t = timeout_note(&p.run);
+            if t.is_empty() {
+                t
+            } else {
+                format!(", {t}")
+            }
+        }),
+        _ => String::new(),
+    }
+}
+
+fn timeout_note(p: &RunPlan) -> String {
+    if p.explicit_timeout {
+        format!(
+            "timeout {}",
+            crate::engine::process::fmt_duration(std::time::Duration::from_millis(p.timeout_ms))
+        )
+    } else {
+        String::new()
+    }
+}
+
+fn protected_list(gate: &Gate, spec_rel: &str) -> Vec<String> {
+    let mut v = vec![spec_rel.to_string(), crate::lock::LOCK_FILE.to_string()];
+    v.extend(gate.protect.include.iter().cloned());
+    v
+}
+
+// ============================================================================
+// 1. Execution & Proof Plan (`--emit plan`)
+// ============================================================================
+
+fn plan(gate: &Gate, spec_rel: &str) -> String {
+    let mut out = format!(
+        "gate {} (tier {}, base {})\n",
+        gate.name,
+        gate.tier.name(),
+        gate.base.as_deref().unwrap_or("HEAD")
+    );
+    out.push_str(&format!(
+        "protected: {}\n",
+        protected_list(gate, spec_rel).join(", ")
+    ));
+    if gate.proof.has_formal_models() {
+        out.push_str(&format!("formal proof: {}\n", gate.proof.summary_line()));
+    }
+    out.push_str(&format!(
+        "{} checks in {} requirements\n",
+        gate.check_count(),
+        gate.requirements.len()
+    ));
+    for r in &gate.requirements {
+        out.push_str(&format!("\n{}  (line {})\n", r.display_name(), r.line));
+        for c in &r.checks {
+            let d = details(c);
+            let mut flags = Vec::new();
+            if !d.is_empty() {
+                flags.push(d);
+            }
+            if c.advisory {
+                flags.push("advisory".into());
+            }
+            let flags = if flags.is_empty() {
+                String::new()
+            } else {
+                format!("  [{}]", flags.join(", "))
+            };
+            out.push_str(&format!("  {:<6} {}{flags}\n", phase(c), c.label));
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 2. Living Markdown Spec with Mermaid Diagrams & Truth Tables (`--emit markdown`)
+// ============================================================================
+
+fn md_escape(s: &str) -> String {
+    s.replace('|', "\\|")
+}
+
+fn markdown(gate: &Gate, spec_rel: &str) -> String {
+    let mut out = format!("# {}: Verified Specification & Quality Gate\n\n", gate.name);
+    out.push_str(&format!(
+        "> Generated from [`{spec_rel}`]({spec_rel}) by [meta-lang]({REPO_URL}). Every formal model below passed compile-time verification.\n\n"
+    ));
+    out.push_str("| Property | Value |\n|---|---|\n");
+    out.push_str(&format!("| Tier | `{}` |\n", gate.tier.name()));
+    out.push_str(&format!(
+        "| Diff base | `{}` |\n",
+        gate.base.as_deref().unwrap_or("HEAD")
+    ));
+    out.push_str(&format!(
+        "| Protected ruler | {} |\n",
+        protected_list(gate, spec_rel)
+            .iter()
+            .map(|p| format!("`{p}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    if gate.proof.has_formal_models() {
+        out.push_str(&format!(
+            "| Formal proof | {} |\n",
+            md_escape(&gate.proof.summary_line())
+        ));
+    }
+    out.push_str(&format!(
+        "| Requirements / Checks | {} / {} |\n\n",
+        gate.requirements.iter().filter(|r| !r.synthetic).count(),
+        gate.check_count()
+    ));
+
+    // Domain Types
+    if !gate.model.enums.is_empty()
+        || !gate.model.aliases.is_empty()
+        || !gate.model.records.is_empty()
+    {
+        out.push_str("## Domain Types\n\n| Type | Definition |\n|---|---|\n");
+        for (name, edef) in &gate.model.enums {
+            out.push_str(&format!(
+                "| `{name}` | `{}` |\n",
+                edef.variants.join(" \\| ")
+            ));
+        }
+        for (name, ty) in &gate.model.aliases {
+            let desc = match ty {
+                Ty::Refined { base, pred, .. } => {
+                    format!(
+                        "`{} where {}`",
+                        base.display(),
+                        md_escape(&pretty::expr(pred))
+                    )
+                }
+                other => format!("`{}`", other.display()),
+            };
+            out.push_str(&format!("| `{name}` | {desc} |\n"));
+        }
+        for (name, rdef) in &gate.model.records {
+            let fields = rdef
+                .field_order
+                .iter()
+                .map(|f| format!("{f}: {}", rdef.fields[f].display()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("| `{name}` | `{{ {fields} }}` |\n"));
+        }
+        out.push('\n');
+    }
+
+    // Verified State Machines + Mermaid Diagrams!
+    if !gate.proof.machines.is_empty() {
+        out.push_str("## Verified State Machines\n\n");
+        for m in &gate.proof.machines {
+            out.push_str(&format!("### Machine `{}`\n\n", m.name));
+            if let Some(doc) = &m.doc {
+                out.push_str(doc.trim());
+                out.push_str("\n\n");
+            }
+            out.push_str(&format!("- **Model Check**: {}\n", m.verdict()));
+            if !m.invariants_proved.is_empty() {
+                out.push_str(&format!(
+                    "- **Invariants**: {}\n",
+                    m.invariants_proved
+                        .iter()
+                        .map(|i| format!("`{i}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            out.push('\n');
+
+            // Mermaid stateDiagram-v2!
+            out.push_str("```mermaid\nstateDiagram-v2\n");
+            let init_id = mermaid_id(&m.diagram_initial);
+            out.push_str(&format!("  [*] --> {init_id}\n"));
+            let mut labeled = std::collections::BTreeSet::new();
+            if init_id != m.diagram_initial {
+                out.push_str(&format!("  {init_id} : {}\n", m.diagram_initial));
+                labeled.insert(init_id.clone());
+            }
+            for e in &m.diagram_edges {
+                let fid = mermaid_id(&e.from);
+                let tid = mermaid_id(&e.to);
+                if fid != e.from && labeled.insert(fid.clone()) {
+                    out.push_str(&format!("  {fid} : {}\n", e.from));
+                }
+                if tid != e.to && labeled.insert(tid.clone()) {
+                    out.push_str(&format!("  {tid} : {}\n", e.to));
+                }
+                out.push_str(&format!("  {fid} --> {tid} : {}\n", e.action));
+            }
+            for t in &m.diagram_terminals {
+                let tid = mermaid_id(t);
+                out.push_str(&format!("  {tid} --> [*]\n"));
+            }
+            out.push_str("```\n\n");
+        }
+    }
+
+    // Verified Decision Tables
+    if !gate.proof.decisions.is_empty() {
+        out.push_str("## Verified Decision Tables\n\n");
+        for d in &gate.proof.decisions {
+            out.push_str(&format!(
+                "### Decision `{}` → `{}`\n\n",
+                d.name,
+                d.ret_ty.display()
+            ));
+            if let Some(doc) = &d.doc {
+                out.push_str(doc.trim());
+                out.push_str("\n\n");
+            }
+            out.push_str(&format!(
+                "Proved **exhaustive** and **{}** across {} domain partitions.\n\n",
+                d.policy, d.combinations_proved
+            ));
+            let mut headers: Vec<String> = d.params.iter().map(|(n, _)| format!("`{n}`")).collect();
+            headers.push(format!("→ `{}`", d.ret_ty.display()));
+            out.push_str(&format!("| {} |\n", headers.join(" | ")));
+            out.push_str(&format!("|{}|\n", vec!["---"; headers.len()].join("|")));
+            for row in &d.decl.rows {
+                let mut cells: Vec<String> = row
+                    .pats
+                    .iter()
+                    .map(|p| format!("`{}`", md_escape(&pretty::pat(p))))
+                    .collect();
+                cells.push(format!("`{}`", md_escape(&pretty::expr(&row.output))));
+                out.push_str(&format!("| {} |\n", cells.join(" | ")));
+            }
+            out.push('\n');
+        }
+    }
+
+    // Requirements
+    out.push_str("## Quality Gate Requirements\n\n");
+    for r in gate
+        .requirements
+        .iter()
+        .filter(|r| !(r.synthetic && r.id.as_deref() == Some("RULER")))
+    {
+        let heading = match (&r.id, &r.title) {
+            (Some(id), Some(t)) => format!("{id}: {t}"),
+            (Some(id), None) => id.clone(),
+            (None, Some(t)) => t.clone(),
+            (None, None) => format!("Requirement at line {}", r.line),
+        };
+        out.push_str(&format!("### {heading}\n\n"));
+        if let Some(doc) = &r.doc {
+            out.push_str(doc.trim());
+            out.push_str("\n\n");
+        }
+        out.push_str("| Check | Phase | Action on failure |\n|---|---|---|\n");
+        for c in &r.checks {
+            out.push_str(&format!(
+                "| `{}`{} | {} | {} |\n",
+                md_escape(&c.label),
+                if c.advisory { " *(advisory)*" } else { "" },
+                phase(c),
+                md_escape(&c.effective_hint())
+            ));
+        }
+        out.push('\n');
+    }
+
+    out.push_str("## Gate Integrity\n\n");
+    out.push_str("Every run first verifies that protected files are unchanged since the diff base and match the SHA-256 hashes pinned in `meta.lock`. When tampered with, executable checks are skipped and the gate fails closed.\n");
+    out
+}
+
+fn mermaid_id(label: &str) -> String {
+    let mut s = String::new();
+    for c in label.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            s.push(c);
+        } else {
+            s.push('_');
+        }
+    }
+    let trimmed = s.trim_matches('_');
+    if trimmed.is_empty() {
+        "State".into()
+    } else if trimmed.chars().next().unwrap().is_ascii_digit() {
+        format!("S_{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+// ============================================================================
+// 5. AI Agent Implementation Contract Prompt (`--emit agent-prompt`)
+// ============================================================================
+
+fn agent_prompt(gate: &Gate, spec_rel: &str) -> String {
+    let mut out = format!(
+        "# IMPLEMENTATION CONTRACT: `{}` (tier `{}`)\n\n\
+         Your work will be judged deterministically by `meta check {spec_rel} --format agent`.\n\
+         Do NOT edit protected ruler files: {}.\n\n",
+        gate.name,
+        gate.tier.name(),
+        protected_list(gate, spec_rel).join(", ")
+    );
+
+    if !gate.proof.machines.is_empty() {
+        out.push_str("## Formal State Machines to Conform To\n\n");
+        for m in &gate.proof.machines {
+            out.push_str(&format!("### `{}`\n", m.name));
+            let fields = m
+                .state_fields
+                .iter()
+                .map(|(k, t)| format!("{k}: {}", t.display()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("- State: `{{ {fields} }}`\n"));
+            for inv in &m.decl.invariants {
+                out.push_str(&format!(
+                    "- Invariant `{}`: `{}`\n",
+                    inv.name.name,
+                    pretty::expr(&inv.expr)
+                ));
+            }
+            for act in &m.decl.actions {
+                let ps = act
+                    .params
+                    .iter()
+                    .map(|p| p.name.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let req = act
+                    .require
+                    .as_ref()
+                    .map(pretty::expr)
+                    .unwrap_or_else(|| "true".into());
+                out.push_str(&format!(
+                    "- Action `{act_name}({ps})`: allowed ONLY when `{req}` (reject with `ok: false` and zero state mutation otherwise)\n",
+                    act_name = act.name.name
+                ));
+            }
+            out.push('\n');
+        }
+    }
+
+    if !gate.proof.decisions.is_empty() {
+        out.push_str("## Verified Decision Tables\n\n");
+        for d in &gate.proof.decisions {
+            out.push_str(&format!("### `{}`\n", d.name));
+            for (i, row) in d.decl.rows.iter().enumerate() {
+                let inputs = row
+                    .pats
+                    .iter()
+                    .zip(&d.params)
+                    .map(|(pat, (pname, _))| format!("{pname} matches `{}`", pretty::pat(pat)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push_str(&format!(
+                    "- Row {}: when {inputs} => `{}`\n",
+                    i + 1,
+                    pretty::expr(&row.output)
+                ));
+            }
+            out.push('\n');
+        }
+    }
+
+    out.push_str("## Quality Gate Checks\n\n");
+    for r in gate
+        .requirements
+        .iter()
+        .filter(|r| !(r.synthetic && r.id.as_deref() == Some("RULER")))
+    {
+        out.push_str(&format!("### {}\n", r.display_name()));
+        for c in &r.checks {
+            out.push_str(&format!("- {}\n", c.label));
+        }
+        out.push('\n');
+    }
+
+    out.push_str(&format!(
+        "## Verification Loop\n\nRun `meta check {spec_rel} --format agent` until it outputs `QUALITY GATE PASSED`.\n"
+    ));
+    out
+}
+
+// ============================================================================
+// 6. GitHub Actions Workflow (`--emit github-actions`)
+// ============================================================================
+
+fn github_actions(gate: &Gate, spec_rel: &str) -> String {
+    let base_note = gate.base.as_deref().unwrap_or("HEAD");
+    format!(
+        r#"# Generated by `meta compile {spec_rel} --emit github-actions`.
+name: quality-gate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  gate:
+    name: meta check ({name})
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the gate diffs against the base branch
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install meta
+        run: cargo install --locked --git {REPO_URL} meta-lang
+
+      - name: Verify formal specification
+        run: meta verify {spec_rel}
+
+      - name: Run quality gate
+        run: |
+          BASE="{base_note}"
+          if [ -n "${{{{ github.base_ref }}}}" ]; then BASE="origin/${{{{ github.base_ref }}}}"; fi
+          meta check {spec_rel} --format github --base "$BASE"
+"#,
+        name = gate.name,
+    )
+}
+
+fn sanitize_ident(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            out.push(c);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "Spec".into()
+    } else {
+        out
+    }
+}

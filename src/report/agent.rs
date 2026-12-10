@@ -2,8 +2,9 @@
 //!
 //! Design rules:
 //! - Lead with the verdict, then one numbered block per failing check.
-//! - Every block says *where* (file:line), *what* (the violated rule) and
-//!   *how to fix* (the hint), so the agent can act in a single turn.
+//! - Every block says *where* (file:line), *what* (the violated rule or shrunk
+//!   formal counterexample trace) and *how to fix* (the hint), so the agent
+//!   can act in a single turn.
 //! - Close with the non-negotiables: fix the code, never the gate.
 
 use crate::engine::{CheckReport, Report, ReqReport, Status};
@@ -34,6 +35,9 @@ pub fn render(report: &Report) -> String {
             report.spec,
             report.tier.name()
         ));
+        if report.proof.has_formal_models() {
+            out.push_str(&format!("FORMAL PROOF: {}\n", report.proof.summary_line()));
+        }
         warnings(&mut out, report);
         return out;
     }
@@ -46,6 +50,9 @@ pub fn render(report: &Report) -> String {
         report.tier.name(),
         report.base
     ));
+    if report.proof.has_formal_models() {
+        out.push_str(&format!("FORMAL PROOF: {}\n", report.proof.summary_line()));
+    }
 
     if report.ruler_failed() {
         out.push_str(
@@ -92,7 +99,9 @@ fn block(out: &mut String, n: usize, req: &ReqReport, check: &CheckReport, repor
         };
         out.push_str(&format!("    - {loc}{}\n", f.message));
         if let Some(s) = &f.snippet {
-            out.push_str(&format!("        | {s}\n"));
+            for line in s.lines() {
+                out.push_str(&format!("        | {line}\n"));
+            }
         }
     }
     if check.omitted_findings > 0 {

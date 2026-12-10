@@ -94,7 +94,9 @@ impl Drift {
     pub fn describe(&self) -> String {
         match self {
             Drift::Changed(p) => format!("{p} changed since it was locked"),
-            Drift::Missing(p) => format!("{p} is pinned in meta.lock but was deleted"),
+            Drift::Missing(p) => {
+                format!("{p} is pinned in meta.lock but is missing or no longer protected")
+            }
             Drift::Unpinned(p) => {
                 format!("{p} is a protected file that is not pinned in meta.lock")
             }

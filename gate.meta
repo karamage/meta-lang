@@ -1,9 +1,14 @@
 // meta-lang gates itself. Every change to this repository, by humans or
 // agents, must pass this spec. CI runs it with `--base origin/main`.
+
+// The CLI's exit-code contract, as a decision table the implementation is
+// held to (see EXIT below).
+type Exit = Int where self in [0, 1, 2]
+
 spec meta-lang {
   tier standard
 
-  // The end-to-end suite is the acceptance contract for the language.
+  // The end-to-end suites are the acceptance contract for the language.
   protect "tests/**"
 
   let rust = "src/**/*.rs"
@@ -20,16 +25,47 @@ spec meta-lang {
     run "cargo test --quiet" timeout 15m
   }
 
-  req DOGFOOD "The runnable example passes its own gate" {
+  req EXIT "`meta check` exits 0 on pass, 1 on failure, 2 on a spec error" {
+    decision exit_code(compiles: Bool, passes: Bool) -> Exit {
+      | compiles | passes | -> | exit |
+      | false    | _      | -> | 2    |
+      | true     | true   | -> | 0    |
+      | true     | false  | -> | 1    |
+      bind cli "sh scripts/exit-code.sh {compiles} {passes}" timeout 1m
+    }
+  }
+
+  req DOGFOOD "The examples pass their own gates" {
     run "cargo run --quiet -- check examples/slugify/gate.meta --format agent" timeout 5m
+      expect stdout contains "QUALITY GATE PASSED"
+    run "cargo run --quiet -- check examples/escrow/escrow.meta --format agent" timeout 5m
       expect stdout contains "QUALITY GATE PASSED"
   }
 
   req LAYERS "Compiler layers only depend downwards" {
-    doc "syntax -> compile -> engine -> report. A layer never imports one above it."
-    files "src/syntax/**" must not import "crate::compile", "crate::engine", "crate::report"
-    files "src/compile/**" must not import "crate::engine", "crate::report"
-    files "src/engine/**" must not import "crate::report"
+    doc "Each layer may import the ones listed before it, never the ones after."
+    layers [
+      "src/style.rs",
+      "src/diag.rs",
+      "src/syntax/**",
+      "src/sema/**",
+      "src/verify/**",
+      "src/ir.rs",
+      "src/compile/**",
+      "src/lock.rs",
+      "src/engine/**",
+      "src/report/**",
+      "src/emit/**",
+    ]
+    files rust must have acyclic imports
+  }
+
+  req EDITOR "The VS Code extension stays wired to .meta files" {
+    json "editors/vscode/package.json" {
+      "/contributes/languages/0/extensions/0" == ".meta"
+      "/contributes/grammars/0/path" == "./syntaxes/meta-lang.tmLanguage.json"
+    }
+    file "editors/vscode/syntaxes/meta-lang.tmLanguage.json" exists
   }
 
   req HYGIENE "Changes do not cheat" {

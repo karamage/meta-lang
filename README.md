@@ -1,9 +1,10 @@
 <h1 align="center">meta-lang</h1>
 
 <p align="center">
-  <b>Specs that compile into Quality Gates.</b><br>
-  Write your definition of done once. Every agent loop, git hook and CI run enforces it the same way:<br>
-  deterministically, in seconds, with instructions an AI agent can act on.
+  <b>A specification language that checks the spec first, then holds your code to it.</b><br>
+  Write the rules as types, decision tables and state machines. <code>meta verify</code> model-checks them in milliseconds<br>
+  and prints the shortest counterexample. <code>meta check</code> runs the real implementation, in any language, against the same model,<br>
+  and turns the whole file into a Quality Gate for CI and AI coding agents.
 </p>
 
 <p align="center">
@@ -13,35 +14,141 @@
   <a href="README.ja.md"><img alt="日本語" src="https://img.shields.io/badge/README-日本語-red"></a>
 </p>
 
-<p align="center"><img src="docs/assets/demo.svg" alt="meta check output" width="860"></p>
+<p align="center"><img src="docs/assets/demo.svg" alt="meta verify printing a five-step counterexample" width="760"></p>
 
 ---
 
-## The problem
+## Two bugs, one file
 
-Coding agents now write code faster than anyone can review it. The bottleneck has moved from *writing* code to *verifying* it, and most teams verify against specs written in prose:
+Here is part of [`examples/escrow/escrow.meta`](examples/escrow/escrow.meta), an escrow service written as a state machine:
 
-> "Amounts must never use floating point." "The domain layer must not depend on infrastructure." "Every migration must be reversible."
+```meta
+type Status = Open | Funded | Disputed | Released | Refunded
+type Cents = Int where self >= 0 and self <= 10_000
 
-Prose cannot be checked mechanically. So the check becomes an LLM reviewer whose verdict changes from run to run, or a human skimming a diff. Worse, an agent told to "make the tests pass" will cheerfully rewrite the tests, sprinkle `@ts-ignore`, or mark the failing case `.skip`.
+machine Escrow {
+  state {
+    status: Status,
+    held: Cents,
+  }
 
-Wiring more agents into a "software factory" does not fix this. Constraining **how** the work is done (fixed pipelines, designer/implementer/reviewer roles) breaks on the first irregular task. What you actually need is to constrain **the exit**:
+  init {
+    status: Open,
+    held: 0,
+  }
 
-```text
-  [entry]  pick only the context this task needs
-     │
-     ▼
-  [work]   let the model work freely: no fixed procedure, adapts to surprises
-     │
-     ▼
-  [exit]   Quality Gate: deterministic verification of the goal conditions
-             ├── fail → the exact errors go straight back to the agent
-             └── pass → only now does the loop end and the change ship
+  terminal {
+    status in [Released, Refunded]
+  }
+
+  invariant Conservation {
+    status in [Funded, Disputed] iff held > 0
+  }
+
+  action deposit(amount: Int where self in [100, 2_500]) {
+    require status == Open
+    step {
+      status = Funded
+      held = amount
+    }
+  }
+
+  action release() {
+    require status == Funded
+    step {
+      status = Released
+      held = 0
+    }
+  }
+
+  // dispute() and refund() omitted
+  bind json "python3 escrow.py machine"
+}
 ```
 
-**meta-lang is a specification language for that exit.** A `.meta` file is a spec, and the compiler turns it into a Quality Gate. If it compiles, it runs. If it fails, it says where, why, and how to fix it.
+**Bug 1 is in the spec.** Someone adds a `top_up(amount)` action. Each top-up is a legal amount, but nothing bounds the total. `meta verify` explores every reachable state, never runs a line of the implementation, and comes back in milliseconds with the shortest path to a balance outside `Cents`. That is the screenshot above: five steps, pointing at the assignment that overflows.
 
-## A 30-second tour
+**Bug 2 is in the code.** The spec is fine, but `escrow.py` lets `release()` through while a dispute is open. `meta check` synthesizes traces from the verified model, replays them against the implementation over a small JSON protocol, and judges every step with the model. The failing trace had 6 steps; it is shrunk to the 3 that matter:
+
+<p align="center"><img src="docs/assets/conformance.svg" alt="meta check shrinking a failing trace to three steps" width="860"></p>
+
+The same file also holds the fee table, a law about it, and the rules that keep the gate honest. Run it yourself:
+
+```sh
+meta verify examples/escrow/escrow.meta
+meta check  examples/escrow/escrow.meta
+ESCROW_BUG=1 meta check examples/escrow/escrow.meta    # plants bug 2
+```
+
+## What it checks
+
+**The model, before any code runs** (`meta verify`):
+
+- **Decision tables** are proved *complete* (every input matches a row), *consistent* (overlapping rows agree), free of *dead rows*, and *well-typed*. A gap comes back as the exact missing input: `role: Admin, mfa: false`.
+- **State machines** are explored breadth-first: invariants, postconditions (`ensure`, with `old.x` for the pre-state), refinement types after every step, deadlocks and unreachable actions. Every violation is a shortest trace from `init`.
+- **Laws** such as `forall p in Plan, a in Cents: fee(p, a) <= a` are checked over the domain, and decision tables can be called like functions.
+- **Refinement types** (`Int where self >= 0`) are proved inhabited, so a contradictory type cannot make the other checks vacuous.
+
+The output says how strong each result is: `proved over the full state space` when the search was exhaustive, `checked (bounded: depth 10)` when it hit a limit. Nothing is called a proof that isn't one. See [what `meta verify` proves](docs/language.md#what-meta-verify-proves).
+
+**The implementation, against the model** (`meta check`):
+
+- `bind json "cmd"` or `bind cli "cmd {arg}"` connects a table or machine to code in any language. A decision table yields boundary test vectors on both sides of every threshold. A machine yields traces covering every action and transition, with rejected actions probed at both ends, plus seeded random walks.
+- A failure is shrunk to a minimal trace, replaying every candidate against the implementation so the result is a real failure, not a guess.
+
+**The codebase** (also `meta check`):
+
+- `protect` declares the ruler: acceptance tests and configs the implementing agent must not touch. Changes are caught by git diff *and* by SHA-256 pins in `meta.lock`, and command checks are skipped when the ruler was tampered with.
+- `added lines in "src/**" must not contain ESCAPE_HATCHES` bans new `@ts-ignore`, `#[allow]`, `.skip`, leaked secrets and the like, without failing on the ones already there.
+- Architecture: `files "src/domain/**" must not import "src/infra/**"`, `layers [...]`, `must have acyclic imports`, for TypeScript, JavaScript, Python, Rust, Go, Java and Kotlin.
+- Behaviour: `run` with expectations, `cases` tables, and `forall` property tests with shrinking.
+- Structured files: `json "package.json" { ".scripts.test" exists }`.
+
+## How it compares
+
+| | TLA+ / Alloy | Property-based tests | Linters and gate scripts | LLM reviewer | **meta-lang** |
+|---|:-:|:-:|:-:|:-:|:-:|
+| Finds bugs in the spec itself, with a counterexample | ✓ | | | | ✓ |
+| Tests the real implementation against the model | | ✓ (model written by hand) | | | ✓ (generated from the model) |
+| Same input, same verdict | ✓ | ✓ (seeded) | ✓ | | ✓ |
+| The code under test cannot rewrite the tests | | | only if you build it | | ✓ `protect` + `meta.lock` |
+| Codebase rules: imports, layers, banned patterns | | | ✓ | sometimes | ✓ |
+| Output an agent can act on (`file:line`, rule, fix) | | partly | partly | ✓ | ✓ |
+
+meta-lang is not a TLA+ replacement. It has no temporal operators, no liveness properties and no concurrency, and its models are finite or bounded. It covers the large class of business rules that fit in tables and sequential state machines, and checks them in the same tool that gates the code. When you need more, `meta compile --emit tla` and `--emit smt2` export the models for TLC, Apalache, z3 or cvc5.
+
+## Install
+
+```sh
+# prebuilt binary (Linux and macOS, x86_64 and arm64)
+curl -fsSL https://raw.githubusercontent.com/karamage/meta-lang/main/install.sh | sh
+
+# or from source (Rust 1.88+)
+cargo install --locked --git https://github.com/karamage/meta-lang meta-lang
+```
+
+This installs a single static binary, `meta`, with no solver or runtime to set up. `git` must be on `PATH`; commands in specs run through `sh`.
+
+## Quick start
+
+```sh
+cd your-repo
+meta init                            # detects Rust / Node / Python / Go and writes gate.meta
+meta verify                          # check the formal models (types, laws, tables, machines)
+meta check --allow-ruler-changes     # run the gate while the spec is still uncommitted
+meta lock                            # pin the spec and protected files (a human step)
+git add gate.meta meta.lock && git commit -m "Add quality gate"
+meta check                           # from now on, this is what agents and CI run
+meta init --claude                   # optional: wire the gate into Claude Code hooks
+```
+
+The spec belongs to the ruler, so `meta check` treats uncommitted edits to it as tampering. Commit gate changes with a fresh `meta lock` and the gate is green again.
+
+Exit codes are `0` (passed), `1` (failed) and `2` (the spec does not compile or verify). This repository holds its own `meta` binary to that contract with a decision table: see [`gate.meta`](gate.meta).
+
+## A codebase gate in 30 seconds
+
+Formal models are optional. A gate can be just rules about the code:
 
 ```meta
 spec checkout {
@@ -76,110 +183,29 @@ spec checkout {
 }
 ```
 
-Run `meta check --format agent` and an agent gets this back as its next prompt:
+`meta check --format agent` turns every failure into instructions an agent can act on:
 
 ```text
-QUALITY GATE FAILED: 4 of 8 checks failed [spec gate.meta, tier standard, base HEAD]
-
-[1] PAY-001 Money is integer cents, never floating point
-    rule: files "src/payments/**/*.ts" must not contain /parseFloat|toFixed/  (gate.meta:7)
-    problem: 1 forbidden match in 1 file
-    - src/payments/cart.ts:2:32: matches /parseFloat|toFixed/
-        | amounts.reduce((a, b) => a + parseFloat(b), 0)
-    fix: Use Money.fromCents(); never convert amounts to floats.
-
-[2] ARCH-001 The domain never imports infrastructure
-    rule: files "src/domain/**" must not import "src/infra/**"  (gate.meta:12)
+[1] ARCH-001 The domain never imports infrastructure
+    rule: files "src/domain/**" must not import "src/infra/**"  (gate.meta:14)
     problem: 1 forbidden import
     - src/domain/order.ts:2: imports "../infra/db" (resolves to src/infra/db), crossing the forbidden boundary "src/infra/**"
         | import { db } from '../infra/db'
-    fix: Remove the import and depend on an abstraction that lives on the allowed side of the boundary.
-
-[3] CLI-001 Quotes are computed correctly
-    rule: cases "node quote.js {cart}" (3 rows)  (gate.meta:16)
-    problem: 2 of 3 cases failed
-    - gate.meta:18: case cart="[]": expected stdout to equal "0", got "0.00"
-    - gate.meta:19: case cart="[1999, 1]": expected stdout to equal "2000", got "2000.00"
-    command: node quote.js '[]'  → exit code 0
-    stdout (tail):
-        | 0.00
-    fix: Fix the implementation until the command meets its expectations. Read the output above.
-
-[4] HYGIENE The change does not cheat
-    rule: added lines in "src/**" must not contain ESCAPE_HATCHES  (gate.meta:25)
-    problem: 1 forbidden line added (vs HEAD)
-    - src/domain/order.ts:1:4: added line matches ESCAPE_HATCHES
-        | // @ts-ignore
-    fix: Take these lines out of your change and fix the underlying problem instead.
-
-RULES: Fix the implementation, not the gate. Do not modify protected files (gate.meta, meta.lock,
-tests/acceptance/**). Do not add suppression comments, skip or weaken tests, or special-case the checks.
-When done, run the gate again.
+    fix: Remove this import. Depend on an interface defined on the allowed side of the boundary instead.
 ```
 
-Every finding has a location, the violated rule, and a fix. No second model, no flaky scoring: the same input always gives the same verdict.
-
-## Why it is different
-
-| | LLM reviewer | Hand-written gate script | **meta-lang** |
-|---|---|---|---|
-| Same input, same verdict | ✗ | ✓ | ✓ |
-| Spec errors caught before running | — | ✗ (fails at runtime, or silently passes) | ✓ every regex, glob and template is compiled |
-| Agent can't rewrite the ruler | ✗ | only if you remember to write it | ✓ `protect` + `meta.lock` + git diff, built in |
-| Output an agent can act on | sometimes | rarely | ✓ `file:line`, rule, fix |
-| Behavioural specs | ✗ | ad hoc | ✓ example tables and property tests with shrinking |
-| Architecture rules | ✗ | regex soup | ✓ `must not import`, language-aware |
-| Strictness matched to risk | ✗ | ✗ | ✓ tiers change what the compiler accepts |
-
-## Features
-
-- **A compiler, not a config file.** Typos, invalid regexes, bad globs, unknown placeholders and missing ids are compile errors with rustc-style diagnostics and "did you mean" suggestions. A broken gate never silently passes.
-- **The ruler is protected.** `protect` declares files the implementing agent must not touch (acceptance tests, linter configs). The spec and `meta.lock` are always protected. Changes are caught by git diff *and* by SHA-256 pins, and when the ruler is tampered with, command checks are skipped because their results can't be trusted.
-- **Diff-aware anti-cheating.** `added lines in "src/**" must not contain ESCAPE_HATCHES` judges only what this change adds. Built-in patterns: `ESCAPE_HATCHES`, `TEST_SKIPS`, `DEBUG_LEFTOVERS`, `SECRETS`, `CONFLICT_MARKERS`, `TODO_MARKERS`.
-- **Behaviour as data.** `cases` tables are executable examples. `forall` runs seeded property tests over generated inputs (`int`, `string`, `one_of`, `bool`) and shrinks failures to a minimal counterexample. Same seed, same inputs, on every machine.
-- **Architecture boundaries.** `files "src/domain/**" must not import "src/infra/**"` understands TypeScript/JavaScript, Python, Rust, Go, Java and Kotlin imports, and resolves relative paths.
-- **Traceability.** `trace "tests/**"` proves that at least one test mentions the requirement id.
-- **Pairing rules.** `each "migrations/{v}.up.sql" requires "migrations/{v}.down.sql"`.
-- **Tiers.** `prototype`, `standard`, `critical`. In `critical`, the compiler requires `protect`, ids and `trace` on every requirement, explicit timeouts, no `advisory` checks, and treats globs that match nothing as failures.
-- **Agent-native.** `--format agent` for loops, `meta hook claude-guard` blocks edits to protected files *before* they happen, and `meta hook claude-stop` keeps Claude Code working until the gate is green.
-- **CI-native.** `--format github` produces inline PR annotations and a job summary; `--format json` gives a stable schema.
-- **One source of truth.** `meta compile --emit markdown` generates human-readable spec docs; `--emit github-actions` generates the CI workflow.
-- **Fast and boring.** A single static binary. Static checks run in parallel and take milliseconds. `meta fmt` keeps specs canonical.
-
-## Install
-
-```sh
-# prebuilt binary (Linux and macOS, x86_64 and arm64)
-curl -fsSL https://raw.githubusercontent.com/karamage/meta-lang/main/install.sh | sh
-
-# or from source (Rust 1.88+)
-cargo install --locked --git https://github.com/karamage/meta-lang meta-lang
-```
-
-This installs the `meta` binary. `git` must be on `PATH`; commands in specs run through `sh`.
-
-## Quick start
-
-```sh
-cd your-repo
-meta init                            # detects Rust / Node / Python / Go and writes gate.meta
-meta check --allow-ruler-changes     # iterate on the spec while it is still uncommitted
-meta lock                            # pin the spec and protected files (you, the human)
-git add gate.meta meta.lock && git commit -m "Add quality gate"
-meta check                           # from now on, this is what agents and CI run
-meta init --claude                   # optional: wire the gate into Claude Code hooks
-```
-
-The spec is part of "the ruler", so `meta check` treats uncommitted edits to it as tampering. Commit gate changes (with a fresh `meta lock`) and the gate is green again.
+and ends with the rules of the game: fix the implementation, not the gate; do not touch protected files; do not add suppressions or skip tests.
 
 ## Using it with coding agents
 
-**Claude Code.** `meta init --claude` merges two hooks into `.claude/settings.json`:
+Coding agents write code faster than anyone can review it, and an agent told to "make the tests pass" will rewrite the tests when that is easier. meta-lang does not try to constrain *how* the agent works. It fixes the **exit**: a deterministic check of the goal that the agent cannot edit and must pass before the loop ends.
 
-- `PreToolUse` → `meta hook claude-guard` refuses `Edit`/`Write` calls on protected files, and `Bash` commands that would rewrite them, *before* they run.
-- `Stop` → `meta hook claude-stop` runs the gate when the agent tries to finish. If the gate fails, the agent report is fed back and the agent keeps working. It can only stop on green. `--max-blocks N` hands control back to a human after N failed attempts.
+**Claude Code.** `meta init --claude` installs two hooks:
 
-**Any agent or loop.** The contract is just an exit code and text:
+- `PreToolUse` → `meta hook claude-guard` refuses edits to protected files, and shell commands that would rewrite them, before they run.
+- `Stop` → `meta hook claude-stop` runs the gate when the agent tries to finish. If it fails, the agent report goes back to the agent and it keeps working. `--max-blocks N` hands control back to a human after N failed attempts.
+
+**Any agent or loop:**
 
 ```sh
 until meta check --format agent > feedback.txt; do
@@ -187,7 +213,9 @@ until meta check --format agent > feedback.txt; do
 done
 ```
 
-**CI.** Gate every pull request against the base branch so even committed tampering is caught. With the bundled GitHub Action:
+`meta compile --emit agent-prompt` renders the verified models as an implementation contract an agent can read before it starts.
+
+**CI.** Check every pull request against the base branch, so even committed tampering is caught:
 
 ```yaml
 - uses: actions/checkout@v4
@@ -198,34 +226,36 @@ done
     spec: gate.meta
 ```
 
-or anywhere else with `meta check --format github --base origin/main`, or generate a workflow with `meta compile --emit github-actions`.
-
-See [docs/agents.md](docs/agents.md) for details.
+or run `meta check --format github --base origin/main` anywhere (`--format sarif` for code scanning, `--format json` for a stable schema). See [docs/agents.md](docs/agents.md).
 
 ## The language at a glance
 
 | Construct | Meaning |
 |---|---|
-| `spec name { ... }` | One gate per file |
-| `tier prototype \| standard \| critical` | How strict the compiler is |
-| `base "origin/main"` | What "added lines" and "changed files" are measured against (default `HEAD`) |
-| `protect "glob", ...` | Files the agent must not change |
-| `let name = "glob" \| /regex/ \| [..]` | Named values |
-| `req ID "title" { ... }` | A requirement: a group of checks with an id |
-| `doc "..."` / `trace "glob"` | Rationale / some file in `glob` must mention the id |
-| `file "path" exists` / `absent` | Presence |
-| `files G [except G] must contain P` | Every selected file matches |
-| `files G must not contain P` | No selected file matches; reports every hit |
-| `files G must have at most N lines` | Size limit |
-| `files G must not import "module", ...` | Architecture boundary |
-| `added lines in G must not contain P` | Diff-aware ban |
-| `each "a/{x}.up" requires "a/{x}.down"` | Pairing rule with captures |
-| `run "cmd" [in, timeout, env, stdin] expect ...` | Command with expectations |
-| `cases "cmd {col}" { \| col \| stdout \| exit \| ... }` | Example table |
-| `forall x in int(0, 9), s in string(1, 8) { run ... }` | Property test with shrinking |
-| `hint "..."` / `advisory` | Fix-it text / warn instead of fail |
+| `type T = A \| B`, `type R { f: T }`, `Int where self >= 0` | Enums, records, refinement types |
+| `fn f(x: Int) -> Int = ...` | Pure, total function |
+| `law Name { forall x in T: p }` | Property that must hold |
+| `decision d(a: A, b: B) -> R { \| a \| b \| -> \| r \| ... }` | Decision table, proved complete and consistent |
+| `machine M { state, init, terminal, invariant, action { require, step, ensure } }` | State machine, model-checked |
+| `bind json "cmd"` / `bind cli "cmd {arg}"` | Hold an implementation to a table or machine |
+| `include "shared.meta"` | Share types, functions and laws |
+| `spec name { tier ...; base ...; protect ... }` | One gate per file; strictness; diff base; the ruler |
+| `req ID "title" { ... }` | A requirement: models and checks under one id |
+| `file`, `files ... must (not) contain`, `must not import`, `layers`, `must have acyclic imports` | Static checks |
+| `added lines in G must not contain P` | Diff-aware bans |
+| `each "a/{x}.up" requires "a/{x}.down"` | Pairing rules |
+| `json "file" { ".path" == v }` | Structured-file assertions |
+| `run`, `cases`, `forall` | Commands, example tables, property tests |
+| `hint "..."`, `advisory` | Fix-it text, warn instead of fail |
 
-Full reference: [docs/language.md](docs/language.md). Diagnostics: [docs/diagnostics.md](docs/diagnostics.md). Examples: [examples/](examples/).
+Reference: [docs/language.md](docs/language.md). Diagnostics: [docs/diagnostics.md](docs/diagnostics.md). Examples: [examples/](examples/).
+
+## Tooling
+
+- `meta fmt` formats specs canonically (tables aligned, comments kept).
+- `meta lsp` is a built-in language server: diagnostics with counterexamples as you type, hover, document symbols, formatting.
+- `meta compile --emit` produces `markdown` (living docs with Mermaid state diagrams and truth tables), `tla`, `smt2`, `agent-prompt`, `json`, `plan` and `github-actions`.
+- [editors/vscode](editors/vscode) has syntax highlighting.
 
 ## Match the gate to the stakes
 
@@ -233,38 +263,32 @@ Full reference: [docs/language.md](docs/language.md). Diagnostics: [docs/diagnos
 |---|---|---|---|
 | Throwaway prototype, internal script | Fix it in a minute | `prototype` | build passes, smoke test, no secrets |
 | UI and everyday product work | Users get confused | `standard` | tests, lint, boundaries, no escape hatches |
-| Auth, payments, migrations | Money and trust | `critical` | everything above, traced to tests, locked ruler, property tests, round-trip checks |
+| Auth, payments, migrations | Money and trust | `critical` | everything above, every rule traced to a test, locked ruler, verified models |
 
-The model can be the same in every row. Only the exit changes, which keeps prototypes fast and critical code safe.
-
-## Design principles
-
-1. **Constrain the exit, not the process.** Procedures break on irregular tasks. Goal conditions do not.
-2. **The one being measured cannot touch the ruler.** Protection is part of the language, not an afterthought in a shell script.
-3. **Fail fast and deterministically, with a fix.** Static checks return in milliseconds. Every failure says where, what and how, because a precise error is the best prompt.
-
-meta-lang gates itself: see [`gate.meta`](gate.meta).
+Tiers change what the compiler accepts. In `critical`, every requirement needs an id and a `trace`, every command a timeout, `protect` and `meta.lock` are mandatory, and checks may not be `advisory`.
 
 ## FAQ
 
-**Is this formal verification?** No. meta-lang checks observable properties of a codebase and its behaviour, not proofs about all executions. It sits between a linter and TLA+/Dafny: much cheaper to write than proofs, and much more precise than prose.
+**Is this formal verification?** For the models, yes, within stated bounds: decision tables are proved exactly, and state machines are model-checked exhaustively when their state space is finite and small enough, with the output saying when it was bounded instead. For the implementation, no: `bind` is conformance testing driven by the model. It is much stronger than hand-written examples, and it is still testing.
 
-**Why not just a shell script?** You can write one, and you'll eventually reimplement ruler protection, diff parsing, timeouts, readable failures and a test runner. You'll also find typos in it only when it silently passes. meta-lang does all of that, and its compiler rejects the typos.
+**Do I have to write formal models?** No. Many gates are only codebase rules. Add a decision table where the rules are subtle, and a machine where the states are.
 
-**Can the agent just run `meta lock`?** `claude-guard` blocks it, and `meta.lock` is itself protected by the git diff check: a re-lock shows up as a change to a protected file. In CI, diffing against `origin/main` catches even committed tampering.
+**Why not a shell script?** You would end up rebuilding ruler protection, diff parsing, timeouts, readable failures and a test runner, and you would find its typos only when it passes silently. The meta-lang compiler rejects typos, unknown names, invalid regexes and contradictory types before anything runs.
 
-**Windows?** Commands run through `sh` (set `META_SHELL` to override). Git Bash or WSL work; native Windows support is on the roadmap.
+**Can the agent just run `meta lock`?** `claude-guard` blocks it, and a re-lock shows up as a change to a protected file in the git diff. In CI, diffing against `origin/main` catches even committed tampering.
+
+**Windows?** Commands run through `sh` (set `META_SHELL` to override). Git Bash and WSL work; native Windows support is on the roadmap.
 
 ## Roadmap
 
-- `json`/`yaml` assertions (`json "package.json" at ".scripts.test" exists`)
-- Includes and shareable gate packages
-- LSP and editor integrations beyond syntax highlighting ([editors/vscode](editors/vscode))
+- Shareable gate packages (versioned `include`s)
+- A VS Code extension that starts `meta lsp`
+- `yaml` and `toml` assertions next to `json`
 - Native Windows shell support
 
 ## Contributing
 
-Issues and PRs are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). Every change must pass `meta check`.
+Issues and PRs are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). Every change must pass `meta check`, which runs this repository's own [`gate.meta`](gate.meta).
 
 ## License
 

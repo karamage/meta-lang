@@ -1,0 +1,85 @@
+// An escrow service, specified once and checked twice:
+//   meta verify examples/escrow/escrow.meta   proves the model itself
+//   meta check  examples/escrow/escrow.meta   proves escrow.py implements it
+
+type Status = Open | Funded | Disputed | Released | Refunded
+type Cents = Int where self >= 0 and self <= 10_000
+type Plan = Free | Pro
+
+spec escrow {
+  tier standard
+
+  req FEE-001 "Fees are total, unambiguous and never exceed the amount" {
+    decision fee(plan: Plan, amount: Cents) -> Cents {
+      doc "Platform fee in cents."
+      | plan | amount         | -> | fee |
+      | Free | 0..=999        | -> | 0   |
+      | Free | 1_000..=10_000 | -> | 50  |
+      | Pro  | _              | -> | 0   |
+      bind json "python3 escrow.py fee"
+    }
+    law FeeNeverExceedsAmount {
+      forall p in Plan, a in Cents: fee(p, a) <= a
+    }
+  }
+
+  req ESC-001 "Money is conserved and a dispute freezes the funds" {
+    machine Escrow {
+      state {
+        status: Status,
+        held: Cents,
+      }
+
+      init {
+        status: Open,
+        held: 0,
+      }
+
+      terminal {
+        status in [Released, Refunded]
+      }
+
+      invariant Conservation {
+        status in [Funded, Disputed] iff held > 0
+      }
+
+      action deposit(amount: Int where self in [100, 2_500]) {
+        require status == Open
+        step {
+          status = Funded
+          held = amount
+        }
+      }
+
+      action dispute() {
+        require status == Funded
+        step {
+          status = Disputed
+        }
+      }
+
+      action release() {
+        require status == Funded
+        step {
+          status = Released
+          held = 0
+        }
+        ensure status == Released
+      }
+
+      action refund() {
+        require status in [Funded, Disputed]
+        step {
+          status = Refunded
+          held = 0
+        }
+      }
+
+      bind json "python3 escrow.py machine" {
+        traces 20
+        steps 8
+        seed 7
+      }
+    }
+  }
+}

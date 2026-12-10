@@ -32,3 +32,12 @@ pub fn paint(text: &str, tone: Tone, color: bool) -> String {
     let s = style(tone);
     format!("{}{text}{}", s.render(), s.render_reset())
 }
+
+/// English plural suffix: `""` for one, `"s"` otherwise.
+pub fn plural(n: usize) -> &'static str {
+    if n == 1 {
+        ""
+    } else {
+        "s"
+    }
+}

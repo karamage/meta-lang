@@ -1,13 +1,17 @@
-//! Turning reports and diagnostics into text for humans, agents and machines.
+//! Turning reports, formal proof certificates, and compiler diagnostics into
+//! text for humans, AI agents, GitHub Actions, and SARIF 2.1.0 consumers.
 
 pub mod agent;
 pub mod github;
 pub mod human;
+pub mod sarif;
 
 use serde_json::json;
 
 use crate::diag::{self, Diagnostic, Source};
 use crate::engine::Report;
+use crate::ir::Gate;
+use crate::style::{paint, Tone};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -19,10 +23,12 @@ pub enum Format {
     Json,
     /// GitHub Actions workflow commands plus a plain human report.
     Github,
+    /// SARIF 2.1.0 JSON for GitHub Code Scanning and IDE viewers.
+    Sarif,
 }
 
 impl Format {
-    pub const NAMES: [&'static str; 4] = ["human", "agent", "json", "github"];
+    pub const NAMES: [&'static str; 5] = ["human", "agent", "json", "github", "sarif"];
 
     pub fn parse(s: &str) -> Option<Format> {
         Some(match s {
@@ -30,6 +36,7 @@ impl Format {
             "agent" => Format::Agent,
             "json" => Format::Json,
             "github" => Format::Github,
+            "sarif" => Format::Sarif,
             _ => return None,
         })
     }
@@ -56,7 +63,129 @@ pub fn render(report: &Report, format: Format, opts: &RenderOptions) -> String {
             ));
             s
         }
+        Format::Sarif => sarif::render(report),
     }
+}
+
+/// Render the `meta verify` formal verification certificate.
+pub fn render_verify(gate: &Gate, spec_rel: &str, format: Format, color: bool) -> String {
+    let p = &gate.proof;
+    match format {
+        Format::Json => {
+            serde_json::to_string_pretty(&json!({
+                "schema": 1,
+                "spec": spec_rel,
+                "gate": gate.name,
+                "tier": gate.tier,
+                "verified": true,
+                "proof": p,
+            }))
+            .expect("json")
+                + "\n"
+        }
+        Format::Sarif => sarif::render_diagnostics(&[], &Source::new(spec_rel, "")),
+        Format::Agent => {
+            let mut out = format!(
+                "SPEC VERIFIED: `{}` (spec {}, tier {})\nSUMMARY: {}\n",
+                gate.name,
+                spec_rel,
+                gate.tier.name(),
+                p.summary_line()
+            );
+            for l in &p.laws {
+                out.push_str(&format!("- law {}: {}\n", l.name, l.verdict()));
+            }
+            for d in &p.decisions {
+                out.push_str(&format!("- decision {}: {}\n", d.name, d.verdict()));
+            }
+            for m in &p.machines {
+                out.push_str(&format!(
+                    "- machine {}: {}; {} conformance trace(s) synthesized\n",
+                    m.name,
+                    m.verdict(),
+                    m.traces.len()
+                ));
+            }
+            out
+        }
+        Format::Human | Format::Github => {
+            let c = color && format == Format::Human;
+            let mut out = format!(
+                "{} {}  {}\n\n",
+                paint("meta verify", Tone::Accent, c),
+                paint(&gate.name, Tone::Strong, c),
+                paint(
+                    &format!("tier {} · {}", gate.tier.name(), spec_rel),
+                    Tone::Dim,
+                    c
+                )
+            );
+            let mut rows: Vec<(String, String)> = Vec::new();
+            if p.types_checked + p.functions_checked > 0 {
+                rows.push((
+                    "types".into(),
+                    format!(
+                        "{} inhabited, {} typechecked",
+                        count(p.types_checked, "type"),
+                        count(p.functions_checked, "function")
+                    ),
+                ));
+            }
+            for l in &p.laws {
+                rows.push((format!("law {}", l.name), l.verdict()));
+            }
+            for d in &p.decisions {
+                rows.push((format!("decision {}", d.name), d.verdict()));
+            }
+            for m in &p.machines {
+                rows.push((format!("machine {}", m.name), m.verdict()));
+            }
+            let width = rows
+                .iter()
+                .map(|(k, _)| k.chars().count())
+                .max()
+                .unwrap_or(0);
+            for (label, detail) in &rows {
+                out.push_str(&format!(
+                    "  {} {}  {}\n",
+                    paint("✓", Tone::Ok, c),
+                    paint(&format!("{label:<width$}"), Tone::Strong, c),
+                    paint(detail, Tone::Dim, c)
+                ));
+            }
+            if rows.is_empty() {
+                out.push_str(&format!(
+                    "  {}\n",
+                    paint(
+                        "no types, laws, decision tables or machines to verify",
+                        Tone::Dim,
+                        c
+                    )
+                ));
+            }
+            let mut tally = Vec::new();
+            for (n, what) in [
+                (p.laws.len(), "law"),
+                (p.decisions.len(), "decision table"),
+                (p.machines.len(), "machine"),
+            ] {
+                if n > 0 {
+                    tally.push(count(n, what));
+                }
+            }
+            tally.push(format!("{:.1}ms", p.duration_us as f64 / 1000.0));
+            out.push_str(&format!(
+                "\n  {}  {}\n",
+                paint("SPEC VERIFIED", Tone::Ok, c),
+                paint(&tally.join(" · "), Tone::Dim, c)
+            ));
+            out
+        }
+    }
+}
+
+fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", plural(n))
 }
 
 /// Render compiler diagnostics in the requested format.
@@ -92,6 +221,7 @@ pub fn render_diagnostics(
             .expect("json")
                 + "\n"
         }
+        Format::Sarif => sarif::render_diagnostics(diags, src),
         Format::Github => {
             let mut out = String::new();
             for d in diags {
@@ -115,8 +245,8 @@ pub fn render_diagnostics(
             let mut out = String::new();
             if errors > 0 {
                 out.push_str(&format!(
-                    "SPEC ERROR: the gate spec `{}` does not compile, so the quality gate cannot run.\n\
-                     The spec is protected; do not edit it to make the gate pass. Stop and report these errors to a human.\n\n",
+                    "SPEC ERROR: the gate spec `{}` failed formal verification or compilation, so the quality gate cannot run.\n\
+                     If the spec is protected, stop and report these errors to a human.\n\n",
                     src.name
                 ));
             }
@@ -158,10 +288,4 @@ fn plain_diagnostics(
     out
 }
 
-pub fn plural(n: usize) -> &'static str {
-    if n == 1 {
-        ""
-    } else {
-        "s"
-    }
-}
+pub use crate::style::plural;

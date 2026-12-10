@@ -22,7 +22,7 @@ pub fn render(report: &Report, opts: &RenderOptions) -> String {
     let c = opts.color;
     let mut out = String::new();
     out.push_str(&format!(
-        "{} {}  {}\n\n",
+        "{} {}  {}\n",
         paint("meta", Tone::Accent, c),
         paint(&report.gate, Tone::Strong, c),
         paint(
@@ -36,6 +36,18 @@ pub fn render(report: &Report, opts: &RenderOptions) -> String {
             c
         ),
     ));
+    if report.proof.has_formal_models() {
+        out.push_str(&format!(
+            "  {} {}\n",
+            paint("⊢", Tone::Accent, c),
+            paint(
+                &format!("verified spec: {}", report.proof.summary_line()),
+                Tone::Dim,
+                c
+            )
+        ));
+    }
+    out.push('\n');
 
     for req in &report.requirements {
         let (id, title) = match (&req.id, &req.title) {
@@ -142,10 +154,12 @@ fn render_check(out: &mut String, check: &CheckReport, opts: &RenderOptions) {
             ));
         }
         if let Some(s) = &f.snippet {
-            out.push_str(&format!(
-                "          {}\n",
-                paint(&format!("│ {s}"), Tone::Dim, c)
-            ));
+            for line in s.lines() {
+                out.push_str(&format!(
+                    "          {}\n",
+                    paint(&format!("│ {line}"), Tone::Dim, c)
+                ));
+            }
         }
     }
     if check.omitted_findings > 0 {
@@ -182,6 +196,8 @@ fn render_check(out: &mut String, check: &CheckReport, opts: &RenderOptions) {
                 paint(&format!("{name}{more}:"), Tone::Dim, c)
             ));
             for line in text.lines() {
+                // Humans get a readable excerpt; `--format agent`/`json` keep the full line.
+                let line = clip(line, 120);
                 out.push_str(&format!(
                     "          {}\n",
                     paint(&format!("│ {line}"), Tone::Dim, c)
@@ -194,4 +210,14 @@ fn render_check(out: &mut String, check: &CheckReport, opts: &RenderOptions) {
         paint("→", Tone::Accent, c),
         check.hint
     ));
+}
+
+/// Shorten `line` to at most `max` characters, saying how much was cut.
+fn clip(line: &str, max: usize) -> String {
+    let n = line.chars().count();
+    if n <= max {
+        return line.to_string();
+    }
+    let head: String = line.chars().take(max).collect();
+    format!("{head}… ({} more chars)", n - max)
 }

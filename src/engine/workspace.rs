@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+pub use crate::engine::fs::{read_text, to_slash};
 use crate::engine::git::{self, GitState};
 
 pub struct Workspace {
@@ -56,24 +57,6 @@ impl Workspace {
     pub fn read_text(&self, rel: &str) -> Option<String> {
         read_text(&self.abs(rel))
     }
-}
-
-pub fn read_text(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    if bytes[..bytes.len().min(8192)].contains(&0) {
-        return None;
-    }
-    Some(match String::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-    })
-}
-
-pub fn to_slash(p: &Path) -> String {
-    p.components()
-        .map(|c| c.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
 }
 
 /// Byte offsets where each line starts.

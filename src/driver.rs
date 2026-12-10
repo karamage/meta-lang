@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::compile::{compile, Compiled};
+use crate::compile::{compile_with_dir, Compiled};
 use crate::diag::Source;
 use crate::engine::workspace::to_slash;
 
@@ -10,6 +10,8 @@ pub const DEFAULT_SPEC: &str = "gate.meta";
 
 pub struct Loaded {
     pub src: Source,
+    /// Directory containing the spec file itself (used to resolve `include`s).
+    pub spec_dir: PathBuf,
     /// Directory every glob in the spec is relative to.
     pub root: PathBuf,
     /// The spec's path relative to `root`.
@@ -29,14 +31,15 @@ pub fn load(spec: &Path, root: Option<&Path>) -> Result<Loaded, String> {
     let abs = spec
         .canonicalize()
         .map_err(|e| format!("cannot resolve `{}`: {e}", spec.display()))?;
+    let spec_dir = abs
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
     let root = match root {
         Some(r) => r
             .canonicalize()
             .map_err(|e| format!("cannot resolve root `{}`: {e}", r.display()))?,
-        None => abs
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from(".")),
+        None => spec_dir.clone(),
     };
     let rel = abs.strip_prefix(&root).map_err(|_| {
         format!(
@@ -47,7 +50,10 @@ pub fn load(spec: &Path, root: Option<&Path>) -> Result<Loaded, String> {
     })?;
     let spec_rel = to_slash(rel);
     Ok(Loaded {
-        src: Source::new(spec_rel.clone(), text),
+        // Diagnostics name the file the way the user typed it, so the
+        // `--> path:line:col` location is clickable from their shell.
+        src: Source::new(spec.to_string_lossy().replace('\\', "/"), text),
+        spec_dir,
         root,
         spec_rel,
     })
@@ -55,6 +61,6 @@ pub fn load(spec: &Path, root: Option<&Path>) -> Result<Loaded, String> {
 
 impl Loaded {
     pub fn compile(&self) -> Compiled {
-        compile(&self.src)
+        compile_with_dir(&self.src, Some(&self.spec_dir))
     }
 }

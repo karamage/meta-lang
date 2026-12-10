@@ -3,49 +3,123 @@
   "name": "meta-lang",
   "scopeName": "source.meta-lang",
   "patterns": [
-    { "include": "#comment" },
-    { "include": "#triple-string" },
-    { "include": "#string" },
-    { "include": "#regex" },
-    { "include": "#table" },
-    { "include": "#duration" },
-    { "include": "#number" },
-    { "include": "#declaration" },
-    { "include": "#keyword" },
-    { "include": "#builtin" }
+    {
+      "include": "#comment"
+    },
+    {
+      "include": "#triple-string"
+    },
+    {
+      "include": "#string"
+    },
+    {
+      "include": "#regex"
+    },
+    {
+      "include": "#table"
+    },
+    {
+      "include": "#duration"
+    },
+    {
+      "include": "#number"
+    },
+    {
+      "include": "#declaration"
+    },
+    {
+      "include": "#keyword"
+    },
+    {
+      "include": "#builtin"
+    }
   ],
   "repository": {
-    "comment": { "name": "comment.line.double-slash.meta-lang", "match": "//.*$" },
-    "triple-string": { "name": "string.quoted.triple.meta-lang", "begin": "\"\"\"", "end": "\"\"\"" },
+    "comment": {
+      "name": "comment.line.double-slash.meta-lang",
+      "match": "//.*$"
+    },
+    "triple-string": {
+      "name": "string.quoted.triple.meta-lang",
+      "begin": "\"\"\"",
+      "end": "\"\"\""
+    },
     "string": {
       "name": "string.quoted.double.meta-lang",
       "begin": "\"",
       "end": "\"",
       "patterns": [
-        { "name": "constant.character.escape.meta-lang", "match": "\\\\[ntr0\\\\\"]" },
-        { "name": "variable.other.placeholder.meta-lang", "match": "(?<!\\$)\\{[A-Za-z_][A-Za-z0-9_-]*\\}" }
+        {
+          "name": "constant.character.escape.meta-lang",
+          "match": "\\\\[ntr0\\\\\"]"
+        },
+        {
+          "name": "variable.other.placeholder.meta-lang",
+          "match": "(?<!\\$)\\{[A-Za-z_][A-Za-z0-9_-]*\\}"
+        }
       ]
     },
     "regex": {
       "name": "string.regexp.meta-lang",
       "match": "(?<![\\w)\\]])/(?![/*])(?:\\\\.|\\[(?:\\\\.|[^\\]])*\\]|[^/\\\\\\n])+/[imsxU]*"
     },
-    "table": { "name": "punctuation.separator.table.meta-lang", "match": "\\|" },
-    "duration": { "name": "constant.numeric.duration.meta-lang", "match": "\\b\\d[\\d_]*(?:ms|s|m|h)\\b" },
-    "number": { "name": "constant.numeric.meta-lang", "match": "-?\\b\\d[\\d_]*\\b" },
+    "table": {
+      "name": "punctuation.separator.table.meta-lang",
+      "match": "\\|"
+    },
+    "duration": {
+      "name": "constant.numeric.duration.meta-lang",
+      "match": "\\b\\d[\\d_]*(?:ms|s|m|h)\\b"
+    },
+    "number": {
+      "name": "constant.numeric.meta-lang",
+      "match": "-?\\b\\d[\\d_]*\\b"
+    },
     "declaration": {
-      "match": "\\b(spec|req|let)\\s+([A-Za-z_][A-Za-z0-9_-]*)",
-      "captures": {
-        "1": { "name": "keyword.declaration.meta-lang" },
-        "2": { "name": "entity.name.meta-lang" }
-      }
+      "patterns": [
+        {
+          "match": "\\b(spec|req|let|type|fn|law|decision|machine|invariant|action)\\s+([A-Za-z_][A-Za-z0-9_-]*)",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.meta-lang"
+            },
+            "2": {
+              "name": "entity.name.meta-lang"
+            }
+          }
+        },
+        {
+          "match": "\\b(include)\\b",
+          "name": "keyword.control.import.meta-lang"
+        }
+      ]
     },
     "keyword": {
       "patterns": [
-        { "name": "keyword.control.meta-lang", "match": "\\b(tier|base|protect|doc|trace|file|files|added|lines|each|requires|run|cases|forall|runs|seed|expect|hint|advisory)\\b" },
-        { "name": "keyword.operator.meta-lang", "match": "\\b(must|not|contain|contains|matches|equals|import|have|at|most|in|except|exists|absent|is|empty|timeout|env|stdin)\\b" },
-        { "name": "constant.language.meta-lang", "match": "\\b(prototype|standard|critical|exit|nonzero|stdout|stderr|_)\\b" },
-        { "name": "support.function.generator.meta-lang", "match": "\\b(int|string|one_of|bool)(?=\\s*\\()" }
+        {
+          "name": "keyword.control.meta-lang",
+          "match": "\\b(tier|base|protect|doc|trace|file|files|added|lines|each|requires|run|cases|forall|runs|seed|expect|hint|advisory|layers|json|state|init|terminal|require|step|ensure|verify|bind|policy|traces|steps|depth|max_states|deadlocks|reachability|if|then|else|match|with)\\b"
+        },
+        {
+          "name": "keyword.operator.meta-lang",
+          "match": "\\b(must|not|and|or|implies|iff|contain|contains|matches|equals|import|imports|acyclic|have|at|most|in|except|exists|absent|has_key|is|empty|timeout|env|stdin|where|cwd)\\b"
+        },
+        {
+          "name": "keyword.operator.symbol.meta-lang",
+          "match": "=>|<=>|->|\\.\\.=|\\.\\.|==|!=|<=|>="
+        },
+        {
+          "name": "constant.language.meta-lang",
+          "match": "\\b(prototype|standard|critical|exit|nonzero|stdout|stderr|true|false|None|self|old|cli|disjoint|first_match|_)\\b"
+        },
+        {
+          "name": "support.type.meta-lang",
+          "match": "\\b(Int|Bool|Str|List|Set|Option)\\b"
+        },
+        {
+          "name": "support.function.meta-lang",
+          "match": "\\b(int|string|one_of|bool|Some|abs|min|max|clamp|len|is_empty|sum|starts_with|ends_with|is_some|is_none|unwrap_or)(?=\\s*\\()"
+        }
       ]
     },
     "builtin": {

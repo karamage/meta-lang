@@ -1,11 +1,16 @@
-//! The compiled gate plan: what `meta check` executes.
+//! The compiled gate plan: what `meta check` and `meta verify` produce and execute.
 //!
-//! Every regex and glob in here has already been validated by the compiler,
-//! so the engine never meets a malformed pattern at run time.
+//! Every formal model in [`Gate::proof`] has already passed static typechecking
+//! and compile-time formal verification, and every regex, glob, JSON selector,
+//! and command template has been validated.
 
 use globset::GlobSet;
 use regex::Regex;
 use serde::{Serialize, Serializer};
+
+use crate::sema::SemanticModel;
+use crate::syntax::ast::BindProtocol;
+use crate::verify::{DecisionVector, ProofCertificate, VerifiedDecision, VerifiedMachine};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -43,6 +48,9 @@ pub struct Gate {
     /// Git ref that changes are measured against. `None` means `HEAD`.
     pub base: Option<String>,
     pub protect: FileSet,
+    pub proof: ProofCertificate,
+    #[serde(skip)]
+    pub model: SemanticModel,
     pub requirements: Vec<Requirement>,
 }
 
@@ -92,7 +100,11 @@ impl Check {
     pub fn is_exec(&self) -> bool {
         matches!(
             self.kind,
-            CheckKind::Run(_) | CheckKind::Cases(_) | CheckKind::Forall(_)
+            CheckKind::Run(_)
+                | CheckKind::Cases(_)
+                | CheckKind::Forall(_)
+                | CheckKind::DecisionConform(_)
+                | CheckKind::MachineConform(_)
         )
     }
 
@@ -107,7 +119,9 @@ impl Check {
         }
         match &self.kind {
             CheckKind::FileExists(p) => format!("Create `{p}`."),
-            CheckKind::FileAbsent(p) => format!("Delete `{p}`; it must not be part of the change."),
+            CheckKind::FileAbsent(p) => {
+                format!("Delete `{p}`; it must not be part of the change.")
+            }
             CheckKind::Contains { pattern, .. } => {
                 format!("Every selected file must contain {}.", pattern.source)
             }
@@ -117,8 +131,14 @@ impl Check {
             CheckKind::MaxLines { max, .. } => {
                 format!("Split the file into smaller modules (limit: {max} lines).")
             }
-            CheckKind::NoImport { .. } => {
-                "Remove the import and depend on an abstraction that lives on the allowed side of the boundary.".into()
+            CheckKind::NoImport { .. } | CheckKind::Layers { .. } => {
+                "Remove this import. Depend on an interface defined on the allowed side of the boundary instead.".into()
+            }
+            CheckKind::AcyclicImports { .. } => {
+                "Break the dependency cycle by extracting shared types or inverting one edge.".into()
+            }
+            CheckKind::Json { path, .. } => {
+                format!("Update `{path}` so every structured JSON contract rule holds.")
             }
             CheckKind::AddedLines { .. } => {
                 "Take these lines out of your change and fix the underlying problem instead.".into()
@@ -126,6 +146,17 @@ impl Check {
             CheckKind::Each { .. } => "Create the missing counterpart file(s).".into(),
             CheckKind::Trace { id, .. } => format!(
                 "Add a test that covers this requirement and mentions `{id}` (in its name or a comment)."
+            ),
+            CheckKind::FormalProof { .. } => {
+                "Fix the formal specification so all invariants, laws, and completeness obligations hold.".into()
+            }
+            CheckKind::DecisionConform(p) => format!(
+                "Make the implementation of `{}` return what the decision table says for these inputs.",
+                p.decision_name
+            ),
+            CheckKind::MachineConform(p) => format!(
+                "Make the implementation follow `{}`: accept an action exactly when its `require` holds, end in the state `step` predicts, and leave the state unchanged when it rejects.",
+                p.machine.name
             ),
             CheckKind::Run(_) | CheckKind::Cases(_) | CheckKind::Forall(_) => {
                 "Fix the implementation until the command meets its expectations. Read the output above.".into()
@@ -186,6 +217,70 @@ impl FileSet {
     }
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct LayerSpec {
+    pub index: usize,
+    pub label: String,
+    pub files: FileSet,
+    pub targets: Vec<ImportTarget>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub enum CompiledJsonOp {
+    Exists,
+    Absent,
+    Eq(serde_json::Value),
+    Ne(serde_json::Value),
+    Lt(i64),
+    Le(i64),
+    Gt(i64),
+    Ge(i64),
+    Contains(String),
+    Matches(Pattern),
+    HasKey(String),
+    NotHasKey(String),
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CompiledJsonRule {
+    pub selector: String,
+    pub op: CompiledJsonOp,
+    pub line: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    Cli,
+    Json,
+}
+
+impl From<BindProtocol> for Protocol {
+    fn from(p: BindProtocol) -> Self {
+        match p {
+            BindProtocol::Cli => Protocol::Cli,
+            BindProtocol::Json => Protocol::Json,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DecisionConformPlan {
+    pub decision_name: String,
+    pub protocol: Protocol,
+    pub run: RunPlan,
+    pub vectors: Vec<DecisionVector>,
+    #[serde(skip)]
+    pub verified: VerifiedDecision,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MachineConformPlan {
+    pub protocol: Protocol,
+    pub run: RunPlan,
+    pub machine: VerifiedMachine,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CheckKind {
@@ -207,6 +302,16 @@ pub enum CheckKind {
         files: FileSet,
         targets: Vec<ImportTarget>,
     },
+    AcyclicImports {
+        files: FileSet,
+    },
+    Layers {
+        layers: Vec<LayerSpec>,
+    },
+    Json {
+        path: String,
+        rules: Vec<CompiledJsonRule>,
+    },
     AddedLines {
         files: FileSet,
         pattern: Pattern,
@@ -219,6 +324,13 @@ pub enum CheckKind {
         id: String,
         files: FileSet,
     },
+    FormalProof {
+        kind: &'static str,
+        name: String,
+        summary: String,
+    },
+    DecisionConform(DecisionConformPlan),
+    MachineConform(MachineConformPlan),
     Run(RunPlan),
     Cases(CasesPlan),
     Forall(ForallPlan),
@@ -229,7 +341,7 @@ pub enum CheckKind {
 }
 
 impl CheckKind {
-    /// Stable machine name of the check kind, used in JSON output.
+    /// Stable machine name of the check kind, used in JSON and SARIF output.
     pub fn name(&self) -> &'static str {
         match self {
             CheckKind::FileExists(_) => "file_exists",
@@ -238,9 +350,15 @@ impl CheckKind {
             CheckKind::NotContains { .. } => "not_contains",
             CheckKind::MaxLines { .. } => "max_lines",
             CheckKind::NoImport { .. } => "no_import",
+            CheckKind::AcyclicImports { .. } => "acyclic_imports",
+            CheckKind::Layers { .. } => "layers",
+            CheckKind::Json { .. } => "json",
             CheckKind::AddedLines { .. } => "added_lines",
             CheckKind::Each { .. } => "each",
             CheckKind::Trace { .. } => "trace",
+            CheckKind::FormalProof { .. } => "formal_proof",
+            CheckKind::DecisionConform(_) => "decision_conform",
+            CheckKind::MachineConform(_) => "machine_conform",
             CheckKind::Run(_) => "run",
             CheckKind::Cases(_) => "cases",
             CheckKind::Forall(_) => "forall",

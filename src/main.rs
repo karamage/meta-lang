@@ -10,7 +10,7 @@ use meta_lang::engine::{self, Options};
 use meta_lang::hook::{self, Guard};
 use meta_lang::report::{self, Format, RenderOptions};
 use meta_lang::style::{paint, Tone};
-use meta_lang::{fmt, init, lock};
+use meta_lang::{fmt, init, lock, lsp};
 
 const EXIT_PASS: u8 = 0;
 const EXIT_FAIL: u8 = 1;
@@ -20,11 +20,12 @@ const EXIT_ERROR: u8 = 2;
 #[command(
     name = "meta",
     version,
-    about = "Compile specifications into deterministic Quality Gates.",
-    long_about = "meta-lang compiles a `.meta` specification into a deterministic Quality Gate.\n\
-                  Write your definition of done once; every agent loop, hook and CI run\n\
-                  then enforces it the same way, in seconds, with fix-it instructions.",
-    after_help = "Exit codes: 0 = gate passed, 1 = gate failed, 2 = spec or usage error.\n\
+    about = "Formally verify specifications and compile them into deterministic Quality Gates.",
+    long_about = "meta-lang is a formal specification language that verifies your spec first\n\
+                  (refinement types, algebraic laws, exhaustive/conflict-free decision tables,\n\
+                  bounded model-checked state machines) and compiles it directly into an\n\
+                  executable Quality Gate for your codebase, CI, and AI coding agents.",
+    after_help = "Exit codes: 0 = verified / gate passed, 1 = gate failed, 2 = spec or usage error.\n\
                   Docs: https://github.com/karamage/meta-lang"
 )]
 struct Cli {
@@ -42,10 +43,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Compile the spec and run the quality gate.
+    /// Formally verify types, laws, decision tables, and state machines without running commands.
+    Verify(VerifyArgs),
+    /// Formally verify the spec, compile it, and execute the full Quality Gate.
     Check(CheckArgs),
-    /// Compile the spec without running it; optionally emit derived artifacts.
+    /// Compile the spec and emit derived artifacts (markdown, tla, smt2, agent-prompt, json, plan, github-actions).
     Compile(CompileArgs),
+    /// Start the built-in Language Server Protocol (JSON-RPC 2.0) server over stdio.
+    Lsp,
     /// Pin the spec and every protected file in meta.lock (human maintainers only).
     Lock(LockArgs),
     /// Format .meta files canonically.
@@ -68,10 +73,19 @@ struct SpecArgs {
 }
 
 #[derive(Args)]
+struct VerifyArgs {
+    #[command(flatten)]
+    spec: SpecArgs,
+    /// Output format: human, agent, json, github or sarif.
+    #[arg(long, short, default_value = "human", value_parser = parse_format)]
+    format: Format,
+}
+
+#[derive(Args)]
 struct CheckArgs {
     #[command(flatten)]
     spec: SpecArgs,
-    /// Output format: human, agent, json or github.
+    /// Output format: human, agent, json, github or sarif.
     #[arg(long, short, default_value = "human", value_parser = parse_format)]
     format: Format,
     /// Git ref to diff against (overrides the spec's `base`).
@@ -95,13 +109,13 @@ struct CheckArgs {
 struct CompileArgs {
     #[command(flatten)]
     spec: SpecArgs,
-    /// What to emit: plan, json, markdown or github-actions.
+    /// What to emit: plan, json, markdown, tla, smt2, agent-prompt or github-actions.
     #[arg(long, short, default_value = "plan", value_parser = parse_emit)]
     emit: Emit,
     /// Write the output to a file instead of stdout.
     #[arg(long, short)]
     output: Option<PathBuf>,
-    /// Format for compiler diagnostics: human or json.
+    /// Format for compiler diagnostics: human, json or sarif.
     #[arg(long, default_value = "human", value_parser = parse_format)]
     message_format: Format,
 }
@@ -172,8 +186,13 @@ fn main() -> ExitCode {
     let color_out = decide(std::io::stdout().is_terminal());
     let color_err = decide(std::io::stderr().is_terminal());
     let code = match cli.command {
+        Cmd::Verify(a) => cmd_verify(a, color_out, color_err),
         Cmd::Check(a) => cmd_check(a, color_out, color_err),
         Cmd::Compile(a) => cmd_compile(a, color_err),
+        Cmd::Lsp => match lsp::serve_stdio() {
+            Ok(()) => EXIT_PASS,
+            Err(e) => fail(&format!("lsp error: {e}"), color_err),
+        },
         Cmd::Lock(a) => cmd_lock(a, color_err),
         Cmd::Fmt(a) => cmd_fmt(a, color_err),
         Cmd::Init(a) => cmd_init(a, color_out),
@@ -186,6 +205,37 @@ fn main() -> ExitCode {
 fn fail(msg: &str, color: bool) -> u8 {
     eprintln!("{} {msg}", paint("error:", Tone::Error, color));
     EXIT_ERROR
+}
+
+fn cmd_verify(a: VerifyArgs, color_out: bool, color_err: bool) -> u8 {
+    let loaded = match driver::load(&a.spec.spec, a.spec.root.as_deref()) {
+        Ok(l) => l,
+        Err(e) => return fail(&e, color_err),
+    };
+    let compiled = loaded.compile();
+    if compiled.has_errors() {
+        let text =
+            report::render_diagnostics(&compiled.diagnostics, &loaded.src, a.format, color_out);
+        print!("{text}");
+        return EXIT_ERROR;
+    }
+    if !compiled.diagnostics.is_empty() && a.format == Format::Human {
+        eprint!(
+            "{}",
+            report::render_diagnostics(
+                &compiled.diagnostics,
+                &loaded.src,
+                Format::Human,
+                color_err
+            )
+        );
+    }
+    let gate = compiled.gate.expect("verified without errors");
+    print!(
+        "{}",
+        report::render_verify(&gate, &loaded.spec_rel, a.format, color_out)
+    );
+    EXIT_PASS
 }
 
 fn cmd_check(a: CheckArgs, color_out: bool, color_err: bool) -> u8 {
@@ -288,10 +338,10 @@ fn cmd_compile(a: CompileArgs, color_err: bool) -> u8 {
         Err(e) => return fail(&e, color_err),
     };
     let compiled = loaded.compile();
-    let diag_format = if a.message_format == Format::Json {
-        Format::Json
-    } else {
-        Format::Human
+    let diag_format = match a.message_format {
+        Format::Json => Format::Json,
+        Format::Sarif => Format::Sarif,
+        _ => Format::Human,
     };
     if !compiled.diagnostics.is_empty() {
         eprint!(
@@ -479,12 +529,16 @@ fn cmd_init(a: InitArgs, color: bool) -> u8 {
     }
     let spec = a.spec.display();
     println!("\nnext steps:");
-    println!("  1. edit {spec}: it is the contract every change must satisfy");
-    println!("  2. meta check --allow-ruler-changes   iterate on the spec (it is uncommitted, so it counts as changed)");
-    println!("  3. meta lock && git add {spec} meta.lock && git commit -m \"Add quality gate\"");
-    println!("  4. meta check                         from now on, this is what agents and CI run");
+    println!("  1. edit {spec}: model your domain types, decisions, state machines, and rules");
+    println!(
+        "  2. meta verify {spec}                 formally verify the spec itself in milliseconds"
+    );
+    println!(
+        "  3. meta check --allow-ruler-changes   run the compiled quality gate while iterating"
+    );
+    println!("  4. meta lock && git add {spec} meta.lock && git commit -m \"Add quality gate\"");
     if !a.claude {
-        println!("  5. meta init --claude                 keep Claude Code working until the gate passes");
+        println!("  5. meta init --claude                 wire PreToolUse guard + Stop gate into Claude Code");
     }
     EXIT_PASS
 }
@@ -499,7 +553,6 @@ fn cmd_claude_stop(spec: &Path, max_blocks: u32) -> u8 {
     let _payload = read_stdin_json();
     let loaded = match driver::load(spec, None) {
         Ok(l) => l,
-        // A missing spec should never trap the agent.
         Err(e) => {
             eprintln!("meta: {e}");
             return EXIT_PASS;
@@ -556,7 +609,6 @@ fn cmd_claude_guard(spec: &Path) -> u8 {
     };
     let compiled = loaded.compile();
     let Some(gate) = compiled.gate else {
-        // Even a broken spec must not be edited by the agent.
         let guard_spec = |p: &str| p.ends_with(&loaded.spec_rel);
         let (paths, _) = hook::tool_targets(&payload);
         if paths.iter().any(|p| guard_spec(p)) {

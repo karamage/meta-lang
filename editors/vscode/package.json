@@ -1,7 +1,7 @@
 {
   "name": "meta-lang",
   "displayName": "meta-lang",
-  "description": "Syntax highlighting for meta-lang Quality Gate specs (.meta)",
+  "description": "Syntax highlighting for meta-lang specifications (.meta)",
   "version": "0.1.0",
   "publisher": "karamage",
   "license": "MIT",

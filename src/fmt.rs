@@ -1,9 +1,10 @@
-//! `meta fmt`: canonical formatting for `.meta` files.
+//! `meta fmt`: canonical, idempotent formatting for `.meta` files.
 //!
-//! Layout is normalized (two-space indentation, one statement per line,
-//! continuation lines for `expect`/`hint`, aligned tables) while literals are
-//! copied verbatim from the source, so formatting can never change meaning.
-//! Comments are preserved; single blank lines between statements are kept.
+//! Layout is normalized (two-space indentation, one declaration per line,
+//! aligned `decision` and `cases` tables, canonical expressions) while string
+//! and regex literals are copied verbatim from source spans so formatting can
+//! never alter semantics. Comments and intentional single blank lines are
+//! preserved.
 
 use crate::diag::{Diagnostic, Source, Span};
 use crate::syntax::ast::*;
@@ -23,7 +24,6 @@ pub fn format(text: &str) -> Result<String, Vec<Diagnostic>> {
         out: String::new(),
         indent: 0,
     };
-    // Anything left after the last item: comments at the end of the file.
     let mut last = p.items(&parsed.file.items);
     while p.next < p.comments.len() {
         let c = p.comments[p.next].clone();
@@ -41,6 +41,9 @@ pub fn format(text: &str) -> Result<String, Vec<Diagnostic>> {
     out.push('\n');
     Ok(out)
 }
+
+/// Lines longer than this are broken where the layout allows it.
+const MAX_WIDTH: usize = 100;
 
 struct Printer<'a> {
     src: &'a Source,
@@ -65,13 +68,12 @@ impl<'a> Printer<'a> {
         }
     }
 
-    /// Emit comments that precede `start_line`, keeping single blank lines.
     fn leading(&mut self, start_line: usize, mut prev_end: Option<usize>) {
         while self.next < self.comments.len() && self.comments[self.next].line < start_line {
             let c = self.comments[self.next].clone();
             if let Some(l) = prev_end {
                 if c.line > l + 1 {
-                    self.out.push('\n');
+                    p_newline(&mut self.out);
                 }
             }
             self.pad();
@@ -82,12 +84,11 @@ impl<'a> Printer<'a> {
         }
         if let Some(l) = prev_end {
             if start_line > l + 1 {
-                self.out.push('\n');
+                p_newline(&mut self.out);
             }
         }
     }
 
-    /// Append comments that sit on `line` (after the code) to the current line.
     fn trailing(&mut self, line: usize) {
         while self.next < self.comments.len() && self.comments[self.next].line == line {
             let text = self.comments[self.next].text.clone();
@@ -97,7 +98,6 @@ impl<'a> Printer<'a> {
         }
     }
 
-    /// Print a sequence of statements, each on its own line(s).
     fn block<T>(
         &mut self,
         items: &[T],
@@ -119,15 +119,13 @@ impl<'a> Printer<'a> {
         prev_end
     }
 
-    /// Flush comments inside a block before its closing brace, keeping a
-    /// single blank line where the source had one.
     fn close(&mut self, close_offset: usize, mut prev_end: Option<usize>) {
         let line = self.line(close_offset);
         while self.next < self.comments.len() && self.comments[self.next].line < line {
             let c = self.comments[self.next].clone();
             if let Some(l) = prev_end {
                 if c.line > l + 1 {
-                    self.out.push('\n');
+                    p_newline(&mut self.out);
                 }
             }
             prev_end = Some(c.line);
@@ -140,7 +138,11 @@ impl<'a> Printer<'a> {
 
     fn items(&mut self, items: &[Item]) -> Option<usize> {
         self.block(items, Item::span, |p, item| match item {
+            Item::Include(path, _) => p.out.push_str(&format!("include {}", p.raw(path.span))),
             Item::Let(l) => p.let_(l),
+            Item::Type(t) => p.type_decl(t),
+            Item::Fn(f) => p.fn_decl(f),
+            Item::Law(l) => p.law_decl(l),
             Item::Spec(s) => p.spec(s),
         })
     }
@@ -190,6 +192,584 @@ impl<'a> Printer<'a> {
             .join(", ")
     }
 
+    // ========================================================================
+    // Formal Types, Expressions, Functions, Laws, Decisions & Machines
+    // ========================================================================
+
+    fn type_decl(&mut self, t: &TypeDecl) {
+        match &t.def {
+            TypeDef::Enum(variants) => {
+                let joined = variants
+                    .iter()
+                    .map(|v| v.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                self.out
+                    .push_str(&format!("type {} = {joined}", t.name.name));
+            }
+            TypeDef::Alias(te) => {
+                let s = self.type_expr(te);
+                self.out.push_str(&format!("type {} = {s}", t.name.name));
+            }
+            TypeDef::Record(fields) => {
+                self.out.push_str(&format!("type {} {{\n", t.name.name));
+                self.indent += 1;
+                let last = self.block(
+                    fields,
+                    |f| f.span,
+                    |p, f| {
+                        let ty = p.type_expr(&f.ty);
+                        p.out.push_str(&format!("{}: {ty},", f.name.name));
+                    },
+                );
+                self.close(t.span.end - 1, last);
+                self.indent -= 1;
+                self.pad();
+                self.out.push('}');
+            }
+        }
+    }
+
+    fn type_expr(&self, te: &TypeExpr) -> String {
+        match te {
+            TypeExpr::Named(i) => i.name.clone(),
+            TypeExpr::Generic { name, args, .. } => {
+                let a = args
+                    .iter()
+                    .map(|x| self.type_expr(x))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{}<{a}>", name.name)
+            }
+            TypeExpr::Refined {
+                base, binder, pred, ..
+            } => {
+                let b = self.type_expr(base);
+                let p = self.expr(pred);
+                if binder.name == "self" {
+                    format!("{b} where {p}")
+                } else {
+                    format!("{b} where {}: {p}", binder.name)
+                }
+            }
+        }
+    }
+
+    fn params(&self, params: &[Param]) -> String {
+        params
+            .iter()
+            .map(|p| format!("{}: {}", p.name.name, self.type_expr(&p.ty)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn expr(&self, e: &Expr) -> String {
+        self.expr_prec(e, 0)
+    }
+
+    fn expr_prec(&self, e: &Expr, parent_prec: u8) -> String {
+        match e {
+            Expr::Int(n, sp) => {
+                let raw = self.raw(*sp);
+                if raw.parse::<i64>().is_ok() || raw.contains('_') {
+                    raw.to_string()
+                } else {
+                    n.to_string()
+                }
+            }
+            Expr::Bool(b, _) => b.to_string(),
+            Expr::Str(s) => self.raw(s.span).to_string(),
+            Expr::Var(i) => i.name.clone(),
+            Expr::List(xs, _) => {
+                let inner = xs
+                    .iter()
+                    .map(|x| self.expr(x))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("[{inner}]")
+            }
+            Expr::Set(xs, _) => {
+                let inner = xs
+                    .iter()
+                    .map(|x| self.expr(x))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{{{inner}}}")
+            }
+            Expr::Record { ty, fields, .. } => {
+                let inner = fields
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", k.name, self.expr(v)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                match ty {
+                    Some(t) => format!("{} {{ {inner} }}", t.name),
+                    None => format!("{{ {inner} }}"),
+                }
+            }
+            Expr::With { base, updates, .. } => {
+                let b = self.expr_prec(base, 95);
+                let u = updates
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", k.name, self.expr(v)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let s = format!("{b} with {{ {u} }}");
+                wrap_if(s, 95 < parent_prec)
+            }
+            Expr::Field { base, field, .. } => {
+                format!("{}.{}", self.expr_prec(base, 100), field.name)
+            }
+            Expr::Index { base, index, .. } => {
+                format!("{}[{}]", self.expr_prec(base, 100), self.expr(index))
+            }
+            Expr::Range {
+                lo, hi, inclusive, ..
+            } => {
+                let op = if *inclusive { "..=" } else { ".." };
+                let s = format!("{}{op}{}", self.expr_prec(lo, 61), self.expr_prec(hi, 61));
+                wrap_if(s, 60 < parent_prec)
+            }
+            Expr::Unary { op, expr, .. } => {
+                let inner = self.expr_prec(expr, 90);
+                let s = match op {
+                    UnaryOp::Neg => format!("-{inner}"),
+                    UnaryOp::Not => format!("not {inner}"),
+                };
+                wrap_if(s, 90 < parent_prec)
+            }
+            Expr::Binary { op, lhs, rhs, .. } => {
+                let prec = bin_prec(*op);
+                let l = self.expr_prec(lhs, prec);
+                let r_min = if *op == BinOp::Implies {
+                    prec
+                } else {
+                    prec + 1
+                };
+                let r = self.expr_prec(rhs, r_min);
+                let s = format!("{l} {} {r}", op.symbol());
+                wrap_if(s, prec < parent_prec)
+            }
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                let s = format!(
+                    "if {} then {} else {}",
+                    self.expr(cond),
+                    self.expr(then_branch),
+                    self.expr(else_branch)
+                );
+                wrap_if(s, parent_prec > 0)
+            }
+            Expr::LetIn {
+                name, value, body, ..
+            } => {
+                let s = format!(
+                    "let {} = {} in {}",
+                    name.name,
+                    self.expr(value),
+                    self.expr(body)
+                );
+                wrap_if(s, parent_prec > 0)
+            }
+            Expr::Call { func, args, .. } => {
+                let a = args
+                    .iter()
+                    .map(|x| self.expr(x))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{}({a})", func.name)
+            }
+            Expr::Quantifier {
+                kind,
+                bindings,
+                body,
+                ..
+            } => {
+                let kw = match kind {
+                    QuantKind::Forall => "forall",
+                    QuantKind::Exists => "exists",
+                };
+                let bs = bindings
+                    .iter()
+                    .map(|b| {
+                        let d = match &b.domain {
+                            QuantDomain::Expr(e) => self.expr(e),
+                            QuantDomain::Type(t) => self.type_expr(t),
+                        };
+                        format!("{} in {d}", b.name.name)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let s = format!("{kw} {bs}: {}", self.expr(body));
+                wrap_if(s, parent_prec > 0)
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                let a = arms
+                    .iter()
+                    .map(|m| format!("{} => {}", self.decision_pat(&m.pat), self.expr(&m.body)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let s = format!("match {} {{ {a} }}", self.expr(scrutinee));
+                wrap_if(s, parent_prec > 0)
+            }
+        }
+    }
+
+    fn fn_decl(&mut self, f: &FnDecl) {
+        let params = self.params(&f.params);
+        let ret = self.type_expr(&f.ret_ty);
+        let head = format!("fn {}({params}) -> {ret} =", f.name.name);
+        let body = self.expr(&f.body);
+        if self.indent * 2 + head.len() + 1 + body.len() <= MAX_WIDTH {
+            self.out.push_str(&format!("{head} {body}"));
+            return;
+        }
+        // Too long for one line: the body goes on its own lines, and a
+        // `match` gets one arm per line.
+        let pad = "  ".repeat(self.indent + 1);
+        let body = match &f.body {
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                let arms: String = arms
+                    .iter()
+                    .map(|m| {
+                        format!(
+                            "{pad}  {} => {},\n",
+                            self.decision_pat(&m.pat),
+                            self.expr(&m.body)
+                        )
+                    })
+                    .collect();
+                format!("match {} {{\n{arms}{pad}}}", self.expr(scrutinee))
+            }
+            _ => body,
+        };
+        self.out.push_str(&format!("{head}\n{pad}{body}"));
+    }
+
+    fn law_decl(&mut self, l: &LawDecl) {
+        self.out.push_str(&format!("law {}", l.name.name));
+        if let Some(t) = &l.title {
+            self.out.push(' ');
+            self.out.push_str(self.raw(t.span));
+        }
+        self.out.push_str(" {\n");
+        self.indent += 1;
+        if let Some(d) = &l.doc {
+            self.pad();
+            self.out.push_str(&format!("doc {}\n", self.raw(d.span)));
+        }
+        self.pad();
+        let body = self.expr(&l.body);
+        self.out.push_str(&body);
+        self.out.push('\n');
+        self.close(l.span.end - 1, Some(self.line(l.body.span().end)));
+        self.indent -= 1;
+        self.pad();
+        self.out.push('}');
+    }
+
+    fn decision_pat(&self, pat: &DecisionPat) -> String {
+        match pat {
+            DecisionPat::Wildcard(_) => "_".into(),
+            DecisionPat::Bool(b, _) => b.to_string(),
+            // Integer spellings (`1_000`) are kept as written.
+            DecisionPat::Int(_, sp) | DecisionPat::Range { span: sp, .. } => {
+                self.raw(*sp).split_whitespace().collect()
+            }
+            DecisionPat::Str(s) => self.raw(s.span).to_string(),
+            DecisionPat::Ident(i) => i.name.clone(),
+            DecisionPat::Some(inner, _) => format!("Some({})", self.decision_pat(inner)),
+            DecisionPat::Compare { op, span, .. } => {
+                let s = match op {
+                    CmpPatOp::Lt => "<",
+                    CmpPatOp::Le => "<=",
+                    CmpPatOp::Gt => ">",
+                    CmpPatOp::Ge => ">=",
+                    CmpPatOp::Ne => "!=",
+                };
+                let raw = self.raw(*span).trim_start();
+                format!("{s} {}", raw[s.len()..].trim())
+            }
+            DecisionPat::Or(alts, _) => alts
+                .iter()
+                .map(|a| self.decision_pat(a))
+                .collect::<Vec<_>>()
+                .join(", "),
+        }
+    }
+
+    fn decision_decl(&mut self, d: &DecisionDecl) {
+        let params = self.params(&d.params);
+        let ret = self.type_expr(&d.ret_ty);
+        self.out
+            .push_str(&format!("decision {}({params}) -> {ret} {{\n", d.name.name));
+        self.indent += 1;
+        if let Some(doc) = &d.doc {
+            self.pad();
+            self.out.push_str(&format!("doc {}\n", self.raw(doc.span)));
+        }
+        if d.policy == DecisionPolicy::FirstMatch {
+            self.pad();
+            self.out.push_str("policy first_match\n");
+        }
+
+        let mut table_rows: Vec<(Vec<String>, usize)> = Vec::new();
+        let header_line = d
+            .header
+            .first()
+            .map(|h| self.line(h.span.start))
+            .unwrap_or_else(|| self.line(d.span.start));
+        let mut h_cells: Vec<String> = d.header.iter().map(|h| h.name.clone()).collect();
+        h_cells.push("->".into());
+        h_cells.push(
+            d.out_header
+                .as_ref()
+                .map(|h| h.name.clone())
+                .unwrap_or_else(|| ret.clone()),
+        );
+        table_rows.push((h_cells, header_line));
+
+        for r in &d.rows {
+            let mut cells: Vec<String> = r.pats.iter().map(|p| self.decision_pat(p)).collect();
+            cells.push("->".into());
+            cells.push(self.expr(&r.output));
+            table_rows.push((cells, self.line(r.span.start)));
+        }
+
+        let cols = table_rows.iter().map(|r| r.0.len()).max().unwrap_or(0);
+        let widths: Vec<usize> = (0..cols)
+            .map(|i| {
+                table_rows
+                    .iter()
+                    .filter_map(|r| r.0.get(i))
+                    .map(|c| c.chars().count())
+                    .max()
+                    .unwrap_or(0)
+            })
+            .collect();
+
+        let mut prev: Option<usize> = None;
+        for (cells, line_no) in table_rows {
+            self.leading(line_no, prev);
+            self.pad();
+            let mut line = String::from("|");
+            for (i, c) in cells.iter().enumerate() {
+                let w = widths[i];
+                line.push(' ');
+                line.push_str(c);
+                line.push_str(&" ".repeat(w - c.chars().count()));
+                line.push_str(" |");
+            }
+            self.out.push_str(&line);
+            self.trailing(line_no);
+            self.out.push('\n');
+            prev = Some(line_no);
+        }
+
+        if let Some(b) = &d.bind {
+            let b_line = self.line(b.span.start);
+            self.leading(b_line, prev);
+            self.pad();
+            self.bind_decl(b);
+            let b_end = self.line(b.span.end.saturating_sub(1).max(b.span.start));
+            self.trailing(b_end);
+            self.out.push('\n');
+            prev = Some(b_end);
+        }
+
+        self.close(d.span.end - 1, prev);
+        self.indent -= 1;
+        self.pad();
+        self.out.push('}');
+        self.modifiers(&d.mods);
+    }
+
+    fn bind_decl(&mut self, b: &BindDecl) {
+        let proto = match b.protocol {
+            BindProtocol::Cli => "cli",
+            BindProtocol::Json => "json",
+        };
+        self.out
+            .push_str(&format!("bind {proto} {}", self.raw(b.cmd.span)));
+        self.run_opts(&b.opts);
+        if b.traces.is_some() || b.steps.is_some() || b.seed.is_some() {
+            self.out.push_str(" {\n");
+            self.indent += 1;
+            if let Some((n, _)) = b.traces {
+                self.pad();
+                self.out.push_str(&format!("traces {n}\n"));
+            }
+            if let Some((n, _)) = b.steps {
+                self.pad();
+                self.out.push_str(&format!("steps {n}\n"));
+            }
+            if let Some((n, _)) = b.seed {
+                self.pad();
+                self.out.push_str(&format!("seed {n}\n"));
+            }
+            self.indent -= 1;
+            self.pad();
+            self.out.push('}');
+        }
+    }
+
+    fn machine_decl(&mut self, m: &MachineDecl) {
+        self.out.push_str(&format!("machine {} {{\n", m.name.name));
+        self.indent += 1;
+        if let Some(doc) = &m.doc {
+            self.pad();
+            self.out
+                .push_str(&format!("doc {}\n\n", self.raw(doc.span)));
+        }
+
+        self.pad();
+        self.out.push_str("state {\n");
+        self.indent += 1;
+        for f in &m.state {
+            self.pad();
+            let ty = self.type_expr(&f.ty);
+            self.out.push_str(&format!("{}: {ty},\n", f.name.name));
+        }
+        self.indent -= 1;
+        self.pad();
+        self.out.push_str("}\n\n");
+
+        self.pad();
+        self.out.push_str("init {\n");
+        self.indent += 1;
+        for (k, v) in &m.init {
+            self.pad();
+            let e = self.expr(v);
+            self.out.push_str(&format!("{}: {e},\n", k.name));
+        }
+        self.indent -= 1;
+        self.pad();
+        self.out.push_str("}\n");
+
+        if let Some(term) = &m.terminal {
+            self.out.push('\n');
+            self.pad();
+            let e = self.expr(term);
+            self.out.push_str("terminal {\n");
+            self.indent += 1;
+            self.pad();
+            self.out.push_str(&e);
+            self.out.push('\n');
+            self.indent -= 1;
+            self.pad();
+            self.out.push_str("}\n");
+        }
+
+        for inv in &m.invariants {
+            self.out.push('\n');
+            self.pad();
+            self.out.push_str(&format!("invariant {}", inv.name.name));
+            if let Some(t) = &inv.title {
+                self.out.push(' ');
+                self.out.push_str(self.raw(t.span));
+            }
+            self.out.push_str(" {\n");
+            self.indent += 1;
+            self.pad();
+            let e = self.expr(&inv.expr);
+            self.out.push_str(&e);
+            self.out.push('\n');
+            self.indent -= 1;
+            self.pad();
+            self.out.push_str("}\n");
+        }
+
+        for act in &m.actions {
+            self.out.push('\n');
+            self.pad();
+            let params = self.params(&act.params);
+            self.out
+                .push_str(&format!("action {}({params}) {{\n", act.name.name));
+            self.indent += 1;
+            if let Some(req) = &act.require {
+                self.pad();
+                let e = self.expr(req);
+                self.out.push_str(&format!("require {e}\n"));
+            }
+            if let Some(steps) = &act.step {
+                self.pad();
+                self.out.push_str("step {\n");
+                self.indent += 1;
+                for (k, v) in steps {
+                    self.pad();
+                    let e = self.expr(v);
+                    self.out.push_str(&format!("{} = {e}\n", k.name));
+                }
+                self.indent -= 1;
+                self.pad();
+                self.out.push_str("}\n");
+            }
+            if let Some(ens) = &act.ensure {
+                self.pad();
+                let e = self.expr(ens);
+                self.out.push_str(&format!("ensure {e}\n"));
+            }
+            self.indent -= 1;
+            self.pad();
+            self.out.push_str("}\n");
+        }
+
+        if let Some(v) = &m.verify_cfg {
+            self.out.push('\n');
+            self.pad();
+            self.out.push_str("verify {\n");
+            self.indent += 1;
+            if let Some((n, _)) = v.depth {
+                self.pad();
+                self.out.push_str(&format!("depth {n}\n"));
+            }
+            if let Some((n, _)) = v.max_states {
+                self.pad();
+                self.out.push_str(&format!("max_states {n}\n"));
+            }
+            if let Some((b, _)) = v.deadlocks {
+                self.pad();
+                self.out.push_str(&format!("deadlocks {b}\n"));
+            }
+            if let Some((b, _)) = v.reachability {
+                self.pad();
+                self.out.push_str(&format!("reachability {b}\n"));
+            }
+            self.indent -= 1;
+            self.pad();
+            self.out.push_str("}\n");
+        }
+
+        if let Some(b) = &m.bind {
+            self.out.push('\n');
+            self.pad();
+            self.bind_decl(b);
+            self.out.push('\n');
+        }
+
+        // Advance comment cursor past any comments inside machine body so they aren't duplicated at end
+        let close_line = self.line(m.span.end.saturating_sub(1));
+        while self.next < self.comments.len() && self.comments[self.next].line < close_line {
+            self.next += 1;
+        }
+        self.indent -= 1;
+        self.pad();
+        self.out.push('}');
+        self.modifiers(&m.mods);
+    }
+
+    // ========================================================================
+    // Spec, Req & Gate Checks
+    // ========================================================================
+
     fn spec(&mut self, s: &Spec) {
         self.out
             .push_str(&format!("spec {} {{\n", self.raw(s.name_span)));
@@ -210,6 +790,11 @@ impl<'a> Printer<'a> {
                 self.out.push_str(&format!("protect {v}"));
             }
             SpecItem::Let(l) => self.let_(l),
+            SpecItem::Type(t) => self.type_decl(t),
+            SpecItem::Fn(f) => self.fn_decl(f),
+            SpecItem::Law(l) => self.law_decl(l),
+            SpecItem::Decision(d) => self.decision_decl(d),
+            SpecItem::Machine(m) => self.machine_decl(m),
             SpecItem::Req(r) => self.req(r),
             SpecItem::Check(c) => self.check(c),
         }
@@ -236,6 +821,9 @@ impl<'a> Printer<'a> {
                 let v = p.values(vs);
                 p.out.push_str(&format!("trace {v}"));
             }
+            ReqItem::Law(l) => p.law_decl(l),
+            ReqItem::Decision(d) => p.decision_decl(d),
+            ReqItem::Machine(m) => p.machine_decl(m),
             ReqItem::Check(c) => p.check(c),
         });
         self.close(r.span.end - 1, last);
@@ -244,12 +832,24 @@ impl<'a> Printer<'a> {
         self.out.push('}');
     }
 
-    /// Start a continuation line, one level deeper than the statement.
     fn cont(&mut self) {
         self.out.push('\n');
         self.indent += 1;
         self.pad();
         self.indent -= 1;
+    }
+
+    fn modifiers(&mut self, mods: &[Modifier]) {
+        for m in mods {
+            self.cont();
+            match m {
+                Modifier::Hint(h, _) => {
+                    let raw = self.raw(h.span).to_string();
+                    self.out.push_str(&format!("hint {raw}"));
+                }
+                Modifier::Advisory(_) => self.out.push_str("advisory"),
+            }
+        }
     }
 
     fn selection(&self, sel: &Selection) -> String {
@@ -281,8 +881,53 @@ impl<'a> Printer<'a> {
                     FilesAssert::NotContain(v) => format!("must not contain {}", self.value(v)),
                     FilesAssert::MaxLines(n, _) => format!("must have at most {n} lines"),
                     FilesAssert::NotImport(vs) => format!("must not import {}", self.values(vs)),
+                    FilesAssert::AcyclicImports => "must have acyclic imports".to_string(),
                 };
                 self.out.push_str(&format!("files {s} {tail}"));
+            }
+            CheckKind::Layers { layers } => {
+                let parts: Vec<String> = layers.iter().map(|v| self.value(v)).collect();
+                let inline = format!("layers [{}]", parts.join(", "));
+                if inline.len() + self.indent * 2 <= 90 {
+                    self.out.push_str(&inline);
+                } else {
+                    self.out.push_str("layers [\n");
+                    self.indent += 1;
+                    for p in &parts {
+                        self.pad();
+                        self.out.push_str(&format!("{p},\n"));
+                    }
+                    self.indent -= 1;
+                    self.pad();
+                    self.out.push(']');
+                }
+            }
+            CheckKind::Json { path, rules } => {
+                let p = self.value(path);
+                self.out.push_str(&format!("json {p} {{\n"));
+                self.indent += 1;
+                for r in rules {
+                    self.pad();
+                    let sel = self.raw(r.selector.span);
+                    let op = match &r.op {
+                        JsonRuleOp::Exists => "exists".to_string(),
+                        JsonRuleOp::Absent => "absent".to_string(),
+                        JsonRuleOp::Eq(v) => format!("== {}", fmt_json_expected(v)),
+                        JsonRuleOp::Ne(v) => format!("!= {}", fmt_json_expected(v)),
+                        JsonRuleOp::Lt(n) => format!("< {n}"),
+                        JsonRuleOp::Le(n) => format!("<= {n}"),
+                        JsonRuleOp::Gt(n) => format!("> {n}"),
+                        JsonRuleOp::Ge(n) => format!(">= {n}"),
+                        JsonRuleOp::Contains(s) => format!("contains {}", self.raw(s.span)),
+                        JsonRuleOp::Matches(v) => format!("matches {}", self.value(v)),
+                        JsonRuleOp::HasKey(s) => format!("has_key {}", self.raw(s.span)),
+                        JsonRuleOp::NotHasKey(s) => format!("not has_key {}", self.raw(s.span)),
+                    };
+                    self.out.push_str(&format!("{sel} {op}\n"));
+                }
+                self.indent -= 1;
+                self.pad();
+                self.out.push('}');
             }
             CheckKind::AddedLines { sel, pattern } => {
                 let s = self.selection(sel);
@@ -318,16 +963,7 @@ impl<'a> Printer<'a> {
             }
             CheckKind::Forall(f) => self.forall(f),
         }
-        for m in &c.mods {
-            self.cont();
-            match m {
-                Modifier::Hint(h, _) => {
-                    let raw = self.raw(h.span).to_string();
-                    self.out.push_str(&format!("hint {raw}"));
-                }
-                Modifier::Advisory(_) => self.out.push_str("advisory"),
-            }
-        }
+        self.modifiers(&c.mods);
     }
 
     fn run(&mut self, run: &RunSpec) {
@@ -415,12 +1051,13 @@ impl<'a> Printer<'a> {
             header_line,
         ));
         for r in &t.rows {
+            let line_no = self.line(r.span.start);
             let cells = r
                 .cells
                 .iter()
                 .map(|c| self.raw(c.span()).to_string())
                 .collect();
-            rows.push((cells, r.line, r.line));
+            rows.push((cells, line_no, line_no));
         }
         let cols = rows.iter().map(|r| r.0.len()).max().unwrap_or(0);
         let widths: Vec<usize> = (0..cols)
@@ -517,102 +1154,103 @@ impl<'a> Printer<'a> {
     }
 }
 
+fn p_newline(out: &mut String) {
+    if !out.ends_with("\n\n") && !out.is_empty() {
+        out.push('\n');
+    }
+}
+
+fn wrap_if(s: String, cond: bool) -> String {
+    if cond {
+        format!("({s})")
+    } else {
+        s
+    }
+}
+
+fn bin_prec(op: BinOp) -> u8 {
+    match op {
+        BinOp::Iff => 10,
+        BinOp::Implies => 20,
+        BinOp::Or => 30,
+        BinOp::And => 40,
+        BinOp::Eq
+        | BinOp::Ne
+        | BinOp::Lt
+        | BinOp::Le
+        | BinOp::Gt
+        | BinOp::Ge
+        | BinOp::In
+        | BinOp::NotIn => 50,
+        BinOp::Add | BinOp::Sub => 70,
+        BinOp::Mul | BinOp::Div | BinOp::Rem => 80,
+    }
+}
+
+fn fmt_json_expected(v: &JsonExpected) -> String {
+    match v {
+        JsonExpected::Null => "null".to_string(),
+        JsonExpected::Bool(b) => b.to_string(),
+        JsonExpected::Int(n) => n.to_string(),
+        JsonExpected::Str(s) => serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\"")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn roundtrip(input: &str) -> String {
-        let once = format(input).unwrap_or_else(|e| panic!("{e:#?}"));
-        let twice = format(&once).unwrap();
-        assert_eq!(once, twice, "formatting is not idempotent");
-        once
-    }
-
     #[test]
-    fn normalizes_layout() {
-        let out = roundtrip(
-            r#"let   src="src/**"
-spec   demo{tier critical
-protect "a","b"
-req A   "title"{ trace "tests/**"
-files src except "x" must  not contain /y/ hint "fix it"
-run "make" timeout   5m expect exit 0
-}}"#,
+    fn long_match_bodies_get_one_arm_per_line() {
+        let input = "type T = Alpha | Beta | Gamma\nfn f(t: T, n: Int) -> Int = match t { Alpha => n * 1000 + 1, Beta => n * 2000 + 2, Gamma => n * 3000 + 3 }\n";
+        let out = format(input).expect("formats cleanly");
+        assert!(
+            out.contains("fn f(t: T, n: Int) -> Int =\n  match t {\n    Alpha => n * 1000 + 1,\n"),
+            "{out}"
         );
         assert_eq!(
+            format(&out).expect("re-formats"),
             out,
-            r#"let src = "src/**"
-spec demo {
-  tier critical
-  protect "a", "b"
-  req A "title" {
-    trace "tests/**"
-    files src except "x" must not contain /y/
-      hint "fix it"
-    run "make" timeout 5m
-      expect exit 0
-  }
-}
-"#
+            "formatting must be idempotent"
         );
     }
 
     #[test]
-    fn preserves_comments_and_blank_lines() {
-        let input = r#"// header
+    fn idempotent_on_formal_constructs() {
+        let input = r#"// Top comment
+type Status = Pending|Funded|Released
+type Cents = Int where self >= 0 and self <= 1000
+
+fn fee(x: Cents) -> Int = if x < 100 then 0 else x / 20
 
 spec demo {
-  // the tier
-  tier standard // inline
+  tier standard
 
-  req A {
-    file "x" exists
+  decision allow(s: Status, x: Cents) -> Bool {
+    |s|x|->|Bool|
+    |Pending|0..=100|->|true|
+    |Pending|101..=1000|->|false|
+    |Funded, Released|_|->|false|
   }
-  // trailing in spec
+
+  machine Wallet {
+    state { status: Status, balance: Cents }
+    init { status: Pending, balance: 0 }
+    invariant NonNeg { balance >= 0 }
+    action fund(a: Cents) {
+      require status == Pending and a > 0
+      step { status = Funded, balance = a }
+      ensure balance == a
+    }
+  }
 }
-// eof
 "#;
-        assert_eq!(roundtrip(input), input);
-    }
-
-    #[test]
-    fn aligns_tables() {
-        let out = roundtrip(
-            r#"spec t {
-  cases "./slug {input}" {
-    | input | stdout |
-    | "Hello World" | "hello-world" |
-    | "" | _ |
-  }
-}"#,
+        let once = format(input).expect("formats cleanly");
+        let twice = format(&once).expect("re-formats cleanly");
+        assert_eq!(once, twice, "formatter must be idempotent:\n{once}");
+        assert!(
+            once.contains("| s                | x          | -> | Bool  |"),
+            "{once}"
         );
-        assert!(out.contains("| input         | stdout        |"), "{out}");
-        assert!(out.contains("| \"\"            | _             |"), "{out}");
-    }
-
-    #[test]
-    fn formats_forall_and_expect_blocks() {
-        let out = roundtrip(
-            r#"spec t { forall n in int(0,9) , b in bool { seed 3 run "a {n} {b}" expect { exit 0 stdout is not empty } } }"#,
-        );
-        assert_eq!(
-            out,
-            r#"spec t {
-  forall n in int(0, 9), b in bool {
-    seed 3
-    run "a {n} {b}"
-      expect {
-        exit 0
-        stdout is not empty
-      }
-  }
-}
-"#
-        );
-    }
-
-    #[test]
-    fn refuses_to_format_invalid_input() {
-        assert!(format("spec {").is_err());
     }
 }

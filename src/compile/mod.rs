@@ -1,19 +1,24 @@
-//! Semantic analysis: resolves names, validates every regex, glob and template,
-//! enforces tier policies and lowers the AST into an executable [`Gate`].
+//! Compilation pipeline: parses `.meta` source, runs static type & refinement
+//! analysis (`sema`), runs compile-time formal verification (`verify`),
+//! validates every regex/glob/template/policy, and lowers the verified model
+//! into an executable [`Gate`].
 
 mod checks;
 mod exec;
 pub mod prelude;
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use regex::{Regex, RegexBuilder};
 
 use crate::diag::{suggest, Diagnostic, Source, Span};
 use crate::ir::*;
+use crate::sema::{self, SemanticModel};
 use crate::syntax::ast::{self, Value};
 use crate::syntax::parse;
+use crate::verify::{self, ProofCertificate};
 
 pub struct Compiled {
     pub gate: Option<Gate>,
@@ -26,8 +31,14 @@ impl Compiled {
     }
 }
 
-/// Parse and compile a spec.
+/// Parse, formally verify, and compile an in-memory spec.
 pub fn compile(src: &Source) -> Compiled {
+    compile_with_dir(src, None)
+}
+
+/// Parse, resolve `include`s relative to `base_dir`, formally verify, and
+/// compile a spec into an executable [`Gate`].
+pub fn compile_with_dir(src: &Source, base_dir: Option<&Path>) -> Compiled {
     let parsed = parse(&src.text);
     if parsed.diagnostics.iter().any(Diagnostic::is_error) {
         return Compiled {
@@ -35,12 +46,31 @@ pub fn compile(src: &Source) -> Compiled {
             diagnostics: parsed.diagnostics,
         };
     }
+
+    let mut diags = parsed.diagnostics;
+    let analyzed = sema::analyze(&parsed.file, base_dir);
+    diags.extend(analyzed.diagnostics);
+
+    // Determine tier early so the verifier knows whether unreachable actions are errors or warnings.
+    let early_tier = detect_tier(&parsed.file).unwrap_or(Tier::Standard);
+    let sema_failed = diags.iter().any(Diagnostic::is_error);
+
+    let proof = if !sema_failed {
+        let verified = verify::verify_model(&analyzed.model, early_tier != Tier::Prototype);
+        diags.extend(verified.diagnostics);
+        verified.proof
+    } else {
+        ProofCertificate::default()
+    };
+
     let mut cx = Cx {
         src,
         env: HashMap::new(),
         env_order: Vec::new(),
-        diags: parsed.diagnostics,
+        diags,
         tier: Tier::Standard,
+        model: analyzed.model,
+        proof,
     };
     let gate = cx.file(&parsed.file);
     let failed = cx.diags.iter().any(Diagnostic::is_error);
@@ -50,6 +80,19 @@ pub fn compile(src: &Source) -> Compiled {
         gate: if failed { None } else { gate },
         diagnostics,
     }
+}
+
+fn detect_tier(file: &ast::File) -> Option<Tier> {
+    for item in &file.items {
+        if let ast::Item::Spec(s) = item {
+            for si in &s.items {
+                if let ast::SpecItem::Tier(id, _) = si {
+                    return Tier::parse(&id.name);
+                }
+            }
+        }
+    }
+    None
 }
 
 #[derive(Clone, Debug)]
@@ -82,6 +125,8 @@ struct Cx<'a> {
     env_order: Vec<String>,
     diags: Vec<Diagnostic>,
     tier: Tier,
+    model: SemanticModel,
+    proof: ProofCertificate,
 }
 
 pub(super) const RESERVED_COLUMNS: [&str; 4] = ["exit", "stdout", "stderr", "stdin"];
@@ -206,14 +251,18 @@ impl<'a> Cx<'a> {
             }
         }
 
-        for item in &file.items {
+        // Define `let` bindings from included files first (marked `used = true` so unused warnings stay local), then local file `let`s.
+        let merged = self.model.merged_items.clone();
+        let included_let_count = merged.len().saturating_sub(file.items.len());
+        for (idx, item) in merged.iter().enumerate() {
             if let ast::Item::Let(l) = item {
-                self.define(l);
+                let from_include = idx < included_let_count;
+                self.define(l, from_include);
             }
         }
         for item in &spec.items {
             if let ast::SpecItem::Let(l) = item {
-                self.define(l);
+                self.define(l, false);
             }
         }
 
@@ -222,6 +271,14 @@ impl<'a> Cx<'a> {
         let mut loose = Vec::new();
         let mut loose_line = None;
         let mut ids: HashMap<String, Span> = HashMap::new();
+
+        // Lower top-level `law` items outside `spec` (if any) into loose checks when non-critical.
+        for item in &file.items {
+            if let ast::Item::Law(l) = item {
+                loose_line.get_or_insert(self.line(l.span));
+                loose.extend(self.lower_law(l));
+            }
+        }
 
         for item in &spec.items {
             match item {
@@ -247,6 +304,48 @@ impl<'a> Cx<'a> {
                     if let Some(req) = self.req(r) {
                         requirements.push(req);
                     }
+                }
+                ast::SpecItem::Law(l) => {
+                    if self.tier == Tier::Critical {
+                        self.err(
+                            Diagnostic::error(
+                                "E0414",
+                                "critical tier: every formal law must belong to a requirement",
+                                l.span,
+                            )
+                            .help("wrap it in `req ID \"title\" { ... }`"),
+                        );
+                    }
+                    loose_line.get_or_insert(self.line(l.span));
+                    loose.extend(self.lower_law(l));
+                }
+                ast::SpecItem::Decision(d) => {
+                    if self.tier == Tier::Critical {
+                        self.err(
+                            Diagnostic::error(
+                                "E0414",
+                                "critical tier: every decision table must belong to a requirement",
+                                d.span,
+                            )
+                            .help("wrap it in `req ID \"title\" { ... }`"),
+                        );
+                    }
+                    loose_line.get_or_insert(self.line(d.span));
+                    loose.extend(self.lower_decision(d));
+                }
+                ast::SpecItem::Machine(m) => {
+                    if self.tier == Tier::Critical {
+                        self.err(
+                            Diagnostic::error(
+                                "E0414",
+                                "critical tier: every state machine must belong to a requirement",
+                                m.span,
+                            )
+                            .help("wrap it in `req ID \"title\" { ... }`"),
+                        );
+                    }
+                    loose_line.get_or_insert(self.line(m.span));
+                    loose.extend(self.lower_machine(m));
                 }
                 ast::SpecItem::Check(c) => {
                     if self.tier == Tier::Critical {
@@ -337,11 +436,13 @@ impl<'a> Cx<'a> {
             tier: self.tier,
             base,
             protect,
+            proof: std::mem::take(&mut self.proof),
+            model: std::mem::take(&mut self.model),
             requirements: all,
         })
     }
 
-    pub(super) fn define(&mut self, l: &ast::Let) {
+    pub(super) fn define(&mut self, l: &ast::Let, from_include: bool) {
         if let Some(prev) = self.env.get(&l.name.name) {
             let d = if prev.builtin {
                 Diagnostic::error(
@@ -378,7 +479,7 @@ impl<'a> Cx<'a> {
             Binding {
                 value,
                 span: l.name.span,
-                used: false,
+                used: from_include,
                 builtin: false,
             },
         );

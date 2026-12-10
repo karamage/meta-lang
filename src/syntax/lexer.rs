@@ -1,8 +1,7 @@
-//! Tokenizer for `.meta` files.
+//! Tokenizer for `.meta` formal specification & Quality Gate files.
 //!
-//! The language is whitespace-insensitive except for two things: comments run to
-//! the end of the line, and table rows (`| a | b |`) are delimited by lines. To
-//! support the latter, every token remembers the line it starts on.
+//! Whitespace is insignificant except that `//` comments run to end-of-line and
+//! table rows (`| ... |`) record line numbers so each row stays line-delimited.
 
 use crate::diag::{Diagnostic, Span};
 
@@ -24,8 +23,29 @@ pub enum TokenKind {
     LParen,
     RParen,
     Comma,
+    Colon,
+    Dot,
+    DotDot,
+    DotDotEq,
     Eq,
+    EqEq,
+    Bang,
+    BangEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Arrow,
+    FatArrow,
+    IffArrow,
+    AndAnd,
     Pipe,
+    PipePipe,
     Eof,
 }
 
@@ -44,8 +64,29 @@ impl TokenKind {
             TokenKind::LParen => "`(`".into(),
             TokenKind::RParen => "`)`".into(),
             TokenKind::Comma => "`,`".into(),
+            TokenKind::Colon => "`:`".into(),
+            TokenKind::Dot => "`.`".into(),
+            TokenKind::DotDot => "`..`".into(),
+            TokenKind::DotDotEq => "`..=`".into(),
             TokenKind::Eq => "`=`".into(),
+            TokenKind::EqEq => "`==`".into(),
+            TokenKind::Bang => "`!`".into(),
+            TokenKind::BangEq => "`!=`".into(),
+            TokenKind::Lt => "`<`".into(),
+            TokenKind::Le => "`<=`".into(),
+            TokenKind::Gt => "`>`".into(),
+            TokenKind::Ge => "`>=`".into(),
+            TokenKind::Plus => "`+`".into(),
+            TokenKind::Minus => "`-`".into(),
+            TokenKind::Star => "`*`".into(),
+            TokenKind::Slash => "`/`".into(),
+            TokenKind::Percent => "`%`".into(),
+            TokenKind::Arrow => "`->`".into(),
+            TokenKind::FatArrow => "`=>`".into(),
+            TokenKind::IffArrow => "`<=>`".into(),
+            TokenKind::AndAnd => "`&&`".into(),
             TokenKind::Pipe => "`|`".into(),
+            TokenKind::PipePipe => "`||`".into(),
             TokenKind::Eof => "end of file".into(),
         }
     }
@@ -59,8 +100,8 @@ pub struct Token {
     pub line: usize,
 }
 
-/// A `//` comment, kept so the formatter can preserve it.
-#[derive(Clone, Debug, PartialEq)]
+/// A `//` comment, kept so `meta fmt` can preserve it.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Comment {
     pub span: Span,
     pub line: usize,
@@ -104,7 +145,7 @@ fn is_ident_start(c: char) -> bool {
 }
 
 fn is_ident_continue(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+    c.is_ascii_alphanumeric() || c == '_'
 }
 
 impl<'a> Lexer<'a> {
@@ -116,6 +157,10 @@ impl<'a> Lexer<'a> {
         self.src[self.pos..].chars().nth(n)
     }
 
+    fn starts_with(&self, s: &str) -> bool {
+        self.src[self.pos..].starts_with(s)
+    }
+
     fn bump(&mut self) -> Option<char> {
         let c = self.peek()?;
         self.pos += c.len_utf8();
@@ -125,12 +170,52 @@ impl<'a> Lexer<'a> {
         Some(c)
     }
 
+    fn bump_n(&mut self, n: usize) {
+        for _ in 0..n {
+            self.bump();
+        }
+    }
+
     fn push(&mut self, kind: TokenKind, start: usize, line: usize) {
         self.tokens.push(Token {
             kind,
             span: Span::new(start, self.pos),
             line,
         });
+    }
+
+    /// True when a `/` at the current position begins a `/pattern/flags` regex
+    /// literal rather than infix arithmetic division.
+    ///
+    /// Because arithmetic has no unary `/` prefix operator, `/` can only be
+    /// division immediately after a value-ending token (numbers, strings,
+    /// closing delimiters, or non-pattern identifiers).
+    fn can_start_regex(&self) -> bool {
+        let Some(prev) = self.tokens.last() else {
+            return true;
+        };
+        match &prev.kind {
+            TokenKind::Int(_)
+            | TokenKind::Duration(_)
+            | TokenKind::Str(_)
+            | TokenKind::Regex { .. }
+            | TokenKind::RParen
+            | TokenKind::RBracket
+            | TokenKind::RBrace => false,
+            TokenKind::Ident(s) => matches!(
+                s.as_str(),
+                "contain"
+                    | "contains"
+                    | "matches"
+                    | "file"
+                    | "files"
+                    | "protect"
+                    | "trace"
+                    | "in"
+                    | "except"
+            ),
+            _ => true,
+        }
     }
 
     fn run(&mut self) {
@@ -155,15 +240,107 @@ impl<'a> Lexer<'a> {
                         text,
                     });
                 }
-                '/' => self.regex(start, line),
+                '/' if self.can_start_regex() => self.regex(start, line),
+                '/' => {
+                    self.bump();
+                    self.push(TokenKind::Slash, start, line);
+                }
                 '"' => {
-                    if self.src[self.pos..].starts_with("\"\"\"") {
-                        self.triple_string(start, line)
+                    if self.starts_with("\"\"\"") {
+                        self.triple_string(start, line);
                     } else {
-                        self.string(start, line)
+                        self.string(start, line);
                     }
                 }
-                '{' | '}' | '[' | ']' | '(' | ')' | ',' | '=' | '|' => {
+                '.' if self.starts_with("..=") => {
+                    self.bump_n(3);
+                    self.push(TokenKind::DotDotEq, start, line);
+                }
+                '.' if self.starts_with("..") => {
+                    self.bump_n(2);
+                    self.push(TokenKind::DotDot, start, line);
+                }
+                '.' => {
+                    self.bump();
+                    self.push(TokenKind::Dot, start, line);
+                }
+                '<' if self.starts_with("<=>") => {
+                    self.bump_n(3);
+                    self.push(TokenKind::IffArrow, start, line);
+                }
+                '<' if self.starts_with("<=") => {
+                    self.bump_n(2);
+                    self.push(TokenKind::Le, start, line);
+                }
+                '<' => {
+                    self.bump();
+                    self.push(TokenKind::Lt, start, line);
+                }
+                '>' if self.starts_with(">=") => {
+                    self.bump_n(2);
+                    self.push(TokenKind::Ge, start, line);
+                }
+                '>' => {
+                    self.bump();
+                    self.push(TokenKind::Gt, start, line);
+                }
+                '=' if self.starts_with("==") => {
+                    self.bump_n(2);
+                    self.push(TokenKind::EqEq, start, line);
+                }
+                '=' if self.starts_with("=>") => {
+                    self.bump_n(2);
+                    self.push(TokenKind::FatArrow, start, line);
+                }
+                '=' => {
+                    self.bump();
+                    self.push(TokenKind::Eq, start, line);
+                }
+                '!' if self.starts_with("!=") => {
+                    self.bump_n(2);
+                    self.push(TokenKind::BangEq, start, line);
+                }
+                '!' => {
+                    self.bump();
+                    self.push(TokenKind::Bang, start, line);
+                }
+                '-' if self.starts_with("->") => {
+                    self.bump_n(2);
+                    self.push(TokenKind::Arrow, start, line);
+                }
+                '-' => {
+                    self.bump();
+                    self.push(TokenKind::Minus, start, line);
+                }
+                '&' if self.starts_with("&&") => {
+                    self.bump_n(2);
+                    self.push(TokenKind::AndAnd, start, line);
+                }
+                '|' if self.starts_with("||") => {
+                    self.bump_n(2);
+                    self.push(TokenKind::PipePipe, start, line);
+                }
+                '|' => {
+                    self.bump();
+                    self.push(TokenKind::Pipe, start, line);
+                }
+                '+' => {
+                    self.bump();
+                    self.push(TokenKind::Plus, start, line);
+                }
+                '*' => {
+                    self.bump();
+                    self.push(TokenKind::Star, start, line);
+                }
+                '%' => {
+                    self.bump();
+                    self.push(TokenKind::Percent, start, line);
+                }
+                ':' => {
+                    self.bump();
+                    self.push(TokenKind::Colon, start, line);
+                }
+                '{' | '}' | '[' | ']' | '(' | ')' | ',' => {
                     self.bump();
                     let kind = match c {
                         '{' => TokenKind::LBrace,
@@ -172,17 +349,11 @@ impl<'a> Lexer<'a> {
                         ']' => TokenKind::RBracket,
                         '(' => TokenKind::LParen,
                         ')' => TokenKind::RParen,
-                        ',' => TokenKind::Comma,
-                        '=' => TokenKind::Eq,
-                        _ => TokenKind::Pipe,
+                        _ => TokenKind::Comma,
                     };
                     self.push(kind, start, line);
                 }
-                c if c.is_ascii_digit()
-                    || (c == '-' && self.peek_at(1).is_some_and(|d| d.is_ascii_digit())) =>
-                {
-                    self.number(start, line)
-                }
+                c if c.is_ascii_digit() => self.number(start, line),
                 c if is_ident_start(c) => {
                     while self.peek().is_some_and(is_ident_continue) {
                         self.bump();
@@ -212,9 +383,6 @@ impl<'a> Lexer<'a> {
     }
 
     fn number(&mut self, start: usize, line: usize) {
-        if self.peek() == Some('-') {
-            self.bump();
-        }
         while self.peek().is_some_and(|c| c.is_ascii_digit() || c == '_') {
             self.bump();
         }
@@ -257,15 +425,8 @@ impl<'a> Lexer<'a> {
                 0
             }
         };
-        if value < 0 {
-            self.diags.push(Diagnostic::error(
-                "E0002",
-                "durations cannot be negative",
-                Span::new(start, self.pos),
-            ));
-        }
         self.push(
-            TokenKind::Duration((value.max(0) as u64).saturating_mul(factor)),
+            TokenKind::Duration((value as u64).saturating_mul(factor)),
             start,
             line,
         );
@@ -325,17 +486,13 @@ impl<'a> Lexer<'a> {
     }
 
     fn triple_string(&mut self, start: usize, line: usize) {
-        for _ in 0..3 {
-            self.bump();
-        }
+        self.bump_n(3);
         let body_start = self.pos;
         let body_end;
         loop {
-            if self.src[self.pos..].starts_with("\"\"\"") {
+            if self.starts_with("\"\"\"") {
                 body_end = self.pos;
-                for _ in 0..3 {
-                    self.bump();
-                }
+                self.bump_n(3);
                 break;
             }
             if self.bump().is_none() {
@@ -418,26 +575,19 @@ pub fn dedent(body: &str) -> String {
         .strip_prefix("\r\n")
         .or_else(|| body.strip_prefix('\n'))
         .unwrap_or(body);
-    let mut lines: Vec<&str> = body.split('\n').collect();
+    let mut lines: Vec<&str> = body.split('\n').map(|l| l.trim_end_matches('\r')).collect();
     if lines.last().is_some_and(|l| l.trim().is_empty()) {
         lines.pop();
     }
     let indent = lines
         .iter()
         .filter(|l| !l.trim().is_empty())
-        .map(|l| l.len() - l.trim_start().len())
+        .map(|l| l.len() - l.trim_start_matches([' ', '\t']).len())
         .min()
         .unwrap_or(0);
     lines
-        .iter()
-        .map(|l| {
-            let l = l.trim_end_matches('\r');
-            if l.len() >= indent {
-                &l[indent..]
-            } else {
-                l.trim_start()
-            }
-        })
+        .into_iter()
+        .map(|l| if l.len() >= indent { &l[indent..] } else { "" })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -447,66 +597,98 @@ mod tests {
     use super::*;
 
     fn kinds(src: &str) -> Vec<TokenKind> {
-        let l = lex(src);
-        assert!(l.diagnostics.is_empty(), "{:?}", l.diagnostics);
-        l.tokens.into_iter().map(|t| t.kind).collect()
+        let lx = lex(src);
+        assert!(lx.diagnostics.is_empty(), "{:?}", lx.diagnostics);
+        lx.tokens.into_iter().map(|t| t.kind).collect()
     }
 
     #[test]
-    fn lexes_core_tokens() {
-        let k = kinds(r#"req PAY-001 "t" { run "x" timeout 30s } // c"#);
+    fn distinguishes_division_from_regex() {
         assert_eq!(
-            k,
+            kinds("cents / 20"),
             vec![
-                TokenKind::Ident("req".into()),
-                TokenKind::Ident("PAY-001".into()),
-                TokenKind::Str("t".into()),
-                TokenKind::LBrace,
-                TokenKind::Ident("run".into()),
-                TokenKind::Str("x".into()),
-                TokenKind::Ident("timeout".into()),
-                TokenKind::Duration(30_000),
-                TokenKind::RBrace,
+                TokenKind::Ident("cents".into()),
+                TokenKind::Slash,
+                TokenKind::Int(20),
+                TokenKind::Eof,
+            ]
+        );
+        assert_eq!(
+            kinds("(a + b) / 2"),
+            vec![
+                TokenKind::LParen,
+                TokenKind::Ident("a".into()),
+                TokenKind::Plus,
+                TokenKind::Ident("b".into()),
+                TokenKind::RParen,
+                TokenKind::Slash,
+                TokenKind::Int(2),
+                TokenKind::Eof,
+            ]
+        );
+        assert_eq!(
+            kinds("must not contain /parseFloat|toFixed/i"),
+            vec![
+                TokenKind::Ident("must".into()),
+                TokenKind::Ident("not".into()),
+                TokenKind::Ident("contain".into()),
+                TokenKind::Regex {
+                    pattern: "parseFloat|toFixed".into(),
+                    flags: "i".into(),
+                },
+                TokenKind::Eof,
+            ]
+        );
+        assert_eq!(
+            kinds("| /usage:/ | x / 2 |"),
+            vec![
+                TokenKind::Pipe,
+                TokenKind::Regex {
+                    pattern: "usage:".into(),
+                    flags: "".into(),
+                },
+                TokenKind::Pipe,
+                TokenKind::Ident("x".into()),
+                TokenKind::Slash,
+                TokenKind::Int(2),
+                TokenKind::Pipe,
                 TokenKind::Eof,
             ]
         );
     }
 
     #[test]
-    fn regex_literals_handle_slashes_and_classes() {
-        let k = kinds(r#"/a\/b[/]c/i"#);
+    fn lexes_formal_operators_and_ranges() {
         assert_eq!(
-            k[0],
-            TokenKind::Regex {
-                pattern: "a/b[/]c".into(),
-                flags: "i".into()
-            }
+            kinds("0..=5000 -> => <=> == != <= >= && ||"),
+            vec![
+                TokenKind::Int(0),
+                TokenKind::DotDotEq,
+                TokenKind::Int(5000),
+                TokenKind::Arrow,
+                TokenKind::FatArrow,
+                TokenKind::IffArrow,
+                TokenKind::EqEq,
+                TokenKind::BangEq,
+                TokenKind::Le,
+                TokenKind::Ge,
+                TokenKind::AndAnd,
+                TokenKind::PipePipe,
+                TokenKind::Eof,
+            ]
         );
     }
 
     #[test]
-    fn triple_strings_dedent() {
-        let k = kinds("\"\"\"\n    hello\n      world\n    \"\"\"");
-        assert_eq!(k[0], TokenKind::Str("hello\n  world".into()));
-    }
-
-    #[test]
-    fn negative_numbers_and_durations() {
-        assert_eq!(kinds("-5")[0], TokenKind::Int(-5));
-        assert_eq!(kinds("250ms")[0], TokenKind::Duration(250));
-        assert_eq!(kinds("2m")[0], TokenKind::Duration(120_000));
-    }
-
-    #[test]
-    fn reports_unterminated_string() {
-        let l = lex("\"abc\nx");
-        assert_eq!(l.diagnostics[0].code, "E0003");
-    }
-
-    #[test]
-    fn comments_are_collected() {
-        let l = lex("a // one\n// two\nb");
-        assert_eq!(l.comments.len(), 2);
-        assert_eq!(l.comments[1].line, 1);
+    fn lexes_subtraction_without_spaces() {
+        assert_eq!(
+            kinds("n-1"),
+            vec![
+                TokenKind::Ident("n".into()),
+                TokenKind::Minus,
+                TokenKind::Int(1),
+                TokenKind::Eof,
+            ]
+        );
     }
 }

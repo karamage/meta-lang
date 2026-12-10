@@ -222,7 +222,12 @@ pub fn template(dir: &Path, project: Project) -> String {
 "#
         .to_string(),
     };
-    format!("{header}spec {name} {{\n  tier standard\n\n{body}}}\n")
+    let next = format!(
+        "\n  // Next: write subtle business rules as a `decision` table or a `machine`,\n  \
+         // prove them with `meta verify`, and hold the code to them with `bind`.\n  \
+         // Example: {REPO_URL}/tree/main/examples/escrow\n"
+    );
+    format!("{header}spec {name} {{\n  tier standard\n\n{body}{next}}}\n")
 }
 
 /// Merge meta's hooks into a Claude Code settings file, preserving

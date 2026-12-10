@@ -9,8 +9,12 @@
 //!
 //! Results are always reported in spec order, so output is deterministic.
 
+pub mod arch;
+pub mod conform;
+pub mod fs;
 pub mod git;
 pub mod imports;
+pub mod json_check;
 pub mod process;
 pub mod prop;
 pub mod workspace;
@@ -53,7 +57,7 @@ pub struct Finding {
 }
 
 impl Finding {
-    fn msg(message: impl Into<String>) -> Self {
+    pub(super) fn msg(message: impl Into<String>) -> Self {
         Finding {
             file: None,
             line: None,
@@ -63,7 +67,7 @@ impl Finding {
         }
     }
 
-    fn at(
+    pub(super) fn at(
         file: &str,
         line: Option<usize>,
         column: Option<usize>,
@@ -78,7 +82,7 @@ impl Finding {
         }
     }
 
-    fn snippet(mut self, s: String) -> Self {
+    pub(super) fn snippet(mut self, s: String) -> Self {
         self.snippet = Some(s);
         self
     }
@@ -151,6 +155,7 @@ pub struct Report {
     pub passed: bool,
     pub counts: Counts,
     pub duration_ms: u64,
+    pub proof: crate::verify::ProofCertificate,
     pub requirements: Vec<ReqReport>,
 }
 
@@ -175,7 +180,7 @@ pub struct Options {
     pub allow_ruler_changes: bool,
 }
 
-struct Outcome {
+pub(super) struct Outcome {
     status: Status,
     summary: String,
     findings: Vec<Finding>,
@@ -183,7 +188,7 @@ struct Outcome {
 }
 
 impl Outcome {
-    fn pass(summary: impl Into<String>) -> Self {
+    pub(super) fn pass(summary: impl Into<String>) -> Self {
         Outcome {
             status: Status::Pass,
             summary: summary.into(),
@@ -192,7 +197,7 @@ impl Outcome {
         }
     }
 
-    fn fail(summary: impl Into<String>, findings: Vec<Finding>) -> Self {
+    pub(super) fn fail(summary: impl Into<String>, findings: Vec<Finding>) -> Self {
         Outcome {
             status: Status::Fail,
             summary: summary.into(),
@@ -201,7 +206,7 @@ impl Outcome {
         }
     }
 
-    fn warn(summary: impl Into<String>) -> Self {
+    pub(super) fn warn(summary: impl Into<String>) -> Self {
         Outcome {
             status: Status::Warn,
             summary: summary.into(),
@@ -210,7 +215,7 @@ impl Outcome {
         }
     }
 
-    fn skip(summary: impl Into<String>) -> Self {
+    pub(super) fn skip(summary: impl Into<String>) -> Self {
         Outcome {
             status: Status::Skip,
             summary: summary.into(),
@@ -219,7 +224,7 @@ impl Outcome {
         }
     }
 
-    fn with_output(mut self, output: CommandOutput) -> Self {
+    pub(super) fn with_output(mut self, output: CommandOutput) -> Self {
         self.output = Some(output);
         self
     }
@@ -338,7 +343,7 @@ pub fn run(gate: &Gate, opts: &Options) -> Report {
                 title: req.title.clone(),
                 line: req.line,
                 synthetic: req.synthetic,
-                status: aggregate(checks.iter().map(|c| c.status)),
+                status: req_status(&checks),
                 checks,
             }
         })
@@ -362,7 +367,23 @@ pub fn run(gate: &Gate, opts: &Options) -> Report {
         passed: counts.fail == 0,
         counts,
         duration_ms: started.elapsed().as_millis() as u64,
+        proof: gate.proof.clone(),
         requirements,
+    }
+}
+
+/// A requirement passes only if something it asks of the code ran. Compile-time
+/// proofs alone do not make it pass when its runtime checks were skipped.
+fn req_status(checks: &[CheckReport]) -> Status {
+    let runtime = || checks.iter().filter(|c| c.kind != "formal_proof");
+    if runtime().next().is_none() {
+        return aggregate(checks.iter().map(|c| c.status));
+    }
+    let status = aggregate(runtime().map(|c| c.status));
+    if checks.iter().any(|c| c.status == Status::Fail) {
+        Status::Fail
+    } else {
+        status
     }
 }
 
@@ -422,9 +443,30 @@ impl<'a> Ctx<'a> {
             CheckKind::NotContains { files, pattern } => self.not_contains(files, pattern),
             CheckKind::MaxLines { files, max } => self.max_lines(files, *max),
             CheckKind::NoImport { files, targets } => self.no_import(files, targets),
+            CheckKind::AcyclicImports { files } => {
+                arch::check_acyclic_imports(self.ws, self.gate.tier, files)
+            }
+            CheckKind::Layers { layers } => arch::check_layers(self.ws, self.gate.tier, layers),
+            CheckKind::Json { path, rules } => {
+                json_check::check_json(&self.ws.root, &self.opts.spec_rel, path, rules)
+            }
             CheckKind::AddedLines { files, pattern } => self.added_lines(files, pattern),
             CheckKind::Each { template, requires } => self.each(template, requires),
             CheckKind::Trace { id, files } => self.trace(id, files),
+            CheckKind::FormalProof { summary, .. } => Outcome::pass(summary.clone()),
+            CheckKind::DecisionConform(plan) => conform::check_decision_conform(
+                &self.ws.root,
+                &self.opts.spec_rel,
+                plan,
+                &self.gate.model,
+            ),
+            CheckKind::MachineConform(plan) => conform::check_machine_conform(
+                &self.ws.root,
+                &self.opts.spec_rel,
+                check.line,
+                plan,
+                &self.gate.model,
+            ),
             CheckKind::Run(plan) => self.run_check(plan),
             CheckKind::Cases(plan) => self.cases(plan),
             CheckKind::Forall(plan) => self.forall(plan),

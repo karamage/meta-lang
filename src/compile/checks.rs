@@ -1,4 +1,5 @@
-//! Lowering requirements and static checks.
+//! Lowering requirements, formal model conformance bindings, architecture
+//! layers, JSON contracts, and static checks.
 
 use std::collections::HashSet;
 
@@ -39,8 +40,12 @@ impl Cx<'_> {
                     check_count += 1;
                     let Some(id) = &id else {
                         self.err(
-                            Diagnostic::error("E0305", "`trace` needs a requirement id to look for", *span)
-                                .help("give the requirement an id: `req PAY-001 \"...\" { trace \"tests/**\" }`"),
+                            Diagnostic::error(
+                                "E0305",
+                                "`trace` needs a requirement id to look for",
+                                *span,
+                            )
+                            .help("give the requirement an id: `req PAY-001 \"...\" { trace \"tests/**\" }`"),
                         );
                         continue;
                     };
@@ -60,6 +65,18 @@ impl Cx<'_> {
                         line: self.line(*span),
                     });
                 }
+                ast::ReqItem::Law(l) => {
+                    check_count += 1;
+                    checks.extend(self.lower_law(l));
+                }
+                ast::ReqItem::Decision(d) => {
+                    check_count += 1;
+                    checks.extend(self.lower_decision(d));
+                }
+                ast::ReqItem::Machine(m) => {
+                    check_count += 1;
+                    checks.extend(self.lower_machine(m));
+                }
                 ast::ReqItem::Check(c) => {
                     check_count += 1;
                     if let Some(check) = self.check(c) {
@@ -77,14 +94,20 @@ impl Cx<'_> {
             self.err(
                 Diagnostic::error("E0306", format!("{name} has no checks"), r.span)
                     .note("a requirement that can never fail cannot gate anything")
-                    .help("add a check such as `run \"...\" expect exit 0`, or a `trace` to tests"),
+                    .help(
+                        "add a formal `machine`/`decision`/`law`, a check, or a `trace` to tests",
+                    ),
             );
         }
         if self.tier == Tier::Critical && !traced && id.is_some() {
             let span = r.id.as_ref().map(|i| i.span).unwrap_or(r.span);
             self.err(
-                Diagnostic::error("E0411", "critical tier: requirement is not traced to any test", span)
-                    .help("add `trace \"tests/**\"` so the gate proves a test mentions this requirement id"),
+                Diagnostic::error(
+                    "E0411",
+                    "critical tier: requirement is not traced to any test",
+                    span,
+                )
+                .help("add `trace \"tests/**\"` so the gate proves a test mentions this requirement id"),
             );
         }
 
@@ -98,10 +121,10 @@ impl Cx<'_> {
         })
     }
 
-    pub(super) fn check(&mut self, c: &ast::Check) -> Option<Check> {
+    pub(super) fn parse_mods(&mut self, mods: &[ast::Modifier]) -> (Option<String>, bool) {
         let mut hint = None;
         let mut advisory = false;
-        for m in &c.mods {
+        for m in mods {
             match m {
                 ast::Modifier::Hint(h, span) => {
                     if hint.is_some() {
@@ -128,6 +151,149 @@ impl Cx<'_> {
                 }
             }
         }
+        (hint, advisory)
+    }
+
+    pub(super) fn lower_law(&mut self, l: &ast::LawDecl) -> Vec<Check> {
+        let Some(vl) = self
+            .proof
+            .laws
+            .iter()
+            .find(|v| v.name == l.name.name)
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        let summary = vl.verdict();
+        vec![Check {
+            label: format!("law {} ({summary})", l.name.name),
+            kind: CheckKind::FormalProof {
+                kind: "law",
+                name: l.name.name.clone(),
+                summary,
+            },
+            hint: None,
+            advisory: false,
+            line: self.line(l.span),
+        }]
+    }
+
+    pub(super) fn lower_decision(&mut self, d: &ast::DecisionDecl) -> Vec<Check> {
+        let (hint, advisory) = self.parse_mods(&d.mods);
+        let Some(vd) = self
+            .proof
+            .decisions
+            .iter()
+            .find(|v| v.name == d.name.name)
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        let line = self.line(d.span);
+        let summary = format!(
+            "proved exhaustive & {} ({} rows, {} partitions)",
+            vd.policy, vd.row_count, vd.combinations_proved
+        );
+        let mut out = vec![Check {
+            label: format!("decision {} ({summary})", d.name.name),
+            kind: CheckKind::FormalProof {
+                kind: "decision",
+                name: d.name.name.clone(),
+                summary,
+            },
+            hint: hint.clone(),
+            advisory,
+            line,
+        }];
+
+        if let Some(bind) = &d.bind {
+            if let Some(run) = self.run_base(&bind.cmd, &bind.opts, bind.span) {
+                if bind.protocol == ast::BindProtocol::Cli {
+                    let param_names: Vec<String> =
+                        d.params.iter().map(|p| p.name.name.clone()).collect();
+                    self.check_placeholders(&bind.cmd, &param_names);
+                }
+                let proto_name = match bind.protocol {
+                    ast::BindProtocol::Cli => "cli",
+                    ast::BindProtocol::Json => "json",
+                };
+                out.push(Check {
+                    label: format!(
+                        "decision {} conformance via {proto_name} {} ({} vectors)",
+                        d.name.name,
+                        self.slice(bind.cmd.span),
+                        vd.vectors.len()
+                    ),
+                    kind: CheckKind::DecisionConform(DecisionConformPlan {
+                        decision_name: d.name.name.clone(),
+                        protocol: bind.protocol.into(),
+                        run,
+                        vectors: vd.vectors.clone(),
+                        verified: vd,
+                    }),
+                    hint,
+                    advisory,
+                    line: self.line(bind.span),
+                });
+            }
+        }
+        out
+    }
+
+    pub(super) fn lower_machine(&mut self, m: &ast::MachineDecl) -> Vec<Check> {
+        let (hint, advisory) = self.parse_mods(&m.mods);
+        let Some(vm) = self
+            .proof
+            .machines
+            .iter()
+            .find(|v| v.name == m.name.name)
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        let line = self.line(m.span);
+        let summary = vm.verdict();
+        let mut out = vec![Check {
+            label: format!("machine {} ({summary})", m.name.name),
+            kind: CheckKind::FormalProof {
+                kind: "machine",
+                name: m.name.name.clone(),
+                summary,
+            },
+            hint: hint.clone(),
+            advisory,
+            line,
+        }];
+
+        if let Some(bind) = &m.bind {
+            if let Some(run) = self.run_base(&bind.cmd, &bind.opts, bind.span) {
+                let proto_name = match bind.protocol {
+                    ast::BindProtocol::Cli => "cli",
+                    ast::BindProtocol::Json => "json",
+                };
+                out.push(Check {
+                    label: format!(
+                        "machine {} conformance via {proto_name} {} ({} traces)",
+                        m.name.name,
+                        self.slice(bind.cmd.span),
+                        vm.traces.len()
+                    ),
+                    kind: CheckKind::MachineConform(MachineConformPlan {
+                        protocol: bind.protocol.into(),
+                        run,
+                        machine: vm,
+                    }),
+                    hint,
+                    advisory,
+                    line: self.line(bind.span),
+                });
+            }
+        }
+        out
+    }
+
+    pub(super) fn check(&mut self, c: &ast::Check) -> Option<Check> {
+        let (hint, advisory) = self.parse_mods(&c.mods);
         let line = self.line(c.span);
         let (label, kind) = self.check_kind(&c.kind, c.span)?;
         Some(Check {
@@ -226,7 +392,119 @@ impl Cx<'_> {
                             },
                         )
                     }
+                    ast::FilesAssert::AcyclicImports => {
+                        let label = format!("files {sel_text} must have acyclic imports");
+                        (label, CheckKind::AcyclicImports { files: files? })
+                    }
                 }
+            }
+            K::Layers { layers } => {
+                if layers.len() < 2 {
+                    self.err(
+                        Diagnostic::error(
+                            "E0315",
+                            "`layers` requires at least 2 architecture layers",
+                            span,
+                        )
+                        .help("list layers from lowest (foundation) to highest, e.g. `layers [\"src/domain/**\", \"src/app/**\", \"src/api/**\"]`"),
+                    );
+                    return None;
+                }
+                let mut compiled_layers = Vec::new();
+                for (idx, val) in layers.iter().enumerate() {
+                    let gs = self.globs(std::slice::from_ref(val));
+                    if gs.is_empty() {
+                        return None;
+                    }
+                    let label_str = gs
+                        .iter()
+                        .map(|(g, _)| g.clone())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let files = self.fileset(&gs, &[]);
+                    let mut targets = Vec::new();
+                    for (g, _) in &gs {
+                        // Match direct file/module paths AND Rust `crate::<module>` equivalents!
+                        let base_mod = g
+                            .trim_end_matches("/**")
+                            .trim_end_matches("/*")
+                            .trim_end_matches(".rs")
+                            .trim_end_matches("/mod");
+                        if let Some(set) = import_set(base_mod) {
+                            targets.push(ImportTarget {
+                                pattern: g.clone(),
+                                set,
+                            });
+                        }
+                        if let Some(stripped) = base_mod.strip_prefix("src/") {
+                            let rust_mod = format!("crate/{stripped}");
+                            if let Some(set) = import_set(&rust_mod) {
+                                targets.push(ImportTarget {
+                                    pattern: format!("crate::{}", stripped.replace('/', "::")),
+                                    set,
+                                });
+                            }
+                        }
+                    }
+                    compiled_layers.push(LayerSpec {
+                        index: idx,
+                        label: label_str,
+                        files,
+                        targets,
+                    });
+                }
+                let names = compiled_layers
+                    .iter()
+                    .map(|l| l.label.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" -> ");
+                (
+                    format!("layers [{names}]"),
+                    CheckKind::Layers {
+                        layers: compiled_layers,
+                    },
+                )
+            }
+            K::Json { path, rules } => {
+                let p = self.path(path)?;
+                if rules.is_empty() {
+                    self.err(Diagnostic::error(
+                        "E0314",
+                        format!("`json \"{}\"` block has no assertions", p),
+                        span,
+                    ));
+                    return None;
+                }
+                let mut compiled_rules = Vec::new();
+                for r in rules {
+                    let op = match &r.op {
+                        ast::JsonRuleOp::Exists => CompiledJsonOp::Exists,
+                        ast::JsonRuleOp::Absent => CompiledJsonOp::Absent,
+                        ast::JsonRuleOp::Eq(v) => CompiledJsonOp::Eq(lower_json_val(v)),
+                        ast::JsonRuleOp::Ne(v) => CompiledJsonOp::Ne(lower_json_val(v)),
+                        ast::JsonRuleOp::Lt(n) => CompiledJsonOp::Lt(*n),
+                        ast::JsonRuleOp::Le(n) => CompiledJsonOp::Le(*n),
+                        ast::JsonRuleOp::Gt(n) => CompiledJsonOp::Gt(*n),
+                        ast::JsonRuleOp::Ge(n) => CompiledJsonOp::Ge(*n),
+                        ast::JsonRuleOp::Contains(s) => CompiledJsonOp::Contains(s.value.clone()),
+                        ast::JsonRuleOp::Matches(v) => CompiledJsonOp::Matches(self.pattern(v)?),
+                        ast::JsonRuleOp::HasKey(s) => CompiledJsonOp::HasKey(s.value.clone()),
+                        ast::JsonRuleOp::NotHasKey(s) => CompiledJsonOp::NotHasKey(s.value.clone()),
+                    };
+                    compiled_rules.push(CompiledJsonRule {
+                        selector: r.selector.value.clone(),
+                        op,
+                        line: self.line(r.span),
+                    });
+                }
+                let label = format!("json {:?} ({} assertions)", p, compiled_rules.len());
+                (
+                    label,
+                    CheckKind::Json {
+                        path: p,
+                        rules: compiled_rules,
+                    },
+                )
             }
             K::AddedLines { sel, pattern } => {
                 let label = format!(
@@ -466,5 +744,14 @@ impl Cx<'_> {
             segments,
             regex,
         })
+    }
+}
+
+fn lower_json_val(v: &ast::JsonExpected) -> serde_json::Value {
+    match v {
+        ast::JsonExpected::Null => serde_json::Value::Null,
+        ast::JsonExpected::Bool(b) => serde_json::Value::Bool(*b),
+        ast::JsonExpected::Int(n) => serde_json::Value::Number((*n).into()),
+        ast::JsonExpected::Str(s) => serde_json::Value::String(s.clone()),
     }
 }

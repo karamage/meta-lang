@@ -9,8 +9,9 @@ permissions:
   contents: read
 
 jobs:
-  # meta-lang gates itself: fmt, clippy, tests and the runnable example are all
-  # requirements in ./gate.meta, so CI is just `meta check`.
+  # meta-lang gates itself: fmt, clippy, tests, the runnable examples and the
+  # exit-code contract are all requirements in ./gate.meta, so CI is just
+  # `meta check`. The escrow example's implementation is Python 3.
   gate:
     name: meta check (${{ matrix.os }})
     strategy:
@@ -26,6 +27,9 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Build meta
         run: cargo build --locked
       - name: Quality gate

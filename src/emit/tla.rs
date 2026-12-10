@@ -1,0 +1,592 @@
+//! TLA+ module (`--emit tla`), ready for TLC or Apalache.
+//!
+//! Enums become string sets, functions and decision tables become operators,
+//! and each machine becomes `Init`/`Next`/`Spec` with `TypeOK` and one
+//! operator per invariant. Untranslatable definitions are left out with a
+//! comment rather than approximated.
+
+use std::collections::BTreeSet;
+
+use super::{sanitize_ident, REPO_URL};
+use crate::ir::Gate;
+use crate::sema::eval::{explicit_int_bounds, sample_type_domain};
+use crate::sema::{SemanticModel, Ty, Val};
+use crate::syntax::ast::*;
+use crate::verify::VerifiedMachine;
+
+type Tr = Result<String, String>;
+
+pub(super) fn tla(gate: &Gate, spec_rel: &str) -> String {
+    let model = &gate.model;
+    let module = sanitize_ident(&gate.name);
+    let mut out = format!(
+        "---- MODULE {module} ----\n\\* Generated from {spec_rel} by meta-lang ({REPO_URL})\nEXTENDS Integers, Sequences, FiniteSets, TLC\n\n"
+    );
+    for (name, def) in &model.enums {
+        let vs: Vec<String> = def.variants.iter().map(|v| format!("\"{v}\"")).collect();
+        out.push_str(&format!("{name} == {{{}}}\n", vs.join(", ")));
+    }
+    if !model.enums.is_empty() {
+        out.push('\n');
+    }
+
+    let base = Tla {
+        model,
+        prefix: String::new(),
+        state: Vec::new(),
+        post: false,
+    };
+    for (name, sig) in &model.fns {
+        let params: Vec<&str> = sig.params.iter().map(|(n, _)| n.as_str()).collect();
+        match base.expr(&sig.body) {
+            Ok(body) => {
+                if calls(&sig.body, name) {
+                    let holes = vec!["_"; params.len()].join(", ");
+                    out.push_str(&format!("RECURSIVE {name}({holes})\n"));
+                }
+                out.push_str(&format!("{name}({}) == {body}\n", params.join(", ")));
+            }
+            Err(why) => out.push_str(&format!("\\* fn {name} not translated: {why}\n")),
+        }
+    }
+    for (_, dec) in &model.decisions {
+        match base.decision(dec) {
+            Ok(def) => out.push_str(&def),
+            Err(why) => out.push_str(&format!(
+                "\\* decision {} not translated: {why}\n",
+                dec.name.name
+            )),
+        }
+    }
+    if !model.fns.is_empty() || !model.decisions.is_empty() {
+        out.push('\n');
+    }
+
+    let many = gate.proof.machines.len() > 1;
+    for vm in &gate.proof.machines {
+        let cx = Tla {
+            model,
+            prefix: if many {
+                format!("{}_", vm.name)
+            } else {
+                String::new()
+            },
+            state: vm.state_fields.iter().map(|(f, _)| f.clone()).collect(),
+            post: false,
+        };
+        out.push_str(&cx.machine(vm));
+        out.push('\n');
+    }
+    if gate.proof.machines.is_empty() {
+        out.push_str("\\* No `machine` declarations in this spec.\n");
+    }
+    out.push_str("====\n");
+    out
+}
+
+fn calls(e: &Expr, name: &str) -> bool {
+    match e {
+        Expr::Call { func, args, .. } => func.name == name || args.iter().any(|a| calls(a, name)),
+        Expr::Unary { expr, .. } => calls(expr, name),
+        Expr::Binary { lhs, rhs, .. } => calls(lhs, name) || calls(rhs, name),
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => calls(cond, name) || calls(then_branch, name) || calls(else_branch, name),
+        Expr::LetIn { value, body, .. } => calls(value, name) || calls(body, name),
+        _ => false,
+    }
+}
+
+struct Tla<'a> {
+    model: &'a SemanticModel,
+    prefix: String,
+    state: Vec<String>,
+    /// Inside `ensure`: bare state names are primed, `old.x` is not.
+    post: bool,
+}
+
+impl Tla<'_> {
+    fn machine(&self, vm: &VerifiedMachine) -> String {
+        let p = &self.prefix;
+        let mac = &vm.decl;
+        let vars: Vec<String> = self.state.iter().map(|f| format!("{p}{f}")).collect();
+        let mut out = format!(
+            "\\* machine {}\n\\* TLC: SPECIFICATION {p}Spec  INVARIANTS {p}TypeOK{}\nVARIABLES {}\n{p}vars == <<{}>>\n\n",
+            vm.name,
+            mac.invariants
+                .iter()
+                .map(|i| format!(" {p}{}", i.name.name))
+                .collect::<String>(),
+            vars.join(", "),
+            vars.join(", ")
+        );
+
+        let types: Vec<String> = vm
+            .state_fields
+            .iter()
+            .map(|(f, ty)| format!("  /\\ {p}{f} \\in {}", self.domain(ty, false)))
+            .collect();
+        out.push_str(&format!("{p}TypeOK ==\n{}\n\n", types.join("\n")));
+
+        out.push_str(&format!("{p}Init ==\n"));
+        for (f, v) in &vm.init_state {
+            out.push_str(&format!("  /\\ {p}{f} = {}\n", val(v)));
+        }
+        out.push('\n');
+
+        let mut next = Vec::new();
+        for act in &mac.actions {
+            let name = format!("{p}{}", act.name.name);
+            let params: Vec<&str> = act.params.iter().map(|x| x.name.name.as_str()).collect();
+            match self.action(act) {
+                Ok(body) => {
+                    let head = if params.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{name}({})", params.join(", "))
+                    };
+                    out.push_str(&format!("{head} ==\n{body}\n"));
+                    if params.is_empty() {
+                        next.push(format!("  \\/ {name}"));
+                    } else {
+                        let binds: Vec<String> = act
+                            .params
+                            .iter()
+                            .map(|x| {
+                                let ty =
+                                    self.model.resolve_type_expr_pure(&x.ty).unwrap_or(Ty::Int);
+                                format!("{} \\in {}", x.name.name, self.domain(&ty, true))
+                            })
+                            .collect();
+                        next.push(format!("  \\/ \\E {} : {head}", binds.join(", ")));
+                    }
+                }
+                Err(why) => out.push_str(&format!("\\* action {name} not translated: {why}\n\n")),
+            }
+        }
+        if let Some(term) = &mac.terminal {
+            // Terminal states stutter instead of deadlocking under TLC.
+            if let Ok(t) = self.expr(term) {
+                out.push_str(&format!(
+                    "{p}Done ==\n  /\\ {t}\n  /\\ UNCHANGED {p}vars\n\n"
+                ));
+                next.push(format!("  \\/ {p}Done"));
+            }
+        }
+        out.push_str(&format!("{p}Next ==\n{}\n\n", next.join("\n")));
+        out.push_str(&format!("{p}Spec == {p}Init /\\ [][{p}Next]_{p}vars\n\n"));
+        for inv in &mac.invariants {
+            match self.expr(&inv.expr) {
+                Ok(e) => out.push_str(&format!("{p}{} == {e}\n", inv.name.name)),
+                Err(why) => out.push_str(&format!(
+                    "\\* invariant {} not translated: {why}\n",
+                    inv.name.name
+                )),
+            }
+        }
+        out
+    }
+
+    fn action(&self, act: &ActionDecl) -> Tr {
+        let p = &self.prefix;
+        let mut lines = Vec::new();
+        if let Some(req) = &act.require {
+            lines.push(self.expr(req)?);
+        }
+        match &act.step {
+            Some(steps) => {
+                let mut assigned = BTreeSet::new();
+                for (f, e) in steps {
+                    assigned.insert(f.name.clone());
+                    lines.push(format!("{p}{}' = {}", f.name, self.expr(e)?));
+                }
+                if let Some(ens) = &act.ensure {
+                    lines.push(self.post().expr(ens)?);
+                }
+                let same: Vec<String> = self
+                    .state
+                    .iter()
+                    .filter(|f| !assigned.contains(*f))
+                    .map(|f| format!("{p}{f}"))
+                    .collect();
+                if !same.is_empty() {
+                    lines.push(format!("UNCHANGED <<{}>>", same.join(", ")));
+                }
+            }
+            None => {
+                let ens = act.ensure.as_ref().ok_or("no `step` or `ensure`")?;
+                lines.push(self.post().expr(ens)?);
+            }
+        }
+        Ok(lines
+            .iter()
+            .map(|l| format!("  /\\ {l}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n")
+    }
+
+    fn post(&self) -> Tla<'_> {
+        Tla {
+            model: self.model,
+            prefix: self.prefix.clone(),
+            state: self.state.clone(),
+            post: true,
+        }
+    }
+
+    fn decision(&self, dec: &DecisionDecl) -> Tr {
+        let params: Vec<&str> = dec.params.iter().map(|p| p.name.name.as_str()).collect();
+        // Nested IF keeps first-match semantics; the last row is the
+        // fallback because the table was proved complete.
+        let mut body: Option<String> = None;
+        for row in dec.rows.iter().rev() {
+            let out = self.expr(&row.output)?;
+            body = Some(match body {
+                None => out,
+                Some(rest) => {
+                    let conds: Vec<String> = row
+                        .pats
+                        .iter()
+                        .zip(&params)
+                        .map(|(pat, v)| self.pat(pat, v))
+                        .collect::<Result<_, _>>()?;
+                    let conds: Vec<String> = conds.into_iter().filter(|c| c != "TRUE").collect();
+                    let cond = if conds.is_empty() {
+                        "TRUE".to_string()
+                    } else {
+                        conds.join(" /\\ ")
+                    };
+                    format!("IF {cond} THEN {out} ELSE {rest}")
+                }
+            });
+        }
+        Ok(format!(
+            "{}({}) == {}\n",
+            dec.name.name,
+            params.join(", "),
+            body.unwrap_or_default()
+        ))
+    }
+
+    fn pat(&self, pat: &DecisionPat, var: &str) -> Tr {
+        Ok(match pat {
+            DecisionPat::Wildcard(_) => "TRUE".into(),
+            DecisionPat::Bool(b, _) => format!("{var} = {}", if *b { "TRUE" } else { "FALSE" }),
+            DecisionPat::Int(n, _) => format!("{var} = {n}"),
+            DecisionPat::Str(s) => format!("{var} = {:?}", s.value),
+            DecisionPat::Ident(id) => format!("{var} = \"{}\"", id.name),
+            DecisionPat::Range {
+                lo, hi, inclusive, ..
+            } => {
+                let hi = if *inclusive { *hi } else { hi - 1 };
+                format!("{var} \\in {lo}..{hi}")
+            }
+            DecisionPat::Compare { op, val, .. } => {
+                let o = match op {
+                    CmpPatOp::Lt => "<",
+                    CmpPatOp::Le => "<=",
+                    CmpPatOp::Gt => ">",
+                    CmpPatOp::Ge => ">=",
+                    CmpPatOp::Ne => "#",
+                };
+                format!("{var} {o} {val}")
+            }
+            DecisionPat::Or(alts, _) => {
+                let alts: Vec<String> = alts
+                    .iter()
+                    .map(|a| self.pat(a, var))
+                    .collect::<Result<_, _>>()?;
+                format!("({})", alts.join(" \\/ "))
+            }
+            DecisionPat::Some(..) => return Err("`Some(..)` patterns are not encoded".into()),
+        })
+    }
+
+    /// A TLA+ set for a type. `finite` asks for a set TLC can enumerate
+    /// (action parameters); it falls back to the values `meta verify` used.
+    fn domain(&self, ty: &Ty, finite: bool) -> String {
+        match ty.base() {
+            Ty::Bool => return "BOOLEAN".into(),
+            Ty::Str if !finite => return "STRING".into(),
+            Ty::Enum(e) => return e.clone(),
+            _ => {}
+        }
+        // `Int where self in [a, b]` is exactly the set `{a, b}`.
+        if let [(
+            b,
+            Expr::Binary {
+                op: BinOp::In,
+                lhs,
+                rhs,
+                ..
+            },
+        )] = refinement_preds(ty).as_slice()
+        {
+            if let (Expr::Var(v), Expr::List(xs, _)) = (lhs.as_ref(), rhs.as_ref()) {
+                if (v.name == *b || v.name == "self")
+                    && xs.iter().all(|x| matches!(x, Expr::Int(..)))
+                {
+                    if let Ok(items) = self.list(xs) {
+                        return format!("{{{items}}}");
+                    }
+                }
+            }
+        }
+        if let (Ty::Int, Some((lo, hi))) = (ty.base(), explicit_int_bounds(ty)) {
+            let range = format!("{lo}..{hi}");
+            let preds = refinement_preds(ty);
+            let only_bounds = preds.iter().all(|(b, p)| is_bound(p, b));
+            if only_bounds {
+                return range;
+            }
+            // Every layer of a refinement binds `self` (or its own binder);
+            // the outermost binder names the set-comprehension variable.
+            let var = preds.first().map(|(b, _)| b.clone()).unwrap_or_default();
+            let conj: Result<Vec<String>, String> = preds
+                .iter()
+                .filter(|(b, p)| !is_bound(p, b))
+                .map(|(_, p)| self.expr(p))
+                .collect();
+            if let (Ok(c), true) = (conj, preds.iter().all(|(b, _)| *b == var)) {
+                return format!("{{{var} \\in {range} : {}}}", c.join(" /\\ "));
+            }
+        }
+        if !finite {
+            if let Ty::Int = ty.base() {
+                return "Int".into();
+            }
+        }
+        let sampled = sample_type_domain(ty, self.model, &BTreeSet::new());
+        let items: Vec<String> = sampled.iter().map(val).collect();
+        format!("{{{}}}", items.join(", "))
+    }
+
+    fn expr(&self, e: &Expr) -> Tr {
+        let p = &self.prefix;
+        Ok(match e {
+            Expr::Int(n, _) => n.to_string(),
+            Expr::Bool(b, _) => if *b { "TRUE" } else { "FALSE" }.into(),
+            Expr::Str(s) => format!("{:?}", s.value),
+            Expr::Var(id) => {
+                if self.model.variant_owner.contains_key(&id.name) {
+                    format!("\"{}\"", id.name)
+                } else if self.state.contains(&id.name) {
+                    let prime = if self.post { "'" } else { "" };
+                    format!("{p}{}{prime}", id.name)
+                } else {
+                    id.name.clone()
+                }
+            }
+            Expr::Field { base, field, .. } => match base.as_ref() {
+                Expr::Var(v) if self.post && v.name == "old" => format!("{p}{}", field.name),
+                other => format!("{}.{}", self.expr(other)?, field.name),
+            },
+            Expr::List(xs, _) => format!("<<{}>>", self.list(xs)?),
+            Expr::Set(xs, _) => format!("{{{}}}", self.list(xs)?),
+            Expr::Record { fields, .. } => {
+                let fs: Vec<String> = fields
+                    .iter()
+                    .map(|(k, v)| Ok(format!("{} |-> {}", k.name, self.expr(v)?)))
+                    .collect::<Result<_, String>>()?;
+                format!("[{}]", fs.join(", "))
+            }
+            Expr::With { base, updates, .. } => {
+                let us: Vec<String> = updates
+                    .iter()
+                    .map(|(k, v)| Ok(format!("!.{} = {}", k.name, self.expr(v)?)))
+                    .collect::<Result<_, String>>()?;
+                format!("[{} EXCEPT {}]", self.expr(base)?, us.join(", "))
+            }
+            Expr::Range {
+                lo, hi, inclusive, ..
+            } => {
+                let (l, h) = (self.expr(lo)?, self.expr(hi)?);
+                if *inclusive {
+                    format!("({l}..{h})")
+                } else {
+                    format!("({l}..({h} - 1))")
+                }
+            }
+            Expr::Unary { op, expr, .. } => match op {
+                UnaryOp::Neg => format!("(-{})", self.expr(expr)?),
+                UnaryOp::Not => format!("~({})", self.expr(expr)?),
+            },
+            Expr::Binary { op, lhs, rhs, .. } => {
+                let l = self.expr(lhs)?;
+                // `x in [a, b]` is set membership in TLA+.
+                let r = match (op, rhs.as_ref()) {
+                    (BinOp::In | BinOp::NotIn, Expr::List(xs, _)) => {
+                        format!("{{{}}}", self.list(xs)?)
+                    }
+                    _ => self.expr(rhs)?,
+                };
+                let sym = match op {
+                    BinOp::Add => "+",
+                    BinOp::Sub => "-",
+                    BinOp::Mul => "*",
+                    BinOp::Div => "\\div",
+                    BinOp::Rem => "%",
+                    BinOp::Eq => "=",
+                    BinOp::Ne => "#",
+                    BinOp::Lt => "<",
+                    BinOp::Le => "<=",
+                    BinOp::Gt => ">",
+                    BinOp::Ge => ">=",
+                    BinOp::In => "\\in",
+                    BinOp::NotIn => "\\notin",
+                    BinOp::And => "/\\",
+                    BinOp::Or => "\\/",
+                    BinOp::Implies => "=>",
+                    BinOp::Iff => "<=>",
+                };
+                format!("({l} {sym} {r})")
+            }
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => format!(
+                "(IF {} THEN {} ELSE {})",
+                self.expr(cond)?,
+                self.expr(then_branch)?,
+                self.expr(else_branch)?
+            ),
+            Expr::LetIn {
+                name, value, body, ..
+            } => format!(
+                "(LET {} == {} IN {})",
+                name.name,
+                self.expr(value)?,
+                self.expr(body)?
+            ),
+            Expr::Quantifier {
+                kind,
+                bindings,
+                body,
+                ..
+            } => {
+                let q = match kind {
+                    QuantKind::Forall => "\\A",
+                    QuantKind::Exists => "\\E",
+                };
+                let bs: Vec<String> = bindings
+                    .iter()
+                    .map(|b| {
+                        let d = match &b.domain {
+                            QuantDomain::Expr(d) => self.expr(d)?,
+                            QuantDomain::Type(te) => {
+                                let ty = self
+                                    .model
+                                    .resolve_type_expr_pure(te)
+                                    .ok_or("unresolved quantifier type")?;
+                                self.domain(&ty, false)
+                            }
+                        };
+                        Ok(format!("{} \\in {d}", b.name.name))
+                    })
+                    .collect::<Result<_, String>>()?;
+                format!("({q} {} : {})", bs.join(", "), self.expr(body)?)
+            }
+            Expr::Call { func, args, .. } => {
+                let a: Vec<String> = args
+                    .iter()
+                    .map(|x| self.expr(x))
+                    .collect::<Result<_, _>>()?;
+                match (func.name.as_str(), a.as_slice()) {
+                    ("abs", [x]) => format!("(IF {x} < 0 THEN -{x} ELSE {x})"),
+                    ("min", [x, y]) => format!("(IF {x} <= {y} THEN {x} ELSE {y})"),
+                    ("max", [x, y]) => format!("(IF {x} >= {y} THEN {x} ELSE {y})"),
+                    ("len", [x]) => format!("Len({x})"),
+                    ("contains", [xs, x]) => format!("({x} \\in {xs})"),
+                    (name, _)
+                        if self.model.fns.contains_key(name)
+                            || self.model.decision_signature(name).is_some() =>
+                    {
+                        format!("{name}({})", a.join(", "))
+                    }
+                    (name, _) => return Err(format!("built-in `{name}` is not encoded")),
+                }
+            }
+            Expr::Index { .. } | Expr::Match { .. } => {
+                return Err(format!(
+                    "`{}` is not encoded",
+                    crate::syntax::pretty::expr_top(e)
+                ))
+            }
+        })
+    }
+
+    fn list(&self, xs: &[Expr]) -> Tr {
+        let items: Vec<String> = xs.iter().map(|x| self.expr(x)).collect::<Result<_, _>>()?;
+        Ok(items.join(", "))
+    }
+}
+
+/// `(binder, predicate)` for every refinement layer of `ty`.
+fn refinement_preds(ty: &Ty) -> Vec<(String, Expr)> {
+    let mut out = Vec::new();
+    let mut cur = ty;
+    while let Ty::Refined {
+        base, binder, pred, ..
+    } = cur
+    {
+        out.push((binder.clone(), (**pred).clone()));
+        cur = base;
+    }
+    out
+}
+
+/// Whether a refinement only states numeric bounds on its binder, so the
+/// type is exactly `lo..hi`.
+fn is_bound(e: &Expr, binder: &str) -> bool {
+    let is_var = |e: &Expr| matches!(e, Expr::Var(v) if v.name == binder || v.name == "self");
+    let is_lit = |e: &Expr| {
+        matches!(e, Expr::Int(..))
+            || matches!(e, Expr::Unary { op: UnaryOp::Neg, expr, .. } if matches!(**expr, Expr::Int(..)))
+    };
+    match e {
+        Expr::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+            ..
+        } => is_bound(lhs, binder) && is_bound(rhs, binder),
+        Expr::Binary {
+            op: BinOp::Le | BinOp::Lt | BinOp::Ge | BinOp::Gt,
+            lhs,
+            rhs,
+            ..
+        } => (is_var(lhs) && is_lit(rhs)) || (is_lit(lhs) && is_var(rhs)),
+        Expr::Binary {
+            op: BinOp::In,
+            lhs,
+            rhs,
+            ..
+        } => is_var(lhs) && matches!(**rhs, Expr::Range { .. }),
+        _ => false,
+    }
+}
+
+fn val(v: &Val) -> String {
+    match v {
+        Val::Int(n) => n.to_string(),
+        Val::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
+        Val::Str(s) => format!("{s:?}"),
+        Val::Enum { variant, .. } => format!("\"{variant}\""),
+        Val::List(xs) => format!("<<{}>>", xs.iter().map(val).collect::<Vec<_>>().join(", ")),
+        Val::Set(xs) => format!("{{{}}}", xs.iter().map(val).collect::<Vec<_>>().join(", ")),
+        Val::Record(fs) => format!(
+            "[{}]",
+            fs.iter()
+                .map(|(k, v)| format!("{k} |-> {}", val(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        _ => v.display(),
+    }
+}
