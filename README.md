@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/karamage/meta-lang/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/karamage/meta-lang/actions/workflows/ci.yml/badge.svg"></a>
-  <img alt="Rust" src="https://img.shields.io/badge/rust-1.85%2B-orange">
+  <img alt="Rust" src="https://img.shields.io/badge/rust-1.88%2B-orange">
   <img alt="License" src="https://img.shields.io/badge/license-MIT%2FApache--2.0-blue">
   <a href="README.ja.md"><img alt="日本語" src="https://img.shields.io/badge/README-日本語-red"></a>
 </p>
@@ -152,7 +152,7 @@ Every finding has a location, the violated rule, and a fix. No second model, no 
 # prebuilt binary (Linux and macOS, x86_64 and arm64)
 curl -fsSL https://raw.githubusercontent.com/karamage/meta-lang/main/install.sh | sh
 
-# or from source (Rust 1.85+)
+# or from source (Rust 1.88+)
 cargo install --locked --git https://github.com/karamage/meta-lang meta-lang
 ```
 
@@ -162,12 +162,15 @@ This installs the `meta` binary. `git` must be on `PATH`; commands in specs run 
 
 ```sh
 cd your-repo
-meta init            # detects Rust / Node / Python / Go and writes gate.meta
-meta check           # run the gate
-meta lock            # pin the spec and protected files (you, the human)
+meta init                            # detects Rust / Node / Python / Go and writes gate.meta
+meta check --allow-ruler-changes     # iterate on the spec while it is still uncommitted
+meta lock                            # pin the spec and protected files (you, the human)
 git add gate.meta meta.lock && git commit -m "Add quality gate"
-meta init --claude   # optional: wire the gate into Claude Code hooks
+meta check                           # from now on, this is what agents and CI run
+meta init --claude                   # optional: wire the gate into Claude Code hooks
 ```
+
+The spec is part of "the ruler", so `meta check` treats uncommitted edits to it as tampering. Commit gate changes (with a fresh `meta lock`) and the gate is green again.
 
 ## Using it with coding agents
 

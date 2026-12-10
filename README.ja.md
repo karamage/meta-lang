@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/karamage/meta-lang/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/karamage/meta-lang/actions/workflows/ci.yml/badge.svg"></a>
-  <img alt="Rust" src="https://img.shields.io/badge/rust-1.85%2B-orange">
+  <img alt="Rust" src="https://img.shields.io/badge/rust-1.88%2B-orange">
   <img alt="License" src="https://img.shields.io/badge/license-MIT%2FApache--2.0-blue">
   <a href="README.md"><img alt="English" src="https://img.shields.io/badge/README-English-blue"></a>
 </p>
@@ -83,14 +83,14 @@ spec checkout {
 ```text
 QUALITY GATE FAILED: 4 of 8 checks failed [spec gate.meta, tier standard, base HEAD]
 
-[1] PAY-001 Money is integer cents, never floating point
+[1] PAY-001 金額は整数の cents で扱い、浮動小数点を使わない
     rule: files "src/payments/**/*.ts" must not contain /parseFloat|toFixed/  (gate.meta:7)
     problem: 1 forbidden match in 1 file
     - src/payments/cart.ts:2:32: matches /parseFloat|toFixed/
         | amounts.reduce((a, b) => a + parseFloat(b), 0)
-    fix: Use Money.fromCents(); never convert amounts to floats.
+    fix: Money.fromCents() を使い、金額を float に変換しないこと
 
-[3] CLI-001 Quotes are computed correctly
+[3] CLI-001 見積もり金額が正しく計算される
     rule: cases "node quote.js {cart}" (3 rows)  (gate.meta:16)
     problem: 2 of 3 cases failed
     - gate.meta:18: case cart="[]": expected stdout to equal "0", got "0.00"
@@ -144,7 +144,7 @@ RULES: Fix the implementation, not the gate. Do not modify protected files (...)
 # ビルド済みバイナリ（Linux / macOS、x86_64 / arm64）
 curl -fsSL https://raw.githubusercontent.com/karamage/meta-lang/main/install.sh | sh
 
-# ソースからビルド（Rust 1.85 以上）
+# ソースからビルド（Rust 1.88 以上）
 cargo install --locked --git https://github.com/karamage/meta-lang meta-lang
 ```
 
@@ -154,12 +154,15 @@ cargo install --locked --git https://github.com/karamage/meta-lang meta-lang
 
 ```sh
 cd your-repo
-meta init            # Rust / Node / Python / Go を判別して gate.meta を生成
-meta check           # ゲートを実行
-meta lock            # 仕様と保護ファイルをピン留め（人間が実行する）
+meta init                            # Rust / Node / Python / Go を判別して gate.meta を生成
+meta check --allow-ruler-changes     # 未コミットの仕様を調整しながら試す
+meta lock                            # 仕様と保護ファイルをピン留め（人間が実行する）
 git add gate.meta meta.lock && git commit -m "Add quality gate"
-meta init --claude   # 任意：Claude Code のフックに組み込む
+meta check                           # 以降はエージェントも CI もこれを実行する
+meta init --claude                   # 任意：Claude Code のフックに組み込む
 ```
+
+仕様ファイル自体も物差しの一部なので、未コミットの変更は `meta check` で改ざんとして扱われます。仕様を変えたら `meta lock` し直してコミットすれば、ゲートは再び通ります。
 
 ## コーディングエージェントと組み合わせる
 

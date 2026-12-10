@@ -212,6 +212,23 @@ fn cmd_check(a: CheckArgs, color_out: bool, color_err: bool) -> u8 {
         );
     }
     let gate = compiled.gate.expect("compiled without errors");
+    let known: Vec<&str> = gate
+        .requirements
+        .iter()
+        .filter_map(|r| r.id.as_deref())
+        .collect();
+    for id in &a.only {
+        if !known.contains(&id.as_str()) {
+            let mut msg = format!(
+                "--only: no requirement with id `{id}` in {}",
+                loaded.spec_rel
+            );
+            if let Some(s) = meta_lang::diag::suggest(id, known.iter().copied()) {
+                msg.push_str(&format!("\nhint: did you mean `{s}`?"));
+            }
+            return fail(&msg, color_err);
+        }
+    }
     let opts = Options {
         root: loaded.root.clone(),
         spec_rel: loaded.spec_rel.clone(),
@@ -460,15 +477,14 @@ fn cmd_init(a: InitArgs, color: bool) -> u8 {
             Err(e) => return fail(&e, color),
         }
     }
+    let spec = a.spec.display();
     println!("\nnext steps:");
-    println!(
-        "  1. read {}: it is the contract every change must satisfy",
-        a.spec.display()
-    );
-    println!("  2. meta check                 run the gate");
-    println!("  3. meta lock                  pin the spec and protected files, then commit both");
+    println!("  1. edit {spec}: it is the contract every change must satisfy");
+    println!("  2. meta check --allow-ruler-changes   iterate on the spec (it is uncommitted, so it counts as changed)");
+    println!("  3. meta lock && git add {spec} meta.lock && git commit -m \"Add quality gate\"");
+    println!("  4. meta check                         from now on, this is what agents and CI run");
     if !a.claude {
-        println!("  4. meta init --claude         block Claude Code from finishing until the gate passes");
+        println!("  5. meta init --claude                 keep Claude Code working until the gate passes");
     }
     EXIT_PASS
 }

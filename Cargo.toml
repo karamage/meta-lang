@@ -2,7 +2,7 @@
 name = "meta-lang"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "A specification language that compiles to deterministic Quality Gates for AI coding agents."
 license = "MIT OR Apache-2.0"
 readme = "README.md"
