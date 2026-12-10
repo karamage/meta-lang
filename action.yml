@@ -1,0 +1,38 @@
+name: meta-lang quality gate
+description: Compile a meta-lang spec and run it as a deterministic Quality Gate, with inline PR annotations.
+author: karamage
+branding:
+  icon: shield
+  color: purple
+
+inputs:
+  spec:
+    description: Path to the spec.
+    default: gate.meta
+  base:
+    description: Git ref to diff against. Defaults to origin/<base branch> on pull requests, HEAD otherwise.
+    default: ''
+  version:
+    description: Release tag of meta to install (e.g. v0.1.0), or "latest".
+    default: latest
+  args:
+    description: Extra arguments for `meta check`.
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Install meta
+      shell: bash
+      run: |
+        if ! curl -fsSL "https://raw.githubusercontent.com/karamage/meta-lang/main/install.sh" | sh -s -- --version "${{ inputs.version }}" --to "$HOME/.local/bin"; then
+          echo "prebuilt binary unavailable; building from source"
+          cargo install --locked --git https://github.com/karamage/meta-lang meta-lang --root "$HOME/.local"
+        fi
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+    - name: Run the quality gate
+      shell: bash
+      run: |
+        BASE="${{ inputs.base }}"
+        if [ -z "$BASE" ] && [ -n "${{ github.base_ref }}" ]; then BASE="origin/${{ github.base_ref }}"; fi
+        meta check "${{ inputs.spec }}" --format github ${BASE:+--base "$BASE"} ${{ inputs.args }}

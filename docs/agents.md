@@ -1,0 +1,107 @@
+# Using meta-lang with coding agents
+
+meta-lang is built for one loop:
+
+```text
+agent works ──▶ meta check ──▶ pass ──▶ done
+      ▲              │
+      └── agent report (where, what, how to fix)
+```
+
+Its job is to make that loop **safe to leave running**: the verdict is deterministic, the feedback is precise enough to act on in one turn, and the agent cannot win by moving the goalposts.
+
+## The agent report
+
+`meta check --format agent` prints a compact plain-text report designed to be pasted into an agent's context verbatim:
+
+- the verdict and counts on the first line, so it can be grepped;
+- one numbered block per failing check, with `file:line:col`, the rule as written in the spec, the problem, the offending lines, the tail of command output, and a `fix:` line;
+- a `STOP` preamble and `revert:` instructions when protected files were touched;
+- a closing `RULES:` line listing the protected paths and the non-negotiables.
+
+Passing runs print a single line, so loops stay cheap.
+
+## Claude Code
+
+```sh
+meta init --claude
+```
+
+This merges the following into `.claude/settings.json` without touching your other settings (see [`examples/claude-code`](../examples/claude-code/.claude/settings.json)):
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|MultiEdit|Write|NotebookEdit|Bash",
+        "hooks": [{ "type": "command", "command": "meta hook claude-guard --spec \"$CLAUDE_PROJECT_DIR/gate.meta\"" }]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [{ "type": "command", "command": "meta hook claude-stop --spec \"$CLAUDE_PROJECT_DIR/gate.meta\"", "timeout": 1800 }]
+      }
+    ]
+  }
+}
+```
+
+### `claude-guard` (PreToolUse)
+
+Reads the tool call from stdin. If an `Edit`, `MultiEdit`, `Write` or `NotebookEdit` targets the spec, `meta.lock` or a `protect`ed file, it exits with code 2 and explains why; Claude Code blocks the call and shows the reason to the model. For `Bash`, it blocks commands that both look like writes (`>`, `sed -i`, `rm`, `mv`, `git checkout`, `git restore`, ...) and mention a protected path, as well as `meta lock` and `--allow-ruler-changes`.
+
+The Bash check is a heuristic, a speed bump rather than a wall. The wall is the ruler check inside `meta check`, which no shell trick gets past: the git diff against the base and the SHA-256 pins in `meta.lock`.
+
+### `claude-stop` (Stop)
+
+Runs the full gate when Claude tries to end its turn. If the gate fails, it exits with code 2 and writes the agent report to stderr, which Claude Code feeds back to the model as its next instruction. The agent can only stop on green.
+
+`--max-blocks N` lets the agent stop after N consecutive failed attempts, so a gate that cannot pass hands control back to a human instead of looping forever. The counter resets when the gate passes.
+
+If the spec does not compile, the hook blocks with a `SPEC ERROR` report that tells the agent to stop and ask a human, because the spec is protected and the agent must not "fix" it.
+
+## Other agents and plain loops
+
+Anything that can run a command can use the gate:
+
+```sh
+#!/usr/bin/env bash
+set -u
+for attempt in $(seq 1 10); do
+  if meta check --format agent > .meta-feedback.txt; then
+    echo "gate passed after $attempt attempt(s)"; exit 0
+  fi
+  your-agent --prompt "The quality gate failed. Fix the code.
+
+$(cat .meta-feedback.txt)"
+done
+echo "gate still failing; needs a human" >&2; exit 1
+```
+
+Exit codes are stable: `0` passed, `1` failed, `2` spec or usage error. For structured consumers use `--format json` (schema version 1): every check has `kind`, `label`, `line`, `status`, `summary`, `hint`, `findings[]` (with `file`, `line`, `column`, `message`, `snippet`) and optional `output`.
+
+## CI: the last line of defense
+
+Locally the base is `HEAD`, which an agent could move by committing. In CI, compare against the branch you merge into:
+
+```yaml
+- uses: actions/checkout@v4
+  with:
+    fetch-depth: 0
+- run: cargo install --locked --git https://github.com/karamage/meta-lang meta-lang
+- run: meta check --format github --base origin/${{ github.base_ref || 'main' }}
+```
+
+`--format github` turns findings into inline annotations on the pull request and writes the agent report to the job summary. `meta compile --emit github-actions` generates a complete workflow.
+
+Combine this with a `CODEOWNERS` entry for `gate.meta`, `meta.lock` and your protected paths, so changes to the ruler always need a human review.
+
+## Writing gates that agents respond well to
+
+- **Write hints as instructions.** `hint "Use Money.fromCents(); never convert amounts to floats."` beats `hint "no floats"`.
+- **Prefer `added lines in` for hygiene rules** on legacy code: you stop the bleeding without demanding a rewrite.
+- **Put behaviour in `cases` tables.** A failing row names the exact input and the expected versus actual output; agents fix those in one turn.
+- **Use `forall` for invariants.** Shrunk counterexamples are small, so the fix is obvious.
+- **Keep the fast checks fast.** Static checks run first and in parallel; put slow end-to-end commands in their own requirement so `--only` can skip them while iterating.
+- **Protect what judges.** Acceptance tests, linter and compiler configs, snapshot files, CI configuration.

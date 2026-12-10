@@ -1,0 +1,44 @@
+// meta-lang gates itself. Every change to this repository, by humans or
+// agents, must pass this spec. CI runs it with `--base origin/main`.
+spec meta-lang {
+  tier standard
+
+  // The end-to-end suite is the acceptance contract for the language.
+  protect "tests/**"
+
+  let rust = "src/**/*.rs"
+  // The prelude and its tests spell out the very patterns we forbid.
+  let pattern_defs = "src/compile/prelude.rs"
+
+  req BUILD "Formatted and clippy-clean" {
+    run "cargo fmt --all -- --check" timeout 2m
+      hint "Run `cargo fmt --all`."
+    run "cargo clippy --all-targets --quiet -- -D warnings" timeout 10m
+  }
+
+  req TEST "Unit and end-to-end tests pass" {
+    run "cargo test --quiet" timeout 15m
+  }
+
+  req DOGFOOD "The runnable example passes its own gate" {
+    run "cargo run --quiet -- check examples/slugify/gate.meta --format agent" timeout 5m
+      expect stdout contains "QUALITY GATE PASSED"
+  }
+
+  req LAYERS "Compiler layers only depend downwards" {
+    doc "syntax -> compile -> engine -> report. A layer never imports one above it."
+    files "src/syntax/**" must not import "crate::compile", "crate::engine", "crate::report"
+    files "src/compile/**" must not import "crate::engine", "crate::report"
+    files "src/engine/**" must not import "crate::report"
+  }
+
+  req HYGIENE "Changes do not cheat" {
+    added lines in rust except pattern_defs must not contain ESCAPE_HATCHES
+      hint "Fix the lint instead of allowing it."
+    added lines in rust except pattern_defs must not contain TEST_SKIPS
+    added lines in rust must not contain DEBUG_LEFTOVERS
+    added lines in "**" except pattern_defs must not contain SECRETS
+    files rust must have at most 1500 lines
+      hint "Split the module."
+  }
+}

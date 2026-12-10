@@ -1,0 +1,70 @@
+// A critical-tier gate for a payments service.
+//
+// Critical tier makes the compiler itself stricter: every requirement needs an
+// id and a `trace` to tests, every command needs a timeout, `advisory` is
+// banned, globs that match nothing fail, and meta.lock is mandatory.
+spec payments {
+  tier critical
+  base "origin/main"
+
+  // The ruler. Agents may read these files but never change them.
+  protect "tests/acceptance/**", "tsconfig.json", "eslint.config.js", "vitest.config.ts"
+
+  let src = "src/**/*.ts"
+  let tests = "**/*.test.ts"
+
+  req PAY-001 "Money is integer minor units, never floating point" {
+    doc """
+      Amounts are stored and computed as integers (cents). Floating point
+      rounding has caused real incidents; the compiler cannot see it, the gate can.
+      """
+    trace "tests/acceptance/**"
+    files "src/payments/**/*.ts" except tests must not contain /parseFloat|toFixed|Math\.round\(.*(?:amount|price)/
+      hint "Use Money.fromMinor(cents) and Money#add; never convert amounts to floats."
+  }
+
+  req PAY-002 "The domain never talks to infrastructure directly" {
+    trace "tests/acceptance/**"
+    files "src/domain/**" must not import "src/infra/**", "pg", "stripe", "axios"
+      hint "Define a port (interface) in src/domain and implement it in src/infra."
+  }
+
+  req PAY-003 "Every migration can be rolled back" {
+    trace "tests/acceptance/**"
+    each "db/migrations/{version}.up.sql" requires "db/migrations/{version}.down.sql"
+    run "./scripts/migration-roundtrip.sh" timeout 5m
+      expect stdout contains "roundtrip ok"
+  }
+
+  req PAY-004 "Checkout behaves as specified" {
+    trace "tests/acceptance/**"
+    run "pnpm vitest run tests/acceptance" timeout 10m
+    cases "pnpm --silent tsx scripts/quote.ts {cart}" timeout 1m {
+      | cart                 | stdout | exit |
+      | "[]"                 | "0"    | 0    |
+      | "[{\"cents\":1999}]" | "1999" | 0    |
+      | "[{\"cents\":-1}]"   | _      | 1    |
+    }
+  }
+
+  req PAY-005 "Refund amounts survive arbitrary input" {
+    trace "tests/acceptance/**"
+    forall cents in int(-1000000, 1000000) {
+      runs 300
+      seed 7
+      run "pnpm --silent tsx scripts/refund.ts {cents}" timeout 1m
+        expect stderr not contains "NaN"
+    }
+  }
+
+  req GATE-001 "Nobody silences the checkers" {
+    trace "tests/acceptance/**"
+    added lines in src must not contain ESCAPE_HATCHES
+      hint "Fix the type or lint error. Suppressions are not allowed in payments code."
+    added lines in "**/*.ts" must not contain TEST_SKIPS
+    added lines in src must not contain DEBUG_LEFTOVERS
+    added lines in "**" must not contain SECRETS
+    run "pnpm tsc --noEmit" timeout 5m
+    run "pnpm eslint . --max-warnings 0" timeout 5m
+  }
+}

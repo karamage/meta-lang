@@ -1,0 +1,24 @@
+{
+  "name": "meta-lang",
+  "displayName": "meta-lang",
+  "description": "Syntax highlighting for meta-lang Quality Gate specs (.meta)",
+  "version": "0.1.0",
+  "publisher": "karamage",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "https://github.com/karamage/meta-lang" },
+  "engines": { "vscode": "^1.80.0" },
+  "categories": ["Programming Languages"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "meta-lang",
+        "aliases": ["meta-lang", "meta"],
+        "extensions": [".meta"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      { "language": "meta-lang", "scopeName": "source.meta-lang", "path": "./syntaxes/meta-lang.tmLanguage.json" }
+    ]
+  }
+}

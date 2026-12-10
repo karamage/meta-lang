@@ -1,0 +1,41 @@
+// A standard-tier gate for a layered Rust service.
+spec rust-service {
+  tier standard
+
+  protect "tests/**", "clippy.toml", "rustfmt.toml"
+
+  let rust = "src/**/*.rs"
+
+  req BUILD "Formatted, lint-clean, and documented" {
+    run "cargo fmt --all -- --check" timeout 2m
+      hint "Run `cargo fmt --all`."
+    run "cargo clippy --all-targets -- -D warnings" timeout 10m
+    run "cargo doc --no-deps --quiet" timeout 10m env RUSTDOCFLAGS = "-D warnings"
+  }
+
+  req TEST "The test suite passes" {
+    run "cargo test --quiet" timeout 15m
+  }
+
+  req ARCH "Hexagonal layering holds" {
+    doc "domain <- application <- adapters. Inner layers never import outer ones."
+    files "src/domain/**" must not import "crate::application", "crate::adapters", "sqlx", "reqwest"
+    files "src/application/**" must not import "crate::adapters"
+    files "src/domain/**" must not contain /\.unwrap\(\)|\.expect\(/
+      hint "Domain code returns typed errors; it never panics."
+  }
+
+  req SIZE "Modules stay small enough to review" {
+    files rust must have at most 600 lines
+      advisory
+  }
+
+  req HYGIENE "The change does not cheat" {
+    added lines in rust must not contain ESCAPE_HATCHES
+      hint "Fix the warning instead of allowing it."
+    added lines in "**/*.rs" must not contain TEST_SKIPS
+    added lines in rust must not contain DEBUG_LEFTOVERS
+    added lines in "**" must not contain SECRETS
+    files "**/*.rs" must not contain CONFLICT_MARKERS
+  }
+}

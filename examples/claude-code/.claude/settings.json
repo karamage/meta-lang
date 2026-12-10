@@ -1,0 +1,26 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|MultiEdit|Write|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "meta hook claude-guard --spec \"$CLAUDE_PROJECT_DIR/gate.meta\""
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "meta hook claude-stop --spec \"$CLAUDE_PROJECT_DIR/gate.meta\"",
+            "timeout": 1800
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,4 @@
+/target
+/editors/vscode/*.vsix
+/editors/vscode/node_modules
+.DS_Store

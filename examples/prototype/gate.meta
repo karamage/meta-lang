@@ -1,0 +1,10 @@
+// Prototype tier: the lightest gate that still means something.
+// Throwaway scripts need a build and a smoke test, not ceremony.
+spec weekend-hack {
+  tier prototype
+
+  run "npm run build" timeout 5m
+  run "node dist/cli.js --help" timeout 30s
+    expect stdout contains "Usage"
+  added lines in "**" must not contain SECRETS
+}

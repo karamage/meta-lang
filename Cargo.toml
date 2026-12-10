@@ -1,0 +1,41 @@
+[package]
+name = "meta-lang"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "A specification language that compiles to deterministic Quality Gates for AI coding agents."
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/karamage/meta-lang"
+documentation = "https://github.com/karamage/meta-lang/blob/main/docs/language.md"
+exclude = ["docs/assets/*", "editors/*", ".github/*"]
+keywords = ["specification", "quality-gate", "ai-agents", "dsl", "ci"]
+categories = ["development-tools", "command-line-utilities", "compilers"]
+
+[[bin]]
+name = "meta"
+path = "src/main.rs"
+
+[lib]
+name = "meta_lang"
+path = "src/lib.rs"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+regex = "1"
+globset = "0.4"
+ignore = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+rayon = "1"
+anstyle = "1"
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

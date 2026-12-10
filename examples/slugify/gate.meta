@@ -1,0 +1,58 @@
+// A complete, runnable gate for a tiny CLI.
+//   meta check examples/slugify/gate.meta
+spec slugify {
+  tier standard
+
+  // The ruler: acceptance tests are written by humans and never touched by agents.
+  protect "tests/**"
+
+  req SLUG-001 "Words are lower-cased and joined with single dashes" {
+    trace "tests/**"
+    cases "./slugify.sh {input}" timeout 5s {
+      | input                | stdout           |
+      | "Hello World"        | "hello-world"    |
+      | "  many   spaces  "  | "many-spaces"    |
+      | "Rust & Go, 2026!"   | "rust-go-2026"   |
+      | "already-a-slug"     | "already-a-slug" |
+      | "Ünïcödé & Friends!" | "n-c-d-friends"  |
+    }
+  }
+
+  req SLUG-002 "Bad input is rejected with a usage message" {
+    trace "tests/**"
+    cases "./slugify.sh {input}" timeout 5s {
+      | input | exit | stderr   |
+      | ""    | 2    | /usage:/ |
+    }
+    run "./slugify.sh" timeout 5s
+      expect {
+        exit 2
+        stderr contains "usage: slugify.sh TEXT"
+        stdout is empty
+      }
+  }
+
+  req SLUG-003 "Output only ever contains [a-z0-9-], never leading or trailing dashes" {
+    trace "tests/**"
+    forall text in string(1, 40, "unicode") {
+      runs 100
+      seed 2026
+      run "./slugify.sh {text}" timeout 5s
+        expect {
+          exit 0
+          stdout matches /\A(?:[a-z0-9]+(?:-[a-z0-9]+)*)?\n\z/
+        }
+    }
+  }
+
+  req TESTS "The acceptance suite passes" {
+    run "sh tests/acceptance/slugify_test.sh" timeout 30s
+      expect stdout contains "ok"
+  }
+
+  req HYGIENE "The change does not cheat" {
+    added lines in "**/*.sh" must not contain /\|\|\s*true|set \+e/
+      hint "Do not swallow errors; handle them explicitly."
+    added lines in "**" must not contain SECRETS
+  }
+}
