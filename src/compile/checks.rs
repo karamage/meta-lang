@@ -13,12 +13,17 @@ use crate::syntax::ast;
 impl Cx<'_> {
     // ---- requirements and checks ----------------------------------------
 
-    pub(super) fn req(&mut self, r: &ast::Req) -> Option<Requirement> {
+    pub(super) fn req(&mut self, r: &ast::Req, adr_ids: &HashSet<String>) -> Option<Requirement> {
         let id = r.id.as_ref().map(|i| i.name.clone());
         let mut doc: Option<String> = None;
         let mut checks = Vec::new();
         let mut traced = false;
         let mut check_count = 0;
+        let mut req_adrs = Vec::new();
+        for a in &r.per {
+            self.validate_adr_ref(a, adr_ids);
+            req_adrs.push(a.name.clone());
+        }
 
         if self.tier == Tier::Critical && id.is_none() {
             self.err(
@@ -62,6 +67,7 @@ impl Cx<'_> {
                         },
                         hint: None,
                         advisory: false,
+                        adrs: Vec::new(),
                         line: self.line(*span),
                     });
                 }
@@ -79,7 +85,7 @@ impl Cx<'_> {
                 }
                 ast::ReqItem::Check(c) => {
                     check_count += 1;
-                    if let Some(check) = self.check(c) {
+                    if let Some(check) = self.check(c, adr_ids) {
                         checks.push(check);
                     }
                 }
@@ -117,13 +123,19 @@ impl Cx<'_> {
             doc,
             line: self.line(r.span),
             synthetic: false,
+            adrs: req_adrs,
             checks,
         })
     }
 
-    pub(super) fn parse_mods(&mut self, mods: &[ast::Modifier]) -> (Option<String>, bool) {
+    pub(super) fn parse_mods(
+        &mut self,
+        mods: &[ast::Modifier],
+        adr_ids: Option<&HashSet<String>>,
+    ) -> (Option<String>, bool, Vec<String>) {
         let mut hint = None;
         let mut advisory = false;
+        let mut adrs = Vec::new();
         for m in mods {
             match m {
                 ast::Modifier::Hint(h, span) => {
@@ -149,9 +161,19 @@ impl Cx<'_> {
                     }
                     advisory = true;
                 }
+                ast::Modifier::Per(ids, _) => {
+                    for id in ids {
+                        if let Some(valid) = adr_ids {
+                            self.validate_adr_ref(id, valid);
+                        }
+                        if !adrs.contains(&id.name) {
+                            adrs.push(id.name.clone());
+                        }
+                    }
+                }
             }
         }
-        (hint, advisory)
+        (hint, advisory, adrs)
     }
 
     pub(super) fn lower_law(&mut self, l: &ast::LawDecl) -> Vec<Check> {
@@ -174,12 +196,13 @@ impl Cx<'_> {
             },
             hint: None,
             advisory: false,
+            adrs: Vec::new(),
             line: self.line(l.span),
         }]
     }
 
     pub(super) fn lower_decision(&mut self, d: &ast::DecisionDecl) -> Vec<Check> {
-        let (hint, advisory) = self.parse_mods(&d.mods);
+        let (hint, advisory, adrs) = self.parse_mods(&d.mods, None);
         let Some(vd) = self
             .proof
             .decisions
@@ -203,6 +226,7 @@ impl Cx<'_> {
             },
             hint: hint.clone(),
             advisory,
+            adrs: adrs.clone(),
             line,
         }];
 
@@ -233,6 +257,7 @@ impl Cx<'_> {
                     }),
                     hint,
                     advisory,
+                    adrs,
                     line: self.line(bind.span),
                 });
             }
@@ -241,7 +266,7 @@ impl Cx<'_> {
     }
 
     pub(super) fn lower_machine(&mut self, m: &ast::MachineDecl) -> Vec<Check> {
-        let (hint, advisory) = self.parse_mods(&m.mods);
+        let (hint, advisory, adrs) = self.parse_mods(&m.mods, None);
         let Some(vm) = self
             .proof
             .machines
@@ -262,6 +287,7 @@ impl Cx<'_> {
             },
             hint: hint.clone(),
             advisory,
+            adrs: adrs.clone(),
             line,
         }];
 
@@ -285,6 +311,7 @@ impl Cx<'_> {
                     }),
                     hint,
                     advisory,
+                    adrs,
                     line: self.line(bind.span),
                 });
             }
@@ -292,8 +319,8 @@ impl Cx<'_> {
         out
     }
 
-    pub(super) fn check(&mut self, c: &ast::Check) -> Option<Check> {
-        let (hint, advisory) = self.parse_mods(&c.mods);
+    pub(super) fn check(&mut self, c: &ast::Check, adr_ids: &HashSet<String>) -> Option<Check> {
+        let (hint, advisory, adrs) = self.parse_mods(&c.mods, Some(adr_ids));
         let line = self.line(c.span);
         let (label, kind) = self.check_kind(&c.kind, c.span)?;
         Some(Check {
@@ -301,6 +328,7 @@ impl Cx<'_> {
             kind,
             hint,
             advisory,
+            adrs,
             line,
         })
     }
@@ -577,6 +605,29 @@ impl Cx<'_> {
                     },
                 )
             }
+            K::LockSymbol { symbol, file } => {
+                let fp = match file {
+                    Some(v) => Some(self.path(v)?),
+                    None => None,
+                };
+                let label = match &fp {
+                    Some(f) => format!("lock symbol `{}` in \"{f}\"", symbol.value),
+                    None => format!("lock symbol `{}`", symbol.value),
+                };
+                (
+                    label,
+                    CheckKind::LockSymbol {
+                        symbol: symbol.value.clone(),
+                        file: fp,
+                    },
+                )
+            }
+            K::LockLabel { tag } => (
+                format!("lock label `{}`", tag.value),
+                CheckKind::LockLabel {
+                    tag: tag.value.clone(),
+                },
+            ),
             K::Run(run) => {
                 let label = format!("run {}", self.slice(run.cmd.span));
                 let plan = self.run_plan(run, &[], span)?;

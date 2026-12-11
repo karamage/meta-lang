@@ -776,6 +776,9 @@ pub enum SpecItem {
     Law(LawDecl),
     Decision(DecisionDecl),
     Machine(MachineDecl),
+    Adr(AdrDecl),
+    Component(ComponentDecl),
+    Waive(WaiveDecl),
     Req(Req),
     Check(Check),
 }
@@ -790,6 +793,9 @@ impl SpecItem {
             SpecItem::Law(l) => l.span,
             SpecItem::Decision(d) => d.span,
             SpecItem::Machine(m) => m.span,
+            SpecItem::Adr(a) => a.span,
+            SpecItem::Component(c) => c.span,
+            SpecItem::Waive(w) => w.span,
             SpecItem::Req(r) => r.span,
             SpecItem::Check(c) => c.span,
         }
@@ -797,9 +803,63 @@ impl SpecItem {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct AdrDecl {
+    pub id: Ident,
+    pub title: StrLit,
+    pub statement: Option<StrLit>,
+    pub rationale: Option<StrLit>,
+    pub rejected: Vec<(Ident, StrLit, Span)>,
+    pub governs: Vec<Ident>,
+    pub status: Option<Ident>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForbidDecl {
+    pub targets: Vec<Ident>,
+    pub per: Vec<Ident>,
+    pub reason: Option<StrLit>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LockSymbolDecl {
+    pub symbol: StrLit,
+    pub file: Option<Value>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComponentDecl {
+    pub id: Ident,
+    pub title: Option<StrLit>,
+    pub doc: Option<StrLit>,
+    pub parent: Option<Ident>,
+    pub external: bool,
+    pub owns: Vec<Value>,
+    pub packages: Vec<Value>,
+    pub uses: Vec<Ident>,
+    pub forbids: Vec<ForbidDecl>,
+    pub lock_symbols: Vec<LockSymbolDecl>,
+    pub lock_labels: Vec<StrLit>,
+    pub verified_by: Vec<Value>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WaiveDecl {
+    pub target: StrLit,
+    pub scope: Option<Value>,
+    pub reason: StrLit,
+    pub expires: Option<StrLit>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Req {
     pub id: Option<Ident>,
     pub title: Option<StrLit>,
+    pub per: Vec<Ident>,
     pub items: Vec<ReqItem>,
     pub span: Span,
 }
@@ -837,12 +897,13 @@ pub struct Check {
 pub enum Modifier {
     Hint(StrLit, Span),
     Advisory(Span),
+    Per(Vec<Ident>, Span),
 }
 
 impl Modifier {
     pub fn span(&self) -> Span {
         match self {
-            Modifier::Hint(_, s) | Modifier::Advisory(s) => *s,
+            Modifier::Hint(_, s) | Modifier::Advisory(s) | Modifier::Per(_, s) => *s,
         }
     }
 }
@@ -910,6 +971,13 @@ pub enum CheckKind {
     Each {
         template: StrLit,
         requires: Vec<StrLit>,
+    },
+    LockSymbol {
+        symbol: StrLit,
+        file: Option<Value>,
+    },
+    LockLabel {
+        tag: StrLit,
     },
     Run(RunSpec),
     Cases {

@@ -16,10 +16,46 @@ pub const LOCK_FILE: &str = "meta.lock";
 
 pub type Entries = BTreeMap<String, String>;
 
+pub fn hash_bytes(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 pub fn hash_file(path: &Path) -> std::io::Result<String> {
     let bytes = std::fs::read(path)?;
-    let digest = Sha256::digest(&bytes);
-    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(hash_bytes(&bytes))
+}
+
+pub fn symbol_key(file: &str, symbol: &str) -> String {
+    format!("sym:{file}::{symbol}")
+}
+
+pub fn label_key(tag: &str) -> String {
+    format!("label:{tag}")
+}
+
+pub fn is_anchor_key(key: &str) -> bool {
+    key.starts_with("sym:") || key.starts_with("label:")
+}
+
+/// Human-readable reviewable delta between an existing lockfile and a new one.
+pub fn format_delta(old: &Entries, new: &Entries) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (k, h) in new {
+        match old.get(k) {
+            None => lines.push(format!("+ {k} ({})", &h[..12])),
+            Some(prev) if prev != h => {
+                lines.push(format!("~ {k} ({} -> {})", &prev[..12], &h[..12]))
+            }
+            Some(_) => {}
+        }
+    }
+    for (k, prev) in old {
+        if !new.contains_key(k) {
+            lines.push(format!("- {k} ({})", &prev[..12]));
+        }
+    }
+    lines
 }
 
 /// The files a lock should pin: the spec plus everything under `protect`.
@@ -93,9 +129,39 @@ impl Drift {
 
     pub fn describe(&self) -> String {
         match self {
+            Drift::Changed(p) if p.starts_with("sym:") => {
+                format!("locked signature `{}` changed since it was locked", &p[4..])
+            }
+            Drift::Changed(p) if p.starts_with("label:") => {
+                format!(
+                    "locked `@meta-label {}` code section changed since it was locked",
+                    &p[6..]
+                )
+            }
             Drift::Changed(p) => format!("{p} changed since it was locked"),
+            Drift::Missing(p) if p.starts_with("sym:") => {
+                format!(
+                    "locked signature `{}` is missing or no longer declared",
+                    &p[4..]
+                )
+            }
+            Drift::Missing(p) if p.starts_with("label:") => {
+                format!(
+                    "locked `@meta-label {}` is missing or no longer declared",
+                    &p[6..]
+                )
+            }
             Drift::Missing(p) => {
                 format!("{p} is pinned in meta.lock but is missing or no longer protected")
+            }
+            Drift::Unpinned(p) if p.starts_with("sym:") => {
+                format!("locked symbol `{}` is not yet pinned in meta.lock", &p[4..])
+            }
+            Drift::Unpinned(p) if p.starts_with("label:") => {
+                format!(
+                    "locked `@meta-label {}` is not yet pinned in meta.lock",
+                    &p[6..]
+                )
             }
             Drift::Unpinned(p) => {
                 format!("{p} is a protected file that is not pinned in meta.lock")

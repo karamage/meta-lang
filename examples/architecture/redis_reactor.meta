@@ -1,0 +1,95 @@
+// Architecture boundaries + Architectural Decision Record (with rejected
+// alternatives) + locked C signature & `@meta-label` + formally verified
+// I/O-thread barrier state machine — all in ONE .meta file.
+//
+// Try:
+//   meta verify examples/architecture/redis_reactor.meta
+//   meta map examples/architecture/redis_reactor.meta
+//   meta contract --spec examples/architecture/redis_reactor.meta src/ae.c
+//   meta check examples/architecture/redis_reactor.meta --format agent
+
+type Phase = Idle | ReadingIO | ExecutingCmd | WritingIO
+
+spec redis-reactor {
+  tier standard
+
+  adr THREADED_IO "Threaded I/O without parallel command execution" {
+    statement "Use optional I/O threads only for socket reads and reply writes behind main-loop barriers."
+    rationale "Socket syscalls dominate CPU at high connection counts; keeping command execution on the main loop preserves lock-free atomicity."
+    reject per_thread_event_loops "Separate loops per thread would require cross-thread command handoff and locks on the client list."
+    reject coarse_global_mutex "A global lock across command execution serializes threads under contention."
+    governs event_loop, networking, BARRIER
+  }
+
+  component event_loop "AE Event Loop" {
+    doc "Portable epoll/kqueue/select reactor driving all file and timer events."
+    owns "src/ae*"
+    forbids networking per THREADED_IO reason "The reactor sits strictly below the networking layer."
+    lock symbol "aeProcessEvents" in "src/ae.c"
+    lock label "reactor-dispatch"
+  }
+
+  component networking "Networking & I/O Threads" {
+    doc "Owns client lifecycle, RESP parsing, reply buffering, and I/O-thread barriers."
+    owns "src/networking.c", "src/connection.*"
+    uses event_loop
+  }
+
+  req BARRIER "Main loop executes commands atomically while I/O threads are idle" per THREADED_IO {
+    machine ReactorBarrier {
+      state {
+        phase: Phase,
+        io_threads_busy: Int where self in 0..=2,
+        cmd_running: Bool,
+      }
+
+      init {
+        phase: Idle,
+        io_threads_busy: 0,
+        cmd_running: false,
+      }
+
+      invariant LockFreeCommandExecution {
+        cmd_running implies io_threads_busy == 0
+      }
+
+      property AlwaysReturnsToIdle {
+        phase != Idle leads_to phase == Idle
+      }
+
+      fair action dispatch_reads() {
+        require phase == Idle
+        step {
+          phase = ReadingIO
+          io_threads_busy = 2
+        }
+      }
+
+      fair action finish_reads_and_exec() {
+        require phase == ReadingIO
+        step {
+          io_threads_busy = 0
+          phase = ExecutingCmd
+          cmd_running = true
+        }
+      }
+
+      fair action dispatch_writes() {
+        require phase == ExecutingCmd
+        step {
+          cmd_running = false
+          phase = WritingIO
+          io_threads_busy = 2
+        }
+      }
+
+      fair action finish_writes() {
+        require phase == WritingIO
+        step {
+          io_threads_busy = 0
+          phase = Idle
+        }
+      }
+    }
+  }
+}

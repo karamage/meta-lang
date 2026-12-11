@@ -6,6 +6,8 @@
 //! never alter semantics. Comments and intentional single blank lines are
 //! preserved.
 
+mod arch;
+
 use crate::diag::{Diagnostic, Source, Span};
 use crate::syntax::ast::*;
 use crate::syntax::lexer::Comment;
@@ -953,6 +955,9 @@ impl<'a> Printer<'a> {
             SpecItem::Law(l) => self.law_decl(l),
             SpecItem::Decision(d) => self.decision_decl(d),
             SpecItem::Machine(m) => self.machine_decl(m),
+            SpecItem::Adr(a) => self.adr_decl(a),
+            SpecItem::Component(c) => self.component_decl(c),
+            SpecItem::Waive(w) => self.waive_decl(w),
             SpecItem::Req(r) => self.req(r),
             SpecItem::Check(c) => self.check(c),
         }
@@ -967,6 +972,15 @@ impl<'a> Printer<'a> {
         if let Some(t) = &r.title {
             self.out.push(' ');
             self.out.push_str(self.raw(t.span));
+        }
+        if !r.per.is_empty() {
+            let ids = r
+                .per
+                .iter()
+                .map(|i| i.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.out.push_str(&format!(" per {ids}"));
         }
         self.out.push_str(" {\n");
         self.indent += 1;
@@ -1006,6 +1020,14 @@ impl<'a> Printer<'a> {
                     self.out.push_str(&format!("hint {raw}"));
                 }
                 Modifier::Advisory(_) => self.out.push_str("advisory"),
+                Modifier::Per(ids, _) => {
+                    let s = ids
+                        .iter()
+                        .map(|i| i.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.out.push_str(&format!("per {s}"));
+                }
             }
         }
     }
@@ -1101,6 +1123,19 @@ impl<'a> Printer<'a> {
                     .join(", ");
                 self.out
                     .push_str(&format!("each {} requires {reqs}", self.raw(template.span)));
+            }
+            CheckKind::LockSymbol { symbol, file } => {
+                let sym = self.raw(symbol.span).to_string();
+                if let Some(f) = file {
+                    let fp = self.value(f);
+                    self.out.push_str(&format!("lock symbol {sym} in {fp}"));
+                } else {
+                    self.out.push_str(&format!("lock symbol {sym}"));
+                }
+            }
+            CheckKind::LockLabel { tag } => {
+                let t = self.raw(tag.span).to_string();
+                self.out.push_str(&format!("lock label {t}"));
             }
             CheckKind::Run(run) => self.run(run),
             CheckKind::Cases {

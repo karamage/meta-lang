@@ -1,3 +1,5 @@
+mod cli_ext;
+
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -12,9 +14,9 @@ use meta_lang::report::{self, Format, RenderOptions};
 use meta_lang::style::{paint, Tone};
 use meta_lang::{fmt, init, lock, lsp};
 
-const EXIT_PASS: u8 = 0;
-const EXIT_FAIL: u8 = 1;
-const EXIT_ERROR: u8 = 2;
+pub(crate) const EXIT_PASS: u8 = 0;
+pub(crate) const EXIT_FAIL: u8 = 1;
+pub(crate) const EXIT_ERROR: u8 = 2;
 
 #[derive(Parser)]
 #[command(
@@ -52,29 +54,53 @@ enum Cmd {
     Trace(TraceArgs),
     /// Formally verify the spec, compile it, and execute the full Quality Gate.
     Check(CheckArgs),
-    /// Compile the spec and emit derived artifacts (markdown, tla, smt2, agent-prompt, json, plan, github-actions).
+    /// Compile the spec and emit derived artifacts (markdown, tla, smt2, html, workbench, scaffold-py|ts|go|rust, agent-prompt, json, plan, github-actions).
     Compile(CompileArgs),
+    /// Scan a repository's module graph, cycles, one-way boundaries, hotspots & Git co-change (no spec needed).
+    Scan(cli_ext::ScanArgs),
+    /// Reconcile declared components/boundaries against live imports & Git co-change.
+    Reconcile(cli_ext::ReconcileArgs),
+    /// Print the system architecture map from the compiled spec (or --mermaid).
+    Map(cli_ext::MapArgs),
+    /// Print per-file edit obligations (forbidden imports, locked symbols, ADRs, verifiers) before editing.
+    Contract(cli_ext::ContractArgs),
+    /// Inspect any component, ADR, requirement, or formal model within a token budget.
+    Inspect(cli_ext::InspectArgs),
+    /// Show decision rationale, rejected alternatives, and Git provenance for an entity.
+    History(cli_ext::HistoryArgs),
+    /// Structured semantic diff of gate.meta & meta.lock across revisions (with --pr-comment).
+    Diff(cli_ext::DiffArgs),
+    /// Interactive brownfield onboarding: scan repo, bootstrap gate.meta, install Agent Skills & handoff prompt.
+    Setup(cli_ext::SetupArgs),
+    /// Continuously watch workspace changes and stream live gate transitions.
+    Watch(cli_ext::WatchArgs),
+    /// Run read-only repository & toolchain health diagnostics.
+    Doctor(cli_ext::DoctorArgs),
+    /// Read offline reference guides (overview, onboarding, components, decisions, models, workflow, rules).
+    Doc(cli_ext::DocArgs),
+    /// Launch the live local Workbench UI & read-only JSON API.
+    Serve(cli_ext::ServeArgs),
     /// Start the built-in Language Server Protocol (JSON-RPC 2.0) server over stdio.
     Lsp,
-    /// Pin the spec and every protected file in meta.lock (human maintainers only).
+    /// Pin the spec, protected files, locked symbols, and `@meta-label` sections in meta.lock.
     Lock(LockArgs),
     /// Format .meta files canonically.
     Fmt(FmtArgs),
     /// Create a starter gate.meta for this project.
     Init(InitArgs),
-    /// Agent hook integrations (Claude Code).
+    /// Agent & Git hook integrations (Claude Code, git pre-commit).
     #[command(subcommand)]
     Hook(HookCmd),
 }
 
 #[derive(Args)]
-struct SpecArgs {
+pub struct SpecArgs {
     /// Path to the spec.
     #[arg(default_value = DEFAULT_SPEC)]
-    spec: PathBuf,
+    pub spec: PathBuf,
     /// Directory globs are relative to (default: the spec's directory).
     #[arg(long)]
-    root: Option<PathBuf>,
+    pub root: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -168,9 +194,9 @@ struct CheckArgs {
 struct CompileArgs {
     #[command(flatten)]
     spec: SpecArgs,
-    /// What to emit: plan, json, markdown, tla, smt2, dot, html, scaffold-py|ts|go|rust, agent-prompt or github-actions.
-    #[arg(long, short, default_value = "plan", value_parser = parse_emit)]
-    emit: Emit,
+    /// What to emit: plan, json, markdown, tla, smt2, dot, html, workbench, scaffold-py|ts|go|rust, agent-prompt or github-actions.
+    #[arg(long, short, default_value = "plan")]
+    emit: String,
     /// Write the output to a file instead of stdout.
     #[arg(long, short)]
     output: Option<PathBuf>,
@@ -231,14 +257,27 @@ enum HookCmd {
         #[arg(long, default_value = DEFAULT_SPEC)]
         spec: PathBuf,
     },
+    /// SessionStart hook: inject `meta map` system orientation into the agent context.
+    ClaudeSessionStart {
+        #[arg(long, default_value = DEFAULT_SPEC)]
+        spec: PathBuf,
+    },
+    /// Install Claude Code and/or Git pre-commit hooks (`claude-code`, `git-pre-commit`, `all`).
+    Install {
+        #[arg(value_parser = ["claude-code", "git-pre-commit", "all"])]
+        target: String,
+        #[arg(long, default_value = DEFAULT_SPEC)]
+        spec: PathBuf,
+    },
+    /// Uninstall meta-lang hooks (`claude-code`, `git-pre-commit`, `all`).
+    Uninstall {
+        #[arg(value_parser = ["claude-code", "git-pre-commit", "all"])]
+        target: String,
+    },
 }
 
 fn parse_format(s: &str) -> Result<Format, String> {
     Format::parse(s).ok_or_else(|| format!("expected one of: {}", Format::NAMES.join(", ")))
-}
-
-fn parse_emit(s: &str) -> Result<Emit, String> {
-    Emit::parse(s).ok_or_else(|| format!("expected one of: {}", Emit::NAMES.join(", ")))
 }
 
 fn main() -> ExitCode {
@@ -256,6 +295,18 @@ fn main() -> ExitCode {
         Cmd::Trace(a) => cmd_trace(a, color_out, color_err),
         Cmd::Check(a) => cmd_check(a, color_out, color_err),
         Cmd::Compile(a) => cmd_compile(a, color_err),
+        Cmd::Scan(a) => cli_ext::cmd_scan(a, color_out),
+        Cmd::Reconcile(a) => cli_ext::cmd_reconcile(a, color_out, color_err),
+        Cmd::Map(a) => cli_ext::cmd_map(a, color_err),
+        Cmd::Contract(a) => cli_ext::cmd_contract(a, color_err),
+        Cmd::Inspect(a) => cli_ext::cmd_inspect(a, color_err),
+        Cmd::History(a) => cli_ext::cmd_history(a, color_err),
+        Cmd::Diff(a) => cli_ext::cmd_diff(a, color_err),
+        Cmd::Setup(a) => cli_ext::cmd_setup(a, color_out, color_err),
+        Cmd::Watch(a) => cli_ext::cmd_watch(a, color_out, color_err),
+        Cmd::Doctor(a) => cli_ext::cmd_doctor(a, color_out),
+        Cmd::Doc(a) => cli_ext::cmd_doc(a, color_err),
+        Cmd::Serve(a) => cli_ext::cmd_serve(a, color_out, color_err),
         Cmd::Lsp => match lsp::serve_stdio() {
             Ok(()) => EXIT_PASS,
             Err(e) => fail(&format!("lsp error: {e}"), color_err),
@@ -265,11 +316,18 @@ fn main() -> ExitCode {
         Cmd::Init(a) => cmd_init(a, color_out),
         Cmd::Hook(HookCmd::ClaudeStop { spec, max_blocks }) => cmd_claude_stop(&spec, max_blocks),
         Cmd::Hook(HookCmd::ClaudeGuard { spec }) => cmd_claude_guard(&spec),
+        Cmd::Hook(HookCmd::ClaudeSessionStart { spec }) => cli_ext::cmd_claude_session_start(&spec),
+        Cmd::Hook(HookCmd::Install { target, spec }) => {
+            cli_ext::cmd_hook_install(&target, &spec, color_out, color_err)
+        }
+        Cmd::Hook(HookCmd::Uninstall { target }) => {
+            cli_ext::cmd_hook_uninstall(&target, color_out, color_err)
+        }
     };
     ExitCode::from(code)
 }
 
-fn fail(msg: &str, color: bool) -> u8 {
+pub(crate) fn fail(msg: &str, color: bool) -> u8 {
     eprintln!("{} {msg}", paint("error:", Tone::Error, color));
     EXIT_ERROR
 }
@@ -687,7 +745,21 @@ fn cmd_compile(a: CompileArgs, color_err: bool) -> u8 {
     let Some(gate) = compiled.gate else {
         return EXIT_ERROR;
     };
-    let out = emit::emit(&gate, &loaded.spec_rel, a.emit);
+    let out = if a.emit == "workbench" {
+        meta_lang::serve::export_static_workbench(&loaded, &gate)
+    } else {
+        let Some(what) = Emit::parse(&a.emit) else {
+            return fail(
+                &format!(
+                    "unknown emit target `{}` (expected one of: {}, workbench)",
+                    a.emit,
+                    Emit::NAMES.join(", ")
+                ),
+                color_err,
+            );
+        };
+        emit::emit(&gate, &loaded.spec_rel, what)
+    };
     match a.output {
         Some(path) => {
             if let Err(e) = std::fs::write(&path, out) {
@@ -716,10 +788,11 @@ fn cmd_lock(a: LockArgs, color: bool) -> u8 {
     let gate = compiled.gate.expect("compiled");
     let ws = engine::workspace::Workspace::scan(&loaded.root, "HEAD");
     let pinned = lock::pinned_files(&gate, &loaded.spec_rel, &ws.files);
-    let entries = match lock::compute(&loaded.root, &pinned) {
+    let mut entries = match lock::compute(&loaded.root, &pinned) {
         Ok(e) => e,
         Err(e) => return fail(&format!("cannot hash files: {e}"), color),
     };
+    entries.extend(engine::arch::compute_anchor_locks(&gate, &ws));
     let lock_path = loaded.root.join(lock::LOCK_FILE);
     if a.check {
         let Ok(text) = std::fs::read_to_string(&lock_path) else {
@@ -732,7 +805,7 @@ fn cmd_lock(a: LockArgs, color: bool) -> u8 {
         let drift = lock::diff(&locked, &entries);
         if drift.is_empty() {
             println!(
-                "{} {} files match meta.lock",
+                "{} {} items match meta.lock",
                 paint("ok", Tone::Ok, color),
                 entries.len()
             );
@@ -743,16 +816,30 @@ fn cmd_lock(a: LockArgs, color: bool) -> u8 {
         }
         return EXIT_FAIL;
     }
+    let prev = std::fs::read_to_string(&lock_path)
+        .ok()
+        .and_then(|t| lock::parse(&t).ok());
     if let Err(e) = std::fs::write(&lock_path, lock::render(&gate, &entries)) {
         return fail(&format!("cannot write meta.lock: {e}"), color);
     }
     println!(
-        "{} meta.lock ({} files)",
+        "{} meta.lock ({} items)",
         paint("locked", Tone::Ok, color),
         entries.len()
     );
-    for path in entries.keys() {
-        println!("  {path}");
+    if let Some(old) = prev {
+        let delta = lock::format_delta(&old, &entries);
+        if delta.is_empty() {
+            println!("  (no changes)");
+        } else {
+            for line in delta {
+                println!("  {line}");
+            }
+        }
+    } else {
+        for path in entries.keys() {
+            println!("  {path}");
+        }
     }
     println!(
         "{}",

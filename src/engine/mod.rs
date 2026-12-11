@@ -17,6 +17,7 @@ pub mod imports;
 pub mod json_check;
 pub mod process;
 pub mod prop;
+pub mod symbols;
 pub mod workspace;
 
 use std::path::PathBuf;
@@ -99,6 +100,18 @@ pub struct CommandOutput {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct GoverningAdr {
+    pub id: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub statement: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected: Vec<RejectedAlternative>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct CheckReport {
     pub kind: &'static str,
     pub label: String,
@@ -107,6 +120,10 @@ pub struct CheckReport {
     pub advisory: bool,
     pub summary: String,
     pub hint: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adrs: Vec<GoverningAdr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waived_by: Option<String>,
     pub findings: Vec<Finding>,
     pub omitted_findings: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -156,6 +173,8 @@ pub struct Report {
     pub counts: Counts,
     pub duration_ms: u64,
     pub proof: crate::verify::ProofCertificate,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unused_waivers: Vec<String>,
     pub requirements: Vec<ReqReport>,
 }
 
@@ -234,6 +253,7 @@ struct Ctx<'a> {
     gate: &'a Gate,
     ws: &'a Workspace,
     opts: &'a Options,
+    locked: Option<lock::Entries>,
 }
 
 pub fn run(gate: &Gate, opts: &Options) -> Report {
@@ -244,10 +264,14 @@ pub fn run(gate: &Gate, opts: &Options) -> Report {
         .or_else(|| gate.base.clone())
         .unwrap_or_else(|| "HEAD".into());
     let ws = Workspace::scan(&opts.root, &base);
+    let locked = std::fs::read_to_string(ws.abs(LOCK_FILE))
+        .ok()
+        .and_then(|t| lock::parse(&t).ok());
     let cx = Ctx {
         gate,
         ws: &ws,
         opts,
+        locked,
     };
 
     let selected: Vec<&Requirement> = gate
@@ -321,15 +345,28 @@ pub fn run(gate: &Gate, opts: &Options) -> Report {
         }
     }
 
+    let mut used_waivers = vec![false; gate.waivers.len()];
     let mut counts = Counts::default();
     let requirements: Vec<ReqReport> = selected
         .iter()
         .zip(slots)
         .map(|(req, checks)| {
-            let checks: Vec<CheckReport> = checks
+            let mut checks: Vec<CheckReport> = checks
                 .into_iter()
                 .map(|c| c.expect("every check ran"))
                 .collect();
+            for (ci, c) in checks.iter_mut().enumerate() {
+                if c.status == Status::Fail && !req.checks[ci].is_ruler() {
+                    if let Some((wi, w)) =
+                        match_waiver(&gate.waivers, req.id.as_deref(), &req.checks[ci], c)
+                    {
+                        used_waivers[wi] = true;
+                        c.status = Status::Warn;
+                        c.waived_by = Some(w.reason.clone());
+                        c.summary = format!("{} (waived: {})", c.summary, w.reason);
+                    }
+                }
+            }
             for c in &checks {
                 match c.status {
                     Status::Pass => counts.pass += 1,
@@ -347,6 +384,14 @@ pub fn run(gate: &Gate, opts: &Options) -> Report {
                 checks,
             }
         })
+        .collect();
+
+    let unused_waivers: Vec<String> = gate
+        .waivers
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !used_waivers[*i])
+        .map(|(_, w)| format!("waive {:?} (line {}): {}", w.target, w.line, w.reason))
         .collect();
 
     let base_desc = match ws.git() {
@@ -368,8 +413,43 @@ pub fn run(gate: &Gate, opts: &Options) -> Report {
         counts,
         duration_ms: started.elapsed().as_millis() as u64,
         proof: gate.proof.clone(),
+        unused_waivers,
         requirements,
     }
+}
+
+fn match_waiver<'a>(
+    waivers: &'a [Waiver],
+    req_id: Option<&str>,
+    check: &Check,
+    rep: &CheckReport,
+) -> Option<(usize, &'a Waiver)> {
+    let comp_id = match &check.kind {
+        CheckKind::ComponentForbid { component, .. } => Some(component.as_str()),
+        _ => None,
+    };
+    for (idx, w) in waivers.iter().enumerate() {
+        let target_matches = req_id == Some(w.target.as_str())
+            || comp_id == Some(w.target.as_str())
+            || check.kind.name() == w.target;
+        if !target_matches {
+            continue;
+        }
+        if let Some(scope) = &w.scope {
+            if rep.findings.is_empty() {
+                continue;
+            }
+            let all_in_scope = rep
+                .findings
+                .iter()
+                .all(|f| f.file.as_deref().is_some_and(|p| scope.matches(p)));
+            if !all_in_scope {
+                continue;
+            }
+        }
+        return Some((idx, w));
+    }
+    None
 }
 
 /// A requirement passes only if something it asks of the code ran. Compile-time
@@ -419,6 +499,29 @@ impl<'a> Ctx<'a> {
         }
         let omitted = o.findings.len().saturating_sub(MAX_FINDINGS);
         o.findings.truncate(MAX_FINDINGS);
+        let adrs: Vec<GoverningAdr> = self
+            .gate
+            .governing_adrs(&check.adrs, None)
+            .into_iter()
+            .map(|a| GoverningAdr {
+                id: a.id.clone(),
+                title: a.title.clone(),
+                statement: a.statement.clone(),
+                rationale: a.rationale.clone(),
+                rejected: a.rejected.clone(),
+            })
+            .collect();
+        let mut hint = check.effective_hint();
+        let rejected_slugs: Vec<&str> = adrs
+            .iter()
+            .flat_map(|a| a.rejected.iter().map(|r| r.slug.as_str()))
+            .collect();
+        if !rejected_slugs.is_empty() {
+            hint.push_str(&format!(
+                " Do not re-propose already-rejected alternatives: {}.",
+                rejected_slugs.join(", ")
+            ));
+        }
         CheckReport {
             kind: check.kind.name(),
             label: check.label.clone(),
@@ -426,7 +529,9 @@ impl<'a> Ctx<'a> {
             status: o.status,
             advisory: check.advisory,
             summary: o.summary,
-            hint: check.effective_hint(),
+            hint,
+            adrs,
+            waived_by: None,
             findings: o.findings,
             omitted_findings: omitted,
             output: o.output,
@@ -447,6 +552,31 @@ impl<'a> Ctx<'a> {
                 arch::check_acyclic_imports(self.ws, self.gate.tier, files)
             }
             CheckKind::Layers { layers } => arch::check_layers(self.ws, self.gate.tier, layers),
+            CheckKind::ComponentForbid {
+                component,
+                files,
+                target,
+                target_files,
+                target_packages,
+                reason,
+            } => arch::check_component_forbid(
+                self.ws,
+                self.gate.tier,
+                &arch::ForbidCheck {
+                    component,
+                    files,
+                    target,
+                    target_files,
+                    target_packages,
+                    reason: reason.as_deref(),
+                },
+            ),
+            CheckKind::LockSymbol { symbol, file } => {
+                arch::check_lock_symbol(self.ws, symbol, file.as_deref(), self.locked.as_ref())
+            }
+            CheckKind::LockLabel { tag } => {
+                arch::check_lock_label(self.ws, tag, self.locked.as_ref())
+            }
             CheckKind::Json { path, rules } => {
                 json_check::check_json(&self.ws.root, &self.opts.spec_rel, path, rules)
             }
@@ -896,15 +1026,16 @@ impl<'a> Ctx<'a> {
             }
         };
         let pinned = lock::pinned_files(self.gate, &self.opts.spec_rel, &self.ws.files);
-        let current = match lock::compute(&self.ws.root, &pinned) {
+        let mut current = match lock::compute(&self.ws.root, &pinned) {
             Ok(c) => c,
             Err(e) => return Outcome::fail(format!("could not hash protected files: {e}"), vec![]),
         };
+        current.extend(arch::compute_anchor_locks(self.gate, self.ws));
         let drift = lock::diff(&locked, &current);
         if drift.is_empty() {
             return Outcome::pass(format!(
                 "{} match meta.lock",
-                count(current.len(), "pinned file")
+                count(current.len(), "pinned item")
             ));
         }
         let findings: Vec<Finding> = drift

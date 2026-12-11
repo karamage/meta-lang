@@ -15,6 +15,122 @@ spec meta-lang {
   // The prelude and its tests spell out the very patterns we forbid.
   let pattern_defs = "src/compile/prelude.rs"
 
+  adr ZERO_RUNTIME "Single static Rust binary with zero external runtimes" {
+    statement "Ship meta-lang as one standalone Rust binary with built-in model checker, architecture engine, and Workbench."
+    rationale "Zero-install adoption and millisecond CI runs without requiring JVM, Python, Bazel, or Node.js."
+    reject jvm_tlc_wrapper "Wrapping TLC requires a JVM and breaks zero-setup developer onboarding."
+    reject node_workbench_build "Requiring Node/Vite to build from source slows builds and breaks airgapped environments."
+    governs verify, engine, serve
+  }
+
+  adr LAYERED_COMPILER "Strict downward compiler layers with zero dependency cycles" {
+    statement "Each stage (syntax -> sema -> verify -> ir -> compile -> lock -> engine -> report -> emit -> intel -> serve) may only depend downward."
+    rationale "Keeps parsing, formal verification, and codebase execution testable in isolation and prevents architecture rot."
+    reject shared_god_module "A shared mutable context couples pure formal verification to filesystem IO."
+    reject runtime_event_bus "Dynamic dispatch hides real dependencies and defeats static boundary enforcement."
+    governs syntax, sema, verify, ir, compile, lock, engine, report, emit, intel, serve, LAYERS
+  }
+
+  component style "Terminal Styling" {
+    owns "src/style.rs"
+    forbids diag, syntax, sema, verify, ir, compile, lock, engine, report, emit, intel, serve per LAYERED_COMPILER
+  }
+
+  component diag "Diagnostics & Spans" {
+    owns "src/diag.rs"
+    uses style
+    forbids syntax, sema, verify, ir, compile, lock, engine, report, emit, intel, serve per LAYERED_COMPILER
+  }
+
+  component syntax "Lexer, Parser & AST" {
+    doc "Recursive-descent + Pratt parser, lexer, AST, and pretty printer."
+    owns "src/syntax/**"
+    uses diag
+    forbids sema, verify, ir, compile, lock, engine, report, emit, intel, serve per LAYERED_COMPILER
+    lock symbol "parse" in "src/syntax/parser/mod.rs"
+  }
+
+  component sema "Typechecker & Refinement Evaluator" {
+    doc "Static type checking, refinement inference, and pure expression evaluator."
+    owns "src/sema/**"
+    uses diag, syntax
+    forbids verify, ir, compile, lock, engine, report, emit, intel, serve per LAYERED_COMPILER
+  }
+
+  component verify "Formal Model Checker" {
+    doc "Decision table prover, BFS state explorer, full LTL + CTL possibly, symmetry reduction, and Markov SLA solver."
+    owns "src/verify/**"
+    uses diag, syntax, sema
+    forbids ir, compile, lock, engine, report, emit, intel, serve per LAYERED_COMPILER
+    verified_by "tests/formal.rs"
+  }
+
+  component ir "Compiled Gate IR" {
+    owns "src/ir.rs"
+    uses syntax, sema, verify
+    forbids compile, lock, engine, report, emit, intel, serve per LAYERED_COMPILER
+  }
+
+  component compile "Spec Compiler" {
+    doc "Lowers verified formal models, ADRs, components, and gate rules into the executable Gate IR."
+    owns "src/compile/**"
+    uses diag, syntax, sema, verify, ir
+    forbids lock, engine, report, emit, intel, serve per LAYERED_COMPILER
+  }
+
+  component lock "Integrity Lockfile" {
+    owns "src/lock.rs"
+    uses ir
+    forbids engine, report, emit, intel, serve per LAYERED_COMPILER
+  }
+
+  component engine "Gate Execution & Code Intelligence Engine" {
+    doc "Runs ruler checks, static architecture boundaries, symbol/label locks, commands, and model-based conformance."
+    owns "src/engine/**"
+    uses style, diag, syntax, sema, verify, ir, lock
+    forbids report, emit, intel, serve per LAYERED_COMPILER
+    lock symbol "run" in "src/engine/mod.rs"
+  }
+
+  component report "Human, Agent, GitHub & SARIF Reporters" {
+    owns "src/report/**"
+    uses style, diag, ir, engine
+    forbids emit, intel, serve per LAYERED_COMPILER
+  }
+
+  component emit "Multi-Target Exporters" {
+    doc "Generates TLA+, SMT-LIB2, Graphviz DOT, offline HTML Explorer, Markdown, and MBT scaffolds."
+    owns "src/emit/**"
+    uses syntax, sema, verify, ir
+    forbids intel, serve per LAYERED_COMPILER
+  }
+
+  component intel "Architecture Intelligence & Reflexion Queries" {
+    doc "Powers scan, reconcile, map, contract, inspect, history, and semantic diff."
+    owns "src/intel/**"
+    uses style, diag, ir, compile, lock, engine
+    forbids serve per LAYERED_COMPILER
+  }
+
+  component serve "Local Workbench Server & Static Exporter" {
+    doc "Zero-dependency pure-Rust HTTP server and embedded Swiss-editorial Workbench UI."
+    owns "src/serve/**"
+    uses style, ir, engine, intel, cli
+  }
+
+  component hook "Agent Guard & Session Hooks" {
+    doc "Claude Code PreToolUse ruler guard and Stop loop."
+    owns "src/hook.rs"
+    uses ir, compile, lock
+    lock label "ruler-guard"
+  }
+
+  component cli "CLI Entrypoint, Driver, Formatter, LSP & Ops" {
+    doc "Top-level CLI binary, driver, canonical formatter, built-in LSP, offline docs, skills, and setup/watch/doctor."
+    owns "src/main.rs", "src/cli_ext.rs", "src/lib.rs", "src/driver.rs", "src/fmt/**", "src/lsp.rs", "src/init.rs", "src/skills.rs", "src/doc.rs", "src/ops.rs"
+    uses style, diag, syntax, sema, verify, ir, compile, lock, engine, report, emit, intel, serve, hook
+  }
+
   req BUILD "Formatted and clippy-clean" {
     run "cargo fmt --all -- --check" timeout 2m
       hint "Run `cargo fmt --all`."
@@ -42,6 +158,8 @@ spec meta-lang {
       expect stdout contains "QUALITY GATE PASSED"
     run "cargo run --quiet -- check examples/concurrency/inventory.meta --format agent" timeout 5m
       expect stdout contains "QUALITY GATE PASSED"
+    run "cargo run --quiet -- check examples/architecture/redis_reactor.meta --format agent" timeout 5m
+      expect stdout contains "QUALITY GATE PASSED"
     run "cargo run --quiet -- verify examples/concurrency/transfers.meta" timeout 5m
     run "cargo run --quiet -- verify examples/concurrency/retries.meta" timeout 5m
     run "cargo run --quiet -- verify examples/distributed/cache_recovery.meta" timeout 5m
@@ -49,7 +167,7 @@ spec meta-lang {
     run "cargo run --quiet -- verify examples/performance/payment_sla.meta" timeout 5m
   }
 
-  req LAYERS "Compiler layers only depend downwards" {
+  req LAYERS "Compiler layers only depend downwards" per LAYERED_COMPILER {
     doc "Each layer may import the ones listed before it, never the ones after."
     layers [
       "src/style.rs",
@@ -63,6 +181,8 @@ spec meta-lang {
       "src/engine/**",
       "src/report/**",
       "src/emit/**",
+      "src/intel/**",
+      "src/serve/**",
     ]
     files rust must have acyclic imports
   }

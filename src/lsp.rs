@@ -296,6 +296,19 @@ impl LspState {
                             SpecItem::Machine(m) => {
                                 children.push(doc_sym(&src, &m.name.name, 5, m.span, m.name.span))
                             }
+                            SpecItem::Adr(a) => {
+                                children.push(doc_sym(&src, &a.id.name, 14, a.span, a.id.span))
+                            }
+                            SpecItem::Component(c) => {
+                                children.push(doc_sym(&src, &c.id.name, 2, c.span, c.id.span))
+                            }
+                            SpecItem::Waive(w) => children.push(doc_sym(
+                                &src,
+                                &format!("waive {}", w.target.value),
+                                13,
+                                w.span,
+                                w.target.span,
+                            )),
                             SpecItem::Req(r) => {
                                 let label =
                                     r.id.as_ref()

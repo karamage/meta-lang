@@ -51,12 +51,124 @@ pub struct Gate {
     pub proof: ProofCertificate,
     #[serde(skip)]
     pub model: SemanticModel,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adrs: Vec<Adr>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<Component>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waivers: Vec<Waiver>,
     pub requirements: Vec<Requirement>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Adr {
+    pub id: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub statement: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected: Vec<RejectedAlternative>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub governs: Vec<String>,
+    pub status: String,
+    pub line: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RejectedAlternative {
+    pub slug: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ComponentForbidSpec {
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub line: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LockSymbolSpec {
+    pub symbol: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    pub line: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Component {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    pub external: bool,
+    pub owns: FileSet,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forbids: Vec<ComponentForbidSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lock_symbols: Vec<LockSymbolSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lock_labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_by: Vec<String>,
+    pub line: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Waiver {
+    pub target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<FileSet>,
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires: Option<String>,
+    pub line: usize,
 }
 
 impl Gate {
     pub fn check_count(&self) -> usize {
         self.requirements.iter().map(|r| r.checks.len()).sum()
+    }
+
+    pub fn adr(&self, id: &str) -> Option<&Adr> {
+        self.adrs.iter().find(|a| a.id == id)
+    }
+
+    pub fn component(&self, id: &str) -> Option<&Component> {
+        self.components.iter().find(|c| c.id == id)
+    }
+
+    /// Return all governing ADRs for a list of explicit ADR IDs plus any ADR
+    /// whose `governs` includes `entity_id`.
+    pub fn governing_adrs(&self, explicit: &[String], entity_id: Option<&str>) -> Vec<&Adr> {
+        let mut out: Vec<&Adr> = Vec::new();
+        for id in explicit {
+            if let Some(a) = self.adr(id) {
+                if !out.iter().any(|x| x.id == a.id) {
+                    out.push(a);
+                }
+            }
+        }
+        if let Some(eid) = entity_id {
+            for a in &self.adrs {
+                if a.governs.iter().any(|g| g == eid) && !out.iter().any(|x| x.id == a.id) {
+                    out.push(a);
+                }
+            }
+        }
+        out
     }
 }
 
@@ -71,6 +183,8 @@ pub struct Requirement {
     /// True for the synthesized integrity requirement and the bucket that
     /// collects checks written directly in the spec body.
     pub synthetic: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adrs: Vec<String>,
     pub checks: Vec<Check>,
 }
 
@@ -93,6 +207,8 @@ pub struct Check {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
     pub advisory: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adrs: Vec<String>,
     pub line: usize,
 }
 
@@ -131,9 +247,17 @@ impl Check {
             CheckKind::MaxLines { max, .. } => {
                 format!("Split the file into smaller modules (limit: {max} lines).")
             }
-            CheckKind::NoImport { .. } | CheckKind::Layers { .. } => {
+            CheckKind::NoImport { .. }
+            | CheckKind::Layers { .. }
+            | CheckKind::ComponentForbid { .. } => {
                 "Remove this import. Depend on an interface defined on the allowed side of the boundary instead.".into()
             }
+            CheckKind::LockSymbol { symbol, .. } => format!(
+                "Restore the locked signature of `{symbol}`, or if the contract intentionally changed, ask a human to review and run `meta lock`."
+            ),
+            CheckKind::LockLabel { tag } => format!(
+                "Restore the code inside `@meta-label {tag}`, or if the change is intentional, ask a human to review and run `meta lock`."
+            ),
             CheckKind::AcyclicImports { .. } => {
                 "Break the dependency cycle by extracting shared types or inverting one edge.".into()
             }
@@ -308,6 +432,21 @@ pub enum CheckKind {
     Layers {
         layers: Vec<LayerSpec>,
     },
+    ComponentForbid {
+        component: String,
+        files: FileSet,
+        target: String,
+        target_files: FileSet,
+        target_packages: Vec<String>,
+        reason: Option<String>,
+    },
+    LockSymbol {
+        symbol: String,
+        file: Option<String>,
+    },
+    LockLabel {
+        tag: String,
+    },
     Json {
         path: String,
         rules: Vec<CompiledJsonRule>,
@@ -352,6 +491,9 @@ impl CheckKind {
             CheckKind::NoImport { .. } => "no_import",
             CheckKind::AcyclicImports { .. } => "acyclic_imports",
             CheckKind::Layers { .. } => "layers",
+            CheckKind::ComponentForbid { .. } => "component_forbid",
+            CheckKind::LockSymbol { .. } => "lock_symbol",
+            CheckKind::LockLabel { .. } => "lock_label",
             CheckKind::Json { .. } => "json",
             CheckKind::AddedLines { .. } => "added_lines",
             CheckKind::Each { .. } => "each",

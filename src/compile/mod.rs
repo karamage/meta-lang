@@ -3,11 +3,12 @@
 //! validates every regex/glob/template/policy, and lowers the verified model
 //! into an executable [`Gate`].
 
+mod arch;
 mod checks;
 mod exec;
 pub mod prelude;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
@@ -284,6 +285,29 @@ impl<'a> Cx<'a> {
         let mut loose = Vec::new();
         let mut loose_line = None;
         let mut ids: HashMap<String, Span> = HashMap::new();
+        let mut raw_adrs: Vec<&ast::AdrDecl> = Vec::new();
+        let mut raw_components: Vec<&ast::ComponentDecl> = Vec::new();
+        let mut raw_waivers: Vec<&ast::WaiveDecl> = Vec::new();
+
+        for item in &spec.items {
+            match item {
+                ast::SpecItem::Adr(a) => raw_adrs.push(a),
+                ast::SpecItem::Component(c) => raw_components.push(c),
+                ast::SpecItem::Waive(w) => raw_waivers.push(w),
+                _ => {}
+            }
+        }
+        let adrs = self.compile_adrs(&raw_adrs);
+        let adr_ids: HashSet<String> = adrs.iter().map(|a| a.id.clone()).collect();
+        let components = self.compile_components(&raw_components, &adr_ids);
+        let waivers = self.compile_waivers(&raw_waivers);
+
+        // Pin component `verified_by` files automatically in `protect` so agents cannot weaken bound tests.
+        for comp in &components {
+            for v in &comp.verified_by {
+                protect_globs.push((v.clone(), Span::default()));
+            }
+        }
 
         // Lower top-level `law` items outside `spec` (if any) into loose checks when non-critical.
         for item in &file.items {
@@ -314,7 +338,7 @@ impl<'a> Cx<'a> {
                             ids.insert(id.name.clone(), id.span);
                         }
                     }
-                    if let Some(req) = self.req(r) {
+                    if let Some(req) = self.req(r, &adr_ids) {
                         requirements.push(req);
                     }
                 }
@@ -372,10 +396,11 @@ impl<'a> Cx<'a> {
                         );
                     }
                     loose_line.get_or_insert(self.line(c.span));
-                    if let Some(check) = self.check(c) {
+                    if let Some(check) = self.check(c, &adr_ids) {
                         loose.push(check);
                     }
                 }
+                ast::SpecItem::Adr(_) | ast::SpecItem::Component(_) | ast::SpecItem::Waive(_) => {}
                 _ => {}
             }
         }
@@ -406,21 +431,45 @@ impl<'a> Cx<'a> {
             }
         }
 
+        let comp_ids: HashSet<String> = components.iter().map(|c| c.id.clone()).collect();
+        let req_ids: HashSet<String> = ids.keys().cloned().collect();
+        self.validate_adr_governs(&raw_adrs, &comp_ids, &req_ids);
+
+        // Attach ADR `governs` ids onto requirements and their checks.
+        for req in &mut requirements {
+            if let Some(rid) = &req.id {
+                for a in &adrs {
+                    if a.governs.iter().any(|g| g == rid) && !req.adrs.contains(&a.id) {
+                        req.adrs.push(a.id.clone());
+                    }
+                }
+            }
+            for ch in &mut req.checks {
+                for aid in &req.adrs {
+                    if !ch.adrs.contains(aid) {
+                        ch.adrs.push(aid.clone());
+                    }
+                }
+            }
+        }
+
         let protect = self.fileset(&protect_globs, &[]);
 
-        let mut all = Vec::with_capacity(requirements.len() + 2);
+        let mut all = Vec::with_capacity(requirements.len() + 3);
         all.push(Requirement {
             id: Some("RULER".into()),
             title: Some("Gate integrity: protected files are unchanged".into()),
             doc: None,
             line: self.line(spec.span),
             synthetic: true,
+            adrs: Vec::new(),
             checks: vec![
                 Check {
                     label: "protected files are unchanged since the diff base".into(),
                     kind: CheckKind::RulerDiff,
                     hint: None,
                     advisory: false,
+                    adrs: Vec::new(),
                     line: self.line(spec.span),
                 },
                 Check {
@@ -428,10 +477,14 @@ impl<'a> Cx<'a> {
                     kind: CheckKind::RulerLock,
                     hint: None,
                     advisory: false,
+                    adrs: Vec::new(),
                     line: self.line(spec.span),
                 },
             ],
         });
+        if let Some(arch_req) = self.synthesize_component_requirement(&components, &adrs) {
+            all.push(arch_req);
+        }
         if !loose.is_empty() {
             all.push(Requirement {
                 id: None,
@@ -439,6 +492,7 @@ impl<'a> Cx<'a> {
                 doc: None,
                 line: loose_line.unwrap_or(1),
                 synthetic: true,
+                adrs: Vec::new(),
                 checks: loose,
             });
         }
@@ -451,6 +505,9 @@ impl<'a> Cx<'a> {
             protect,
             proof: std::mem::take(&mut self.proof),
             model: std::mem::take(&mut self.model),
+            adrs,
+            components,
+            waivers,
             requirements: all,
         })
     }

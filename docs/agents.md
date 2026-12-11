@@ -35,6 +35,23 @@ meta init --skills
 | `meta-verify` | Running `meta verify`, `meta sim`, `meta trace`, or `--emit html` |
 | `meta-debug` | Interpreting E05xx counterexamples, lassos, deadlocks, and SLA failures |
 | `meta-bind` | Scaffolding adapters (`--emit scaffold-py\|ts\|go\|rust`) and wiring `bind json` |
+| `meta-arch` | Navigating `meta map`, `meta contract <file>`, `meta scan`, `meta reconcile`, ADRs & `meta serve` |
+
+## Agentic Engineering Loop (Orient → Contract → Edit → Verify)
+
+1. **Orient without reading source:** `meta map` (or install `meta hook install claude-code` so `SessionStart` injects `meta map` automatically).
+2. **Inspect per-file rules before editing:** `meta contract <file>` prints the owning component/layer, read-only `protect` status, forbidden imports, governing ADRs + `rejected_alternatives`, locked symbol/`@meta-label` status, and exact verify command.
+3. **Need deeper context?** Run `meta inspect <id> --max-tokens 2500` (deterministic token-budget shedding with an explicit omitted ledger) or `meta history <id>` (decision rationale + Git provenance).
+4. **Brownfield onboarding:** Run `meta setup` (scans the repo with `meta scan`, scaffolds `gate.meta`, installs all 5 Agent Skills, and prints a ready-to-paste reflexion-loop prompt), then iterate with `meta reconcile` until component coverage and boundaries match reality.
+5. **PR review & live exploration:** Run `meta diff --base origin/main --pr-comment --fail-on-breaking` in CI and `meta serve` locally to inspect the live Workbench UI.
+
+## Hooks (`claude-code` & `git-pre-commit`)
+
+```sh
+meta hook install claude-code     # SessionStart (`meta map`), PreToolUse (`claude-guard`), Stop (`claude-stop`)
+meta hook install git-pre-commit  # Managed repo-local Git pre-commit hook
+meta doctor                       # Read-only health check of Git, spec, lock, hooks, skills & PATH
+```
 
 ## Claude Code
 

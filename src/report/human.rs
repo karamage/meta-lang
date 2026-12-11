@@ -75,6 +75,19 @@ pub fn render(report: &Report, opts: &RenderOptions) -> String {
         }
     }
 
+    if !report.unused_waivers.is_empty() {
+        out.push_str(&format!(
+            "\n  {}\n",
+            paint(
+                &format!("{} unused waiver(s):", report.unused_waivers.len()),
+                Tone::Warn,
+                c
+            )
+        ));
+        for w in &report.unused_waivers {
+            out.push_str(&format!("    {} {w}\n", paint("!", Tone::Warn, c)));
+        }
+    }
     let k = &report.counts;
     out.push('\n');
     let mut parts = vec![paint(&format!("{} passed", k.pass), Tone::Ok, c)];
@@ -160,6 +173,30 @@ fn render_check(out: &mut String, check: &CheckReport, opts: &RenderOptions) {
                     paint(&format!("│ {line}"), Tone::Dim, c)
                 ));
             }
+        }
+    }
+    for a in &check.adrs {
+        let stmt = a.statement.as_deref().unwrap_or(&a.title);
+        out.push_str(&format!(
+            "        {} {}: {stmt}\n",
+            paint("decision", Tone::Accent, c),
+            paint(&a.id, Tone::Strong, c)
+        ));
+        if let Some(rat) = &a.rationale {
+            out.push_str(&format!(
+                "          {}\n",
+                paint(&format!("rationale: {rat}"), Tone::Dim, c)
+            ));
+        }
+        for r in &a.rejected {
+            out.push_str(&format!(
+                "          {}\n",
+                paint(
+                    &format!("rejected `{}`: {}", r.slug, r.reason),
+                    Tone::Dim,
+                    c
+                )
+            ));
         }
     }
     if check.omitted_findings > 0 {

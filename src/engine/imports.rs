@@ -1,5 +1,5 @@
 //! Best-effort, dependency-free import extraction for architecture boundary
-//! checks. Supports JavaScript/TypeScript, Python, Rust, Go, Java and Kotlin.
+//! checks. Supports JavaScript/TypeScript, Python, Rust, Go, C/C++, Java and Kotlin.
 
 use std::sync::OnceLock;
 
@@ -102,6 +102,14 @@ pub fn extract(path: &str, text: &str) -> Vec<Import> {
                 }
             }
         }
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" => {
+            static INC: OnceLock<Regex> = OnceLock::new();
+            let inc = re(&INC, r#"(?m)^\s*#\s*include\s*([<"][^>"\n]+[>"])"#);
+            for c in inc.captures_iter(text) {
+                let m = c.get(1).expect("group 1");
+                found.push((m.start(), m.as_str().to_string()));
+            }
+        }
         "java" | "kt" | "kts" | "scala" => {
             static IMPORT: OnceLock<Regex> = OnceLock::new();
             let import = re(&IMPORT, r"(?m)^\s*import\s+(?:static\s+)?([\w.]+)");
@@ -163,6 +171,22 @@ fn normalize(ext: &str, dir: &str, raw: &str) -> Vec<String> {
             out.push(raw.replace("::", "/"));
             out.push(raw.to_string());
         }
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" => {
+            if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                if !dir.is_empty() {
+                    out.push(resolve(dir, inner));
+                }
+                out.push(inner.to_string());
+                if let Some((stem, _)) = inner.rsplit_once('.') {
+                    out.push(stem.to_string());
+                    if !dir.is_empty() {
+                        out.push(resolve(dir, stem));
+                    }
+                }
+            } else if let Some(inner) = raw.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+                out.push(inner.to_string());
+            }
+        }
         "java" | "kt" | "kts" | "scala" => {
             out.push(raw.replace('.', "/"));
             out.push(raw.to_string());
@@ -189,6 +213,62 @@ fn normalize(ext: &str, dir: &str, raw: &str) -> Vec<String> {
     out.retain(|c| !c.is_empty());
     out.dedup();
     out
+}
+
+/// Extract the top-level external package/crate/header name when an import
+/// clearly refers to an external dependency (not a relative or `crate::` import).
+pub fn external_package(path: &str, raw: &str) -> Option<String> {
+    let ext = path.rsplit('.').next().unwrap_or("");
+    match ext {
+        "rs" => {
+            let root = raw.split("::").next().unwrap_or("");
+            if matches!(
+                root,
+                "" | "crate" | "self" | "super" | "std" | "core" | "alloc"
+            ) {
+                None
+            } else {
+                Some(root.to_string())
+            }
+        }
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" | "vue" | "svelte"
+        | "astro" => {
+            if raw.starts_with('.') || raw.starts_with('/') || raw.starts_with("node:") {
+                return None;
+            }
+            if raw.starts_with('@') {
+                let mut parts = raw.splitn(3, '/');
+                let scope = parts.next()?;
+                let pkg = parts.next()?;
+                Some(format!("{scope}/{pkg}"))
+            } else {
+                raw.split('/').next().map(str::to_string)
+            }
+        }
+        "py" | "pyi" => {
+            if raw.starts_with('.') {
+                return None;
+            }
+            raw.split('.').next().map(str::to_string)
+        }
+        "go" => {
+            if raw.contains('.') {
+                let parts: Vec<&str> = raw.split('/').collect();
+                if parts.len() >= 3 {
+                    Some(parts[..3].join("/"))
+                } else {
+                    Some(raw.to_string())
+                }
+            } else {
+                None
+            }
+        }
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" => raw
+            .strip_prefix('<')
+            .and_then(|s| s.strip_suffix('>'))
+            .map(str::to_string),
+        _ => None,
+    }
 }
 
 /// Join `rel` onto `dir` and normalize `.`/`..` segments.

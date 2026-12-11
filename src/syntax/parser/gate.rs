@@ -15,6 +15,7 @@ impl Parser<'_> {
                         | "json"
                         | "added"
                         | "each"
+                        | "lock"
                         | "run"
                         | "cases"
                         | "forall"
@@ -81,6 +82,8 @@ impl Parser<'_> {
                 requires.push(self.parse_str("a required counterpart template")?);
             }
             CheckKind::Each { template, requires }
+        } else if self.at_kw("lock") {
+            self.parse_lock_check()?
         } else if self.at_kw("run") {
             CheckKind::Run(self.parse_run()?)
         } else if self.at_kw("cases") {
@@ -226,6 +229,13 @@ impl Parser<'_> {
                 }
             } else if let Some(sp) = self.eat_kw("advisory") {
                 mods.push(Modifier::Advisory(sp));
+            } else if let Some(kw) = self.eat_kw("per") {
+                if let Some(ids) = self.parse_id_list("an ADR id") {
+                    let end = ids.last().map(|i| i.span).unwrap_or(kw);
+                    mods.push(Modifier::Per(ids, kw.to(end)));
+                } else {
+                    break;
+                }
             } else {
                 break;
             }

@@ -2,6 +2,26 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+Source-bound architecture modeling, Architectural Decision Records (`adr`) with rejected alternatives, formatter-invariant signature & `@meta-label` locking, brownfield codebase intelligence, and a zero-dependency live local Workbench (`meta serve`), inspired by [AEL](https://github.com/0xff-ai/ael).
+
+### Architecture, Decisions & Drift Protection
+- **`adr` declarations:** Record `statement`, `rationale`, `reject <slug> "..."` (`rejected_alternatives`), `governs`, and `status` (`active | challenged`). Attach to `component.forbids`, `req`, or individual checks via `per <ADR>`. Failing checks surface the decision rationale and warn agents not to re-propose rejected alternatives.
+- **`component` declarations:** Model internal and `external` components with `owns`, `packages`, `parent` hierarchy (inherited `forbids` and subtree expansion), `uses`, `forbids ... per <ADR>`, `lock symbol`, `lock label`, and `verified_by` (automatically pinned in `meta.lock`). Includes live allowed-peer import precedents on forbidden boundary violations.
+- **Formatter-invariant symbol locking & `@meta-label` sections:** `lock symbol "<name>" [in "<file>"]` hashes normalized declarations across Rust, TS/JS, Python, Go, and C/C++ into `meta.lock`; `lock label "<tag>"` hashes comment-stripped code tokens inside `// @meta-label <tag>` or `# @meta-label <tag>` blocks. `meta lock` prints reviewable deltas.
+- **Auditable waivers (`waive`):** Temporary exceptions with mandatory `reason`, optional `in "<glob>"` scope, optional ISO `expires`, and automatic unused-waiver reporting.
+- **C/C++ `#include` import extraction** added alongside Rust, TypeScript/JS, Python, Go, Java, Kotlin, and Scala.
+
+### Agentic Engineering Loop & Workbench
+- **`meta serve` & `--emit workbench`:** Built-in zero-dependency pure-Rust HTTP server (DNS-rebinding Host guard, GET-only `/api/*` endpoints, path-traversal guard) serving an interactive dark/light Swiss-editorial Workbench UI (System Architecture Atlas, State Machine Stepper, Live Health Check, Per-File Edit Contract + Source Viewer, Reconcile & Hotspots, ADRs, `.meta` Source Browser, and `⌘K` Jump palette) — plus static offline HTML export for GitHub Pages.
+- **`meta contract <file>`:** Per-file edit obligations (owning component & layer, protected status, forbidden imports, governing ADRs + rejected alternatives, locked symbol/label status, verifiers, and verify command) for existing and prospective files.
+- **`meta map [--mermaid]`**, **`meta inspect <id> --max-tokens N`**, and **`meta history <id>`:** Zero-source-read system map, token-budgeted entity inspector with deterministic shedding & omitted ledger, and ADR + Git provenance history.
+- **`meta scan` & `meta reconcile`:** Zero-config codebase topology, manifest discovery, Tarjan SCC cycle detection, one-way boundary candidates, Git churn hotspots (`commits × LOC`), hidden temporal coupling (co-change without imports), public symbol coverage, cohesion, and Robert Martin instability metrics.
+- **`meta diff [--base REV] [HEAD]`:** Structured semantic diff classifying Breaking / Review Required / Non-Breaking changes across `gate.meta` and `meta.lock`, with `--fail-on-breaking` and collapsible `--pr-comment` Markdown.
+- **`meta setup`**, **`meta watch [--ndjson]`**, **`meta doctor`**, **`meta doc [topic]`**, **`meta hook install/uninstall <claude-code|git-pre-commit|all>`**, `SessionStart` hook injecting `meta map`, and a 5th Agent Skill (`meta-arch`).
+- New showcase example [`examples/architecture/redis_reactor.meta`](examples/architecture/redis_reactor.meta) and self-dogfooding in [`gate.meta`](gate.meta) (15 components, 2 ADRs, locked symbols, `@meta-label ruler-guard`).
+
 ## [0.1.1] - 2026-12-11
 
 Full temporal logic, concurrency, symmetry reduction, Markov chain SLAs, simulation, interactive exploration, and AI agent skills, after a study of [FizzBee](https://github.com/fizzbee-io/fizzbee).
