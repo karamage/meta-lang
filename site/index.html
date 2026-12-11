@@ -1,13 +1,15 @@
 <!doctype html>
-<html lang="ja">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>meta-lang 入門</title>
-<meta name="description" content="meta-lang を初めて触る人のためのチュートリアル。最初のゲート、デシジョンテーブル、状態機械、実装との照合、ゲートの保護までを、実際の出力を見ながら順に進めます。">
+<title>meta-lang: a beginner's guide</title>
+<meta name="description" content="A hands-on tutorial for newcomers to meta-lang: your first gate, decision tables, state machines, checking an implementation against the spec, and protecting the gate, all with real output.">
+<link rel="alternate" hreflang="en" href="https://karamage.github.io/meta-lang/">
+<link rel="alternate" hreflang="ja" href="https://karamage.github.io/meta-lang/ja/">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Noto+Sans+JP:wght@400;500;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Inter:wght@400;500;700&display=swap" rel="stylesheet">
 <style>
 :root {
   --bg: #fbfaf7;
@@ -66,9 +68,9 @@ body {
   margin: 0;
   background: var(--bg);
   color: var(--text);
-  font-family: "Noto Sans JP", system-ui, -apple-system, "Hiragino Sans", sans-serif;
+  font-family: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
   font-size: 16px;
-  line-height: 1.85;
+  line-height: 1.7;
   -webkit-text-size-adjust: 100%;
 }
 a { color: var(--accent); text-underline-offset: 3px; }
@@ -263,7 +265,7 @@ td code { white-space: nowrap; }
   border-radius: 12px;
 }
 .diagram svg { display: block; width: 100%; height: auto; }
-.diagram svg text { font-family: "Noto Sans JP", sans-serif; }
+.diagram svg text { font-family: "Inter", system-ui, sans-serif; }
 .d-box { fill: var(--surface-2); stroke: var(--line); }
 .d-box.hl { fill: var(--accent-soft); stroke: var(--accent); }
 .d-title { fill: var(--text); font-size: 15px; font-weight: 700; }
@@ -312,52 +314,53 @@ footer { margin-top: 80px; padding-top: 24px; border-top: 1px solid var(--line);
 <body>
 <div class="layout">
 
-<nav class="toc" aria-label="目次">
-  <a class="brand" href="#top">meta-lang 入門</a>
+<nav class="toc" aria-label="Contents">
+  <a class="brand" href="#top">meta-lang guide</a>
   <ol id="toc-list">
-    <li><a href="#what">meta-lang でできること</a></li>
-    <li><a href="#install">インストール</a></li>
-    <li><a href="#step1">最初のゲート</a></li>
-    <li><a href="#step2">デシジョンテーブル</a></li>
-    <li><a href="#step3">状態機械</a></li>
-    <li><a href="#step4">実装をつなぐ</a></li>
-    <li><a href="#step5">ゲートを守る</a></li>
-    <li><a href="#agents">エージェントと CI</a></li>
-    <li><a href="#pitfalls">つまずきやすい点</a></li>
-    <li><a href="#glossary">用語集</a></li>
-    <li><a href="#next">次に読むもの</a></li>
+    <li><a href="#what">What meta-lang does</a></li>
+    <li><a href="#install">Install</a></li>
+    <li><a href="#step1">Your first gate</a></li>
+    <li><a href="#step2">Decision tables</a></li>
+    <li><a href="#step3">State machines</a></li>
+    <li><a href="#step4">Binding an implementation</a></li>
+    <li><a href="#step5">Protecting the gate</a></li>
+    <li><a href="#agents">Agents and CI</a></li>
+    <li><a href="#pitfalls">Common pitfalls</a></li>
+    <li><a href="#glossary">Glossary</a></li>
+    <li><a href="#next">Where to go next</a></li>
   </ol>
   <div class="links">
-    <a href="https://github.com/karamage/meta-lang">GitHub リポジトリ</a>
-    <a href="https://github.com/karamage/meta-lang/blob/main/docs/language.md">言語リファレンス（英語）</a>
-    <a href="https://github.com/karamage/meta-lang/blob/main/README.ja.md">README（日本語）</a>
+    <a href="https://github.com/karamage/meta-lang">GitHub repository</a>
+    <a href="https://github.com/karamage/meta-lang/blob/main/docs/language.md">Language reference</a>
+    <a href="https://github.com/karamage/meta-lang/blob/main/README.md">README</a>
+    <a href="ja/" hreflang="ja" lang="ja">日本語</a>
   </div>
-  <button class="theme-toggle" type="button" id="theme-toggle">テーマ切替</button>
+  <button class="theme-toggle" type="button" id="theme-toggle">Toggle theme</button>
 </nav>
 
 <main id="top">
 
 <header class="hero">
-  <p class="eyebrow">meta-lang v0.1 · はじめての人向け</p>
-  <h1>仕様を書き、仕様を検査し、<br>コードを仕様に従わせる</h1>
-  <p class="lead">meta-lang は、ルールを <code>.meta</code> ファイルに書くと、そのルール自体に穴がないかを検査し、次に実際のコードがルールを守っているかを検査する仕様記述言語です。このページでは、小さな例を5つ動かしながら全体像をつかみます。</p>
+  <p class="eyebrow">meta-lang v0.1 · for first-time users</p>
+  <h1>Write the spec, check the spec,<br>then hold your code to it</h1>
+  <p class="lead">meta-lang is a specification language. You write rules in a <code>.meta</code> file; meta-lang first checks the rules themselves for holes, then checks whether your real code follows them. This guide walks through five small examples to give you the whole picture.</p>
   <div class="meta-row">
-    <span>所要時間 30分ほど</span>
-    <span>形式手法の予備知識は不要</span>
-    <span>掲載した出力はすべて実際の <code>meta</code> 0.1.0 のもの</span>
+    <span>About 30 minutes</span>
+    <span>No formal-methods background needed</span>
+    <span>Every output shown is from a real run of <code>meta</code> 0.1.0</span>
   </div>
 </header>
 
 <!-- ============================================================ -->
 <section id="what">
-<h2><span class="num">0</span>meta-lang でできること</h2>
+<h2><span class="num">0</span>What meta-lang does</h2>
 
-<p>テストを書いても、テストそのものが間違っていたら意味がありません。仕様書を書いても、仕様に「この場合どうする」が抜けていたら、実装者はその場で勝手に決めます。AI コーディングエージェントに「テストを通して」と頼むと、実装を直すよりテストを書き換えるほうが楽なら、テストのほうを書き換えることもあります。</p>
+<p>Tests are worthless if the tests themselves are wrong. A written spec that never says what happens in some case leaves the implementer to decide on the spot. And if you ask an AI coding agent to "make the tests pass", it may rewrite the tests whenever that is easier than fixing the code.</p>
 
-<p>meta-lang はこの3つの問題を、1つのファイルと2つのコマンドで扱います。</p>
+<p>meta-lang handles all three problems with one file and two commands.</p>
 
 <figure class="diagram">
-  <svg viewBox="0 0 760 230" role="img" aria-label=".meta ファイルを meta verify が検査し、続いて meta check が実装とコードベースを検査して、CI とエージェントに合否を返す流れ">
+  <svg viewBox="0 0 760 230" role="img" aria-label="meta verify checks the .meta file, then meta check checks the implementation and codebase, and returns pass or fail to CI and agents">
     <defs>
       <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
         <path d="M0,0 L10,5 L0,10 z" class="d-head"/>
@@ -365,23 +368,23 @@ footer { margin-top: 80px; padding-top: 24px; border-top: 1px solid var(--line);
     </defs>
     <rect class="d-box" x="10" y="60" width="160" height="110" rx="10"/>
     <text class="d-mono" x="90" y="96" text-anchor="middle">gate.meta</text>
-    <text class="d-title" x="90" y="122" text-anchor="middle">仕様</text>
-    <text class="d-sub" x="90" y="146" text-anchor="middle">型・表・状態機械・ルール</text>
+    <text class="d-title" x="90" y="122" text-anchor="middle">Spec</text>
+    <text class="d-sub" x="90" y="146" text-anchor="middle">types · tables · rules</text>
 
     <rect class="d-box hl" x="220" y="20" width="220" height="80" rx="10"/>
     <text class="d-mono" x="330" y="48" text-anchor="middle">meta verify</text>
-    <text class="d-title" x="330" y="72" text-anchor="middle">仕様のバグを見つける</text>
-    <text class="d-sub" x="330" y="91" text-anchor="middle">コードは1行も動かさない</text>
+    <text class="d-title" x="330" y="72" text-anchor="middle">Finds bugs in the spec</text>
+    <text class="d-sub" x="330" y="91" text-anchor="middle">without running any code</text>
 
     <rect class="d-box hl" x="220" y="130" width="220" height="80" rx="10"/>
     <text class="d-mono" x="330" y="158" text-anchor="middle">meta check</text>
-    <text class="d-title" x="330" y="182" text-anchor="middle">コードのバグを見つける</text>
-    <text class="d-sub" x="330" y="201" text-anchor="middle">実装を動かして仕様と照合</text>
+    <text class="d-title" x="330" y="182" text-anchor="middle">Finds bugs in the code</text>
+    <text class="d-sub" x="330" y="201" text-anchor="middle">runs it against the spec</text>
 
     <rect class="d-box" x="500" y="70" width="250" height="90" rx="10"/>
-    <text class="d-title" x="625" y="104" text-anchor="middle">合格 / 不合格</text>
-    <text class="d-sub" x="625" y="128" text-anchor="middle">終了コード 0 / 1 / 2</text>
-    <text class="d-sub" x="625" y="147" text-anchor="middle">CI とエージェントが読む</text>
+    <text class="d-title" x="625" y="104" text-anchor="middle">Pass / Fail</text>
+    <text class="d-sub" x="625" y="128" text-anchor="middle">exit code 0 / 1 / 2</text>
+    <text class="d-sub" x="625" y="147" text-anchor="middle">read by CI and agents</text>
 
     <path class="d-arrow" d="M170 100 C195 100 195 60 218 60" marker-end="url(#ah)"/>
     <path class="d-arrow" d="M170 130 C195 130 195 170 218 170" marker-end="url(#ah)"/>
@@ -389,130 +392,130 @@ footer { margin-top: 80px; padding-top: 24px; border-top: 1px solid var(--line);
     <path class="d-arrow" d="M440 170 C470 170 470 125 498 125" marker-end="url(#ah)"/>
     <path class="d-arrow" d="M440 60 C470 60 470 105 498 105" marker-end="url(#ah)"/>
   </svg>
-  <figcaption><code>meta check</code> は実行前に必ず <code>meta verify</code> と同じ検査を通すので、仕様が壊れているときは実装の検査に進みません。</figcaption>
+  <figcaption><code>meta check</code> always runs the same checks as <code>meta verify</code> first, so it never tests your implementation against a broken spec.</figcaption>
 </figure>
 
 <div class="cards">
-  <div class="card"><span class="k">meta verify</span><h4>仕様を検査する</h4><p>デシジョンテーブルの抜けや重なり、状態機械の不変条件違反を、到達可能な状態をすべて調べて探します。見つかれば最短の反例を出します。</p></div>
-  <div class="card"><span class="k">meta check</span><h4>コードを検査する</h4><p>検証済みのモデルからテストを自動で作って実装に流します。import の境界や禁止パターンのようなコードベースのルールも同時に検査します。</p></div>
-  <div class="card"><span class="k">protect / meta.lock</span><h4>物差しを守る</h4><p>仕様と受け入れテストを「物差し」として固定します。検査される側のコードやエージェントが物差しを書き換えたら、それ自体を不合格にします。</p></div>
+  <div class="card"><span class="k">meta verify</span><h4>Checks the spec</h4><p>Explores every reachable state to find gaps and overlaps in decision tables and invariant violations in state machines. When it finds one, it prints the shortest counterexample.</p></div>
+  <div class="card"><span class="k">meta check</span><h4>Checks the code</h4><p>Generates tests from the verified model and runs them against your implementation. It also checks codebase rules such as import boundaries and forbidden patterns.</p></div>
+  <div class="card"><span class="k">protect / meta.lock</span><h4>Guards the ruler</h4><p>Pins the spec and acceptance tests as the "ruler". If the code under test, or an agent, changes the ruler, that change alone fails the gate.</p></div>
 </div>
 
-<p>形式モデルは必須ではありません。最初は「README があること」「金額に <code>parseFloat</code> を使わないこと」のようなコードのルールだけで始められます。込み入った条件分岐が出てきたらデシジョンテーブルを、状態遷移があるところには状態機械を足していく、という順序が自然です。このページもその順に進みます。</p>
+<p>You don't need a formal model to start. You can begin with plain codebase rules such as "a README exists" or "don't use <code>parseFloat</code> for money". Add a decision table when tangled conditionals show up, and a state machine where there are state transitions. This guide follows the same order.</p>
 </section>
 
 <!-- ============================================================ -->
 <section id="install">
-<h2><span class="num">1</span>インストール</h2>
+<h2><span class="num">1</span>Install</h2>
 
-<p>ビルド済みのバイナリが Linux と macOS（x86_64 / arm64）向けに用意されています。</p>
+<p>Prebuilt binaries are available for Linux and macOS (x86_64 / arm64).</p>
 
 <div class="code"><div class="label">shell</div><pre data-lang="sh">curl -fsSL https://raw.githubusercontent.com/karamage/meta-lang/main/install.sh | sh</pre></div>
 
-<p>Rust 1.88 以上があれば、ソースからも入れられます。</p>
+<p>With Rust 1.88 or newer, you can also build from source.</p>
 
 <div class="code"><div class="label">shell</div><pre data-lang="sh">cargo install --locked --git https://github.com/karamage/meta-lang meta-lang</pre></div>
 
-<p>入るのは <code>meta</code> という実行ファイル1つだけで、SMT ソルバーなどの追加の準備はいりません。<code>git</code> が <code>PATH</code> にあることと、仕様の中のコマンドを <code>sh</code> で実行することだけが前提です。</p>
+<p>You get a single executable called <code>meta</code>; no SMT solver or other setup is required. The only assumptions are that <code>git</code> is on your <code>PATH</code> and that commands in a spec are run with <code>sh</code>.</p>
 
 <div class="code"><div class="label">shell</div><pre data-lang="sh">meta --version
 <span class="o-dim"># meta 0.1.0</span></pre></div>
 
-<p>エディタは VS Code 用のシンタックスハイライトがリポジトリの <a href="https://github.com/karamage/meta-lang/tree/main/editors/vscode"><code>editors/vscode</code></a> にあります。<code>meta lsp</code> で言語サーバーも起動できます。</p>
+<p>Syntax highlighting for VS Code lives in <a href="https://github.com/karamage/meta-lang/tree/main/editors/vscode"><code>editors/vscode</code></a> in the repository, and <code>meta lsp</code> starts a language server.</p>
 </section>
 
 <!-- ============================================================ -->
 <section id="step1">
-<h2><span class="num">2</span>最初のゲートを書く</h2>
+<h2><span class="num">2</span>Your first gate</h2>
 
-<p>まずは形式モデルを使わず、コードに対するルールだけを書きます。git リポジトリの中に次のファイルがあるとします。</p>
+<p>Start without a formal model, with rules about the code only. Suppose your git repository contains this file:</p>
 
 <div class="code"><div class="label">src/cart.js</div><pre data-lang="js">const price = parseFloat(input)</pre></div>
 
-<p>リポジトリのルートに <code>gate.meta</code> を作ります。</p>
+<p>Create <code>gate.meta</code> at the repository root.</p>
 
 <div class="code"><div class="label">gate.meta</div><pre data-lang="meta">spec hello {
-  req DOC "README がある" {
+  req DOC "README exists" {
     file "README.md" exists
   }
 
-  req MONEY "金額に浮動小数点を使わない" {
+  req MONEY "No floating point for money" {
     files "src/**/*.js" must not contain /parseFloat|toFixed/
-      hint "金額は整数の「円」や「セント」で扱ってください。"
+      hint "Represent money as integer cents."
   }
 }</pre></div>
 
-<p>読み方は次のとおりです。</p>
+<p>Here is how to read it:</p>
 <ul>
-  <li><code>spec hello { ... }</code> がゲート全体です。1ファイルに1つだけ書きます。</li>
-  <li><code>req ID "タイトル" { ... }</code> が要件（requirement）です。中に1つ以上の検査を書きます。ID とタイトルは失敗したときの表示に使われます。</li>
-  <li><code>file "..." exists</code> はファイルの存在、<code>files "グロブ" must not contain /正規表現/</code> は禁止パターンを検査します。</li>
-  <li><code>hint</code> は失敗したときに表示する直し方です。人にもエージェントにも読まれます。</li>
+  <li><code>spec hello { ... }</code> is the whole gate. There is exactly one per file.</li>
+  <li><code>req ID "title" { ... }</code> is a requirement holding one or more checks. The ID and title appear in failure reports.</li>
+  <li><code>file "..." exists</code> checks that a file exists; <code>files "glob" must not contain /regex/</code> checks for forbidden patterns.</li>
+  <li><code>hint</code> is the fix shown on failure, read by humans and agents alike.</li>
 </ul>
 
-<p>実行してみます。<code>gate.meta</code> はまだコミットしていないので、ここでは <code>--allow-ruler-changes</code> を付けます（理由は<a href="#step5">ステップ5</a>で説明します）。</p>
+<p>Run it. Since <code>gate.meta</code> isn't committed yet, add <code>--allow-ruler-changes</code> for now (<a href="#step5">step 5</a> explains why).</p>
 
 <div class="code"><div class="label">shell</div><pre data-lang="sh">meta check --allow-ruler-changes</pre></div>
 
-<div class="code out"><div class="label">出力（抜粋）</div><pre><span class="o-b">meta hello</span>  tier standard · base empty repository · gate.meta
+<div class="code out"><div class="label">output (excerpt)</div><pre><span class="o-b">meta hello</span>  tier standard · base empty repository · gate.meta
 
   <span class="o-w">!</span> RULER Gate integrity: protected files are unchanged  57ms
-      <span class="o-dim">… gate.meta がまだ未コミットだという警告（後述）…</span>
-  <span class="o-ok">✓</span> DOC README がある  0ms
-  <span class="o-ng">✗</span> MONEY 金額に浮動小数点を使わない  0ms
+      <span class="o-dim">… warning that gate.meta is not committed yet (see below) …</span>
+  <span class="o-ok">✓</span> DOC README exists  0ms
+  <span class="o-ng">✗</span> MONEY No floating point for money  0ms
       <span class="o-ng">✗</span> files "src/**/*.js" must not contain /parseFloat|toFixed/  line 7 · 0ms
         1 forbidden match in 1 file
         src/cart.js:1:15  matches /parseFloat|toFixed/
           │ const price = parseFloat(input)
-        → 金額は整数の「円」や「セント」で扱ってください。
+        → Represent money as integer cents.
 
   1 passed · 1 failed · 1 warning · 1 skipped  58ms
   <span class="o-ng">GATE FAILED</span></pre></div>
 
-<p>どの要件の、どのファイルの何行目で、何がまずいのか、どう直せばよいのかが1か所にまとまっています。終了コードは <code>1</code> です。<code>src/cart.js</code> から <code>parseFloat</code> を消して再実行すれば <code>GATE PASSED</code> になり、終了コードは <code>0</code> になります。</p>
+<p>Which requirement failed, in which file and line, what is wrong and how to fix it: it's all in one place. The exit code is <code>1</code>. Remove <code>parseFloat</code> from <code>src/cart.js</code> and run again, and you get <code>GATE PASSED</code> with exit code <code>0</code>.</p>
 
-<h3>エージェント向けの出力</h3>
-<p><code>--format agent</code> を付けると、同じ結果が AI エージェントにそのまま渡せる形になります。</p>
+<h3>Output for agents</h3>
+<p>With <code>--format agent</code>, the same result comes out in a form you can hand straight to an AI agent.</p>
 
-<div class="code out"><div class="label">meta check --allow-ruler-changes --format agent（抜粋）</div><pre>QUALITY GATE FAILED: 1 of 4 checks failed [spec gate.meta, tier standard, base empty repository]
+<div class="code out"><div class="label">meta check --allow-ruler-changes --format agent (excerpt)</div><pre>QUALITY GATE FAILED: 1 of 4 checks failed [spec gate.meta, tier standard, base empty repository]
 
-[1] MONEY 金額に浮動小数点を使わない
+[1] MONEY No floating point for money
     rule: files "src/**/*.js" must not contain /parseFloat|toFixed/  (gate.meta:7)
     problem: 1 forbidden match in 1 file
     - src/cart.js:1:15: matches /parseFloat|toFixed/
         | const price = parseFloat(input)
-    fix: 金額は整数の「円」や「セント」で扱ってください。
+    fix: Represent money as integer cents.
 
 RULES: Fix the implementation, not the gate. Do not modify protected files (gate.meta, meta.lock).
 Do not add suppression comments, skip or weaken tests, or special-case the checks. When done, run the gate again.</pre></div>
 
-<p>最後の <code>RULES:</code> の行は、エージェントへの「ゲートではなく実装を直せ」という指示です。</p>
+<p>The closing <code>RULES:</code> lines tell the agent to fix the implementation, not the gate.</p>
 
 <div class="note">
-  <span class="note-title">自分のリポジトリで始めるなら</span>
-  <p><code>meta init</code> を実行すると、Rust / Node / Python / Go のどれかを判別して、ビルドとテストを検査する <code>gate.meta</code> のひな形を書いてくれます。手で一から書くより速く始められます。</p>
+  <span class="note-title">Starting in your own repository</span>
+  <p><code>meta init</code> detects Rust, Node, Python or Go and writes a starter <code>gate.meta</code> that checks your build and tests. It's faster than writing one from scratch.</p>
 </div>
 
-<h3>よく使うコードベースの検査</h3>
+<h3>Common codebase checks</h3>
 <div class="table-wrap"><table>
-  <thead><tr><th>書き方</th><th>検査する内容</th></tr></thead>
+  <thead><tr><th>Syntax</th><th>What it checks</th></tr></thead>
   <tbody>
-    <tr><td><code>file "X" exists</code> / <code>absent</code></td><td>ファイルがある / ない</td></tr>
-    <tr><td><code>files G must not contain /re/</code></td><td>禁止パターンが1つもない（全件を <code>file:line:col</code> で報告）</td></tr>
-    <tr><td><code>files G must not import "src/infra/**"</code></td><td>import の境界。TS / JS / Python / Rust / Go / Java / Kotlin に対応</td></tr>
-    <tr><td><code>added lines in G must not contain ESCAPE_HATCHES</code></td><td>今回の変更で<strong>追加された行だけ</strong>を見る。既存の <code>@ts-ignore</code> では落ちない</td></tr>
-    <tr><td><code>run "cargo test" timeout 5m</code></td><td>コマンドが成功する</td></tr>
-    <tr><td><code>cases "node quote.js {cart}" { | cart | stdout | exit | ... }</code></td><td>入力と期待出力の表でコマンドを検査する</td></tr>
+    <tr><td><code>file "X" exists</code> / <code>absent</code></td><td>The file exists / doesn't exist</td></tr>
+    <tr><td><code>files G must not contain /re/</code></td><td>No forbidden matches (every hit reported as <code>file:line:col</code>)</td></tr>
+    <tr><td><code>files G must not import "src/infra/**"</code></td><td>Import boundaries. Supports TS / JS / Python / Rust / Go / Java / Kotlin</td></tr>
+    <tr><td><code>added lines in G must not contain ESCAPE_HATCHES</code></td><td>Looks <strong>only at lines added by this change</strong>, so an existing <code>@ts-ignore</code> doesn't fail it</td></tr>
+    <tr><td><code>run "cargo test" timeout 5m</code></td><td>The command succeeds</td></tr>
+    <tr><td><code>cases "node quote.js {cart}" { | cart | stdout | exit | ... }</code></td><td>Checks a command against a table of inputs and expected outputs</td></tr>
   </tbody>
 </table></div>
-<p><code>ESCAPE_HATCHES</code>（<code>@ts-ignore</code>、<code>eslint-disable</code>、<code>#[allow(..)]</code> など）や <code>SECRETS</code>（漏れた API キーなど）は組み込みのパターンです。</p>
+<p><code>ESCAPE_HATCHES</code> (<code>@ts-ignore</code>, <code>eslint-disable</code>, <code>#[allow(..)]</code> and so on) and <code>SECRETS</code> (leaked API keys and the like) are built-in patterns.</p>
 </section>
 
 <!-- ============================================================ -->
 <section id="step2">
-<h2><span class="num">3</span>デシジョンテーブルで条件分岐を書く</h2>
+<h2><span class="num">3</span>Decision tables for conditional logic</h2>
 
-<p>ここからが meta-lang の本領です。「ログインを許可するかどうか」を、ロールと二要素認証（MFA）の有無で決めるルールを考えます。</p>
+<p>This is where meta-lang really starts. Consider a rule that decides whether to allow a login, based on the user's role and whether they used multi-factor authentication (MFA).</p>
 
 <div class="code"><div class="label">login.meta</div><pre data-lang="meta">type Role = Guest | Member | Admin
 
@@ -526,16 +529,16 @@ spec login {
 }</pre></div>
 
 <ul>
-  <li><code>type Role = Guest | Member | Admin</code> は列挙型です。値はこの3つしかありません。</li>
-  <li><code>decision</code> がデシジョンテーブルです。<code>-&gt;</code> の左が入力、右が出力で、1行が1つのルールです。</li>
-  <li><code>_</code> は「何でもよい」を意味します。</li>
+  <li><code>type Role = Guest | Member | Admin</code> is an enum. Those three are the only values.</li>
+  <li><code>decision</code> is a decision table. Inputs are left of <code>-&gt;</code>, outputs to the right, and each row is one rule.</li>
+  <li><code>_</code> means "anything".</li>
 </ul>
 
-<p>一見よさそうですが、<code>meta verify</code> にかけると止まります。</p>
+<p>It looks fine, but <code>meta verify</code> stops on it.</p>
 
 <div class="code"><div class="label">shell</div><pre data-lang="sh">meta verify login.meta</pre></div>
 
-<div class="code out"><div class="label">出力</div><pre><span class="o-ng">error[E0510]</span>: decision table `access` is non-exhaustive
+<div class="code out"><div class="label">output</div><pre><span class="o-ng">error[E0510]</span>: decision table `access` is non-exhaustive
  --> login.meta:4:12
   |
 4 |   decision access(role: Role, mfa: Bool) -> Bool {
@@ -546,11 +549,11 @@ spec login {
 
 error: could not compile `login.meta` due to 1 error</pre></div>
 
-<p>「MFA なしの管理者」がどの行にも当たっていません。実装者がこの穴に気づかないと、許可するか拒否するかはその人の判断かコードの書き方次第になります。meta-lang はこの抜けを<strong>どの行にも当たらない具体的な入力</strong>として返します。終了コードは <code>2</code>（仕様がコンパイルを通らない）です。</p>
+<p>"An admin without MFA" matches no row. If the implementer misses this gap, whether the login is allowed or denied comes down to their judgment or to how the code happens to be written. meta-lang reports the gap as <strong>a concrete input that no row covers</strong>. The exit code is <code>2</code> (the spec doesn't compile).</p>
 
-<p>行を1つ足します。</p>
+<p>Add one row.</p>
 
-<div class="code"><div class="label">login.meta（修正後）</div><pre data-lang="meta">type Role = Guest | Member | Admin
+<div class="code"><div class="label">login.meta (fixed)</div><pre data-lang="meta">type Role = Guest | Member | Admin
 
 spec login {
   decision access(role: Role, mfa: Bool) -> Bool {
@@ -569,21 +572,21 @@ spec login {
 
   <span class="o-ok">SPEC VERIFIED</span>  1 decision table · 0.1ms</pre></div>
 
-<p><code>complete and disjoint</code> は「どの入力もどれかの行に当たり（網羅的）、行どうしが矛盾しない（重なる行は同じ答えを返す）」という意味で、これは証明です。テストのように一部の入力を試したのではなく、入力の全範囲について成り立つことを確かめています。</p>
+<p><code>complete and disjoint</code> means every input matches some row (exhaustive) and rows never contradict each other (overlapping rows return the same answer). This is a proof. Unlike a test that tries a few inputs, it holds over the entire input space.</p>
 
 <div class="table-wrap"><table>
-  <thead><tr><th>meta verify が調べること</th><th>見つかったときのエラー</th></tr></thead>
+  <thead><tr><th>What meta verify checks</th><th>Error when it fails</th></tr></thead>
   <tbody>
-    <tr><td>網羅性：どの入力もいずれかの行に当たる</td><td>E0510（当たらない入力を表示）</td></tr>
-    <tr><td>無矛盾性：重なる行が違う答えを返さない</td><td>E0511（重なる入力と両方の答え）</td></tr>
-    <tr><td>死んだ行がない：どの行も何かの入力で使われる</td><td>E0512</td></tr>
-    <tr><td>出力が戻り値の型を満たす</td><td>E0513</td></tr>
+    <tr><td>Exhaustiveness: every input matches some row</td><td>E0510 (shows an uncovered input)</td></tr>
+    <tr><td>Consistency: overlapping rows don't disagree</td><td>E0511 (shows the overlapping input and both answers)</td></tr>
+    <tr><td>No dead rows: every row is used by some input</td><td>E0512</td></tr>
+    <tr><td>Outputs satisfy the return type</td><td>E0513</td></tr>
   </tbody>
 </table></div>
 
-<p>数値の範囲も書けます。<code>0..=999</code>（999 を含む）や <code>&gt;= 10</code> のように書くと、meta-lang はしきい値の前後を全部確かめます。境界の「以上」と「より大きい」の取り違えは、ここで見つかります。</p>
+<p>You can also write numeric ranges. Write <code>0..=999</code> (999 inclusive) or <code>&gt;= 10</code>, and meta-lang checks both sides of every threshold. Mixing up "at least" and "greater than" at a boundary gets caught here.</p>
 
-<div class="code"><div class="label">例：プランと金額で手数料を決める</div><pre data-lang="meta">type Plan  = Free | Pro
+<div class="code"><div class="label">example: fee by plan and amount</div><pre data-lang="meta">type Plan  = Free | Pro
 type Cents = Int where self >= 0 and self <= 10_000
 
 decision fee(plan: Plan, amount: Cents) -> Cents {
@@ -593,14 +596,14 @@ decision fee(plan: Plan, amount: Cents) -> Cents {
   | Pro  | _              | -> | 0   |
 }</pre></div>
 
-<p><code>Int where self &gt;= 0 and self &lt;= 10_000</code> は<strong>篩型</strong>（refinement type）です。「0 以上 10,000 以下の整数」という条件付きの型で、値がこの型に入るたびに条件が検査されます。</p>
+<p><code>Int where self &gt;= 0 and self &lt;= 10_000</code> is a <strong>refinement type</strong>: "an integer from 0 to 10,000". The condition is checked every time a value enters the type.</p>
 </section>
 
 <!-- ============================================================ -->
 <section id="step3">
-<h2><span class="num">4</span>状態機械で手順を書く</h2>
+<h2><span class="num">4</span>State machines for workflows</h2>
 
-<p>次は「注文」です。カートに入れ、支払い、発送するか、途中でキャンセルするか。状態があって、操作によって状態が変わるものは状態機械（<code>machine</code>）で書きます。</p>
+<p>Next, an order. Put it in the cart, pay, then ship it or cancel along the way. Anything with state that changes through operations is written as a state machine (<code>machine</code>).</p>
 
 <div class="code"><div class="label">order.meta</div><pre data-lang="meta">type Status = Cart | Paid | Shipped | Cancelled
 type Yen = Int where self >= 0 and self <= 1_000
@@ -650,17 +653,17 @@ spec order {
 }</pre></div>
 
 <div class="table-wrap"><table>
-  <thead><tr><th>要素</th><th>意味</th></tr></thead>
+  <thead><tr><th>Element</th><th>Meaning</th></tr></thead>
   <tbody>
-    <tr><td><code>state</code></td><td>状態を表す変数と、その型</td></tr>
-    <tr><td><code>init</code></td><td>最初の状態</td></tr>
-    <tr><td><code>terminal</code></td><td>そこで止まってよい状態（終わり）。これ以外で何もできなくなったらデッドロックとして報告される</td></tr>
-    <tr><td><code>invariant</code></td><td>到達しうるすべての状態で成り立つべき条件。ここでは「支払い済みか発送済みのときに限り、預かり金がある」</td></tr>
-    <tr><td><code>action</code></td><td>操作。<code>require</code> が成り立つときだけ実行でき、<code>step</code> で状態を書き換える</td></tr>
+    <tr><td><code>state</code></td><td>The state variables and their types</td></tr>
+    <tr><td><code>init</code></td><td>The initial state</td></tr>
+    <tr><td><code>terminal</code></td><td>States where stopping is fine (the end). Getting stuck anywhere else is reported as a deadlock</td></tr>
+    <tr><td><code>invariant</code></td><td>A condition that must hold in every reachable state. Here: "money is held exactly when the order is paid or shipped"</td></tr>
+    <tr><td><code>action</code></td><td>An operation. It can run only when <code>require</code> holds, and <code>step</code> updates the state</td></tr>
   </tbody>
 </table></div>
 
-<p>この仕様にはバグがあります。気づいたでしょうか。<code>meta verify</code> は気づきます。</p>
+<p>This spec has a bug. Did you spot it? <code>meta verify</code> does.</p>
 
 <div class="code out"><div class="label">meta verify order.meta</div><pre><span class="o-ng">error[E0534]</span>: invariant `PaidMeansMoney` violated in machine `Order` after 2 step(s)
   --> order.meta:22:7
@@ -676,13 +679,13 @@ spec order {
              <span class="o-ng">state 2 (broken): { paid: 100, status: Cancelled }</span>
    = help: strengthen `cancel`'s `require` guard or fix its `step` transition</pre></div>
 
-<p>100円払ってからキャンセルすると、状態は <code>Cancelled</code> になったのに預かり金が <code>100</code> のまま残ります。返金を書き忘れていたわけです。</p>
+<p>Pay 100 yen and then cancel: the status becomes <code>Cancelled</code>, but <code>100</code> is still held. We forgot the refund.</p>
 
-<p>出力の <code>counterexample trace</code> が<strong>反例</strong>です。<code>meta verify</code> は初期状態から幅優先ですべての操作を試していくので、見つかる反例は必ず最短の手順になります。コードは1行も動かしていません。</p>
+<p>The <code>counterexample trace</code> in the output is the <strong>counterexample</strong>. <code>meta verify</code> tries every operation breadth-first from the initial state, so the counterexample it finds is always the shortest one. Not a single line of code was run.</p>
 
-<p><code>cancel</code> の <code>step</code> に <code>paid = 0</code> を足すと通ります。</p>
+<p>Add <code>paid = 0</code> to <code>cancel</code>'s <code>step</code> and it passes.</p>
 
-<div class="code"><div class="label">order.meta（cancel を修正）</div><pre data-lang="meta">    action cancel() {
+<div class="code"><div class="label">order.meta (fix cancel)</div><pre data-lang="meta">    action cancel() {
       require status in [Cart, Paid]
       step {
         status = Cancelled
@@ -698,19 +701,19 @@ spec order {
   <span class="o-ok">SPEC VERIFIED</span>  1 machine · 0.7ms</pre></div>
 
 <div class="note">
-  <span class="note-title">「proved」と「checked」の違い</span>
-  <p>この例は状態が6つしかないので、すべてを調べ切れました。そのとき出力は <code>proved over the full state space</code> になります。状態が多すぎて探索の上限（既定では深さ10）に達した場合は <code>checked (bounded: depth 10)</code> と表示され、証明ではないことが明記されます。<code>pay(amount: Int where self in [100, 500])</code> のように引数の範囲を絞っておくと、探索を網羅的にしやすくなります。</p>
+  <span class="note-title">"proved" vs. "checked"</span>
+  <p>This example has only six states, so all of them were explored, and the output says <code>proved over the full state space</code>. When there are too many states and exploration hits its limit (depth 10 by default), the output says <code>checked (bounded: depth 10)</code>, making clear it is not a proof. Narrowing argument ranges, as in <code>pay(amount: Int where self in [100, 500])</code>, makes exhaustive exploration easier.</p>
 </div>
 
-<h3>「いつかは必ず」を書く（活性と公平性）</h3>
+<h3>"Eventually, for sure": liveness and fairness</h3>
 
-<p>不変条件は「悪いことは決して起きない」を表します。「良いことはいつか必ず起きる」は <code>property</code> で書きます。支払われた注文は、いつか発送かキャンセルで終わってほしいはずです。</p>
+<p>An invariant says "something bad never happens". "Something good eventually happens" is written as a <code>property</code>. A paid order should eventually end up shipped or cancelled.</p>
 
-<div class="code"><div class="label">order.meta（追加）</div><pre data-lang="meta">    property PaidOrdersFinish {
+<div class="code"><div class="label">order.meta (addition)</div><pre data-lang="meta">    property PaidOrdersFinish {
       status == Paid leads_to status in [Shipped, Cancelled]
     }</pre></div>
 
-<p><code>p leads_to q</code> は「<code>p</code> が成り立ったら、そのときかその後に必ず <code>q</code> が成り立つ」という意味です。ところが、これはそのままでは通りません。</p>
+<p><code>p leads_to q</code> means "whenever <code>p</code> holds, <code>q</code> holds then or at some later point". As written, though, it fails.</p>
 
 <div class="code out"><div class="label">meta verify order.meta</div><pre><span class="o-ng">error[E0540]</span>: liveness property `PaidOrdersFinish` of machine `Order` fails: in this behaviour the trigger holds but the response never follows
    = note: counterexample (an infinite behaviour: 1 step(s), then nothing happens forever):
@@ -720,11 +723,11 @@ spec order {
              ...then it stays in state 1 forever: no fair action is enabled there
    = help: `ship`, `cancel` could leave the loop but are not `fair`, so the scheduler may ignore them forever; write `fair action` if the system must eventually take one</pre></div>
 
-<p>支払い済みのまま、誰も何もしない。仕様の上ではこれも起こりうる振る舞いです。<code>ship</code> を実行できる状態がずっと続いても、実行しなければならないとはどこにも書いていないからです。</p>
+<p>The order is paid and then nobody does anything. According to the spec, that is a possible behaviour: even if <code>ship</code> stays enabled forever, nothing says it must ever run.</p>
 
-<p>「実行できる状態が続くなら、いつか必ず実行される」は <code>fair action</code> で表します。これを<strong>公平性</strong>と呼びます。</p>
+<p>"If it stays enabled, it eventually runs" is written as <code>fair action</code>. This is called <strong>fairness</strong>.</p>
 
-<div class="code"><div class="label">order.meta（ship を fair にする）</div><pre data-lang="meta">    fair action ship() {
+<div class="code"><div class="label">order.meta (make ship fair)</div><pre data-lang="meta">    fair action ship() {
       require status == Paid
       step {
         status = Shipped
@@ -734,21 +737,21 @@ spec order {
 <div class="code out"><div class="label">meta verify order.meta</div><pre>  <span class="o-ok">✓</span> machine Order  6 states, 7 transitions, 1 invariant, 1 liveness property + deadlock freedom proved over the full state space</pre></div>
 
 <div class="table-wrap"><table>
-  <thead><tr><th>書き方</th><th>意味</th></tr></thead>
+  <thead><tr><th>Syntax</th><th>Meaning</th></tr></thead>
   <tbody>
-    <tr><td><code>eventually p</code></td><td>いつか <code>p</code> になる</td></tr>
-    <tr><td><code>always eventually p</code></td><td><code>p</code> に何度でも戻ってくる</td></tr>
-    <tr><td><code>eventually always p</code></td><td>ある時点から先はずっと <code>p</code></td></tr>
-    <tr><td><code>p leads_to q</code></td><td><code>p</code> になったら、いつか <code>q</code> になる</td></tr>
-    <tr><td><code>fair action</code></td><td>実行できる状態が続くなら、いつか実行される（弱公平性）</td></tr>
-    <tr><td><code>strong fair action</code></td><td>実行できる状態に何度も戻るなら、いつか実行される（強公平性）</td></tr>
-    <tr><td><code>fault action</code></td><td>起きることはあるが、有限回だけ（障害やタイムアウト）</td></tr>
+    <tr><td><code>eventually p</code></td><td><code>p</code> holds at some point</td></tr>
+    <tr><td><code>always eventually p</code></td><td><code>p</code> keeps coming back</td></tr>
+    <tr><td><code>eventually always p</code></td><td>From some point on, <code>p</code> holds forever</td></tr>
+    <tr><td><code>p leads_to q</code></td><td>Once <code>p</code> holds, <code>q</code> eventually holds</td></tr>
+    <tr><td><code>fair action</code></td><td>If it stays enabled, it eventually runs (weak fairness)</td></tr>
+    <tr><td><code>strong fair action</code></td><td>If it is enabled again and again, it eventually runs (strong fairness)</td></tr>
+    <tr><td><code>fault action</code></td><td>May happen, but only finitely often (failures, timeouts)</td></tr>
   </tbody>
 </table></div>
 
-<h3>同時に動く手順を書く（並行性）</h3>
+<h3>Steps that run at the same time: concurrency</h3>
 
-<p><code>step</code> を2つ以上持つアクションは、途中で他の操作に割り込まれます。読んでから書くまでの間に、別の誰かが同じ値を書き換えるかもしれません。次のカウンターを2つのスレッドが同時に増やします。</p>
+<p>An action with two or more <code>step</code>s can be interrupted between them. Between reading a value and writing it back, someone else may change it. Here two threads increment a counter at the same time.</p>
 
 <div class="code"><div class="label">counter.meta</div><pre data-lang="meta">spec counter {
   machine Counter {
@@ -784,7 +787,7 @@ spec order {
   }
 }</pre></div>
 
-<p><code>var</code> はスレッドごとのローカル変数、<code>running(increment)</code> は実行中の <code>increment</code> の数です。「実行中の処理がなければ、増やした回数と値が一致する」という不変条件を置きました。</p>
+<p><code>var</code> is a per-thread local variable, and <code>running(increment)</code> is the number of <code>increment</code>s in progress. The invariant says "when nothing is in progress, the value equals the number of increments".</p>
 
 <div class="code out"><div class="label">meta verify counter.meta</div><pre><span class="o-ng">error[E0534]</span>: invariant `NoLostUpdate` violated in machine `Counter` after 4 step(s)
    = note: counterexample trace (shortest path, 4 transition(s)):
@@ -798,35 +801,35 @@ spec order {
              step  4:          increment().write
              <span class="o-ng">state 4 (broken): { count: 1, done: 2 }</span></pre></div>
 
-<p>2つのスレッドがどちらも <code>count = 0</code> を読み、どちらも <code>1</code> を書きました。2回増やしたのに値は1です。<code>‖</code> の右側が実行中のスレッドで、次に実行するステップとローカル変数が表示されます。</p>
+<p>Both threads read <code>count = 0</code> and both wrote <code>1</code>. Two increments, but the value is 1. Right of <code>‖</code> are the threads in progress, with the step each runs next and its local variables.</p>
 
-<p><code>await</code> を使うと、条件が成り立つまでステップを待たせられます。誰かが <code>write</code> の直前にいる間は読まないようにすると通ります。</p>
+<p><code>await</code> makes a step wait until a condition holds. Don't read while another thread is about to <code>write</code>, and it passes.</p>
 
-<div class="code"><div class="label">counter.meta（read を修正）</div><pre data-lang="meta">      step read {
+<div class="code"><div class="label">counter.meta (fix read)</div><pre data-lang="meta">      step read {
         await at(increment.write) == 0
         tmp = count
       }</pre></div>
 
 <div class="code out"><div class="label">meta verify counter.meta</div><pre>  <span class="o-ok">✓</span> machine Counter  5 states, 4 transitions (2 threads), 1 invariant, no stuck threads proved over the full state space</pre></div>
 
-<p><code>verify { crashes true }</code> を足すと、スレッドがステップの間でクラッシュする場合も調べます。互いを待ってどのスレッドも進めなくなればデッドロックとして報告し、待っているステップを名指しします。もっと大きな例は <code>examples/concurrency/</code> にあります。</p>
+<p>Add <code>verify { crashes true }</code> to also check threads crashing between steps. If threads end up waiting on each other so none can proceed, it reports a deadlock and names the waiting steps. Larger examples are in <code>examples/concurrency/</code>.</p>
 </section>
 
 <!-- ============================================================ -->
 <section id="step4">
-<h2><span class="num">5</span>実装を仕様につなぐ（bind）</h2>
+<h2><span class="num">5</span>Binding an implementation (bind)</h2>
 
-<p>仕様が正しくても、実装が仕様どおりとは限りません。<code>bind</code> を書くと、<code>meta check</code> が検証済みのモデルからテスト用の操作列（トレース）を自動で作り、実装に流して、1ステップずつモデルと答え合わせをします。実装の言語は問いません。</p>
+<p>A correct spec doesn't guarantee a correct implementation. With <code>bind</code>, <code>meta check</code> generates sequences of operations (traces) from the verified model, feeds them to your implementation, and compares the result with the model step by step. The implementation can be in any language.</p>
 
-<p>状態機械の最後に1行足します。</p>
+<p>Add one line at the end of the state machine.</p>
 
-<div class="code"><div class="label">order.meta（machine Order の末尾）</div><pre data-lang="meta">    bind json "python3 order.py"
+<div class="code"><div class="label">order.meta (end of machine Order)</div><pre data-lang="meta">    bind json "python3 order.py"
   }
 }</pre></div>
 
-<p>実装側は、標準入力で操作列を受け取り、各ステップの結果を JSON で返すだけです。</p>
+<p>The implementation reads the operations from stdin and writes the result of each step as JSON. That's all.</p>
 
-<div class="code"><div class="label">標準入力に届くもの（例）</div><pre data-lang="json">{"protocol": "meta-machine/v1", "machine": "Order",
+<div class="code"><div class="label">what arrives on stdin (example)</div><pre data-lang="json">{"protocol": "meta-machine/v1", "machine": "Order",
  "steps": [{"action": "pay", "args": {"amount": 100}}, {"action": "ship", "args": {}}]}</pre></div>
 
 <div class="code"><div class="label">order.py</div><pre data-lang="py">import json
@@ -840,7 +843,7 @@ def apply(s, action, args):
         return {**s, "status": "Shipped"}
     if action == "cancel" and s["status"] in ("Cart", "Paid"):
         return {"status": "Cancelled", "paid": 0}
-    return None  # 許されない操作は拒否する
+    return None  # reject operations that aren't allowed
 
 
 req = json.load(sys.stdin)
@@ -855,11 +858,11 @@ for st in req["steps"]:
         steps.append({"ok": True, "state": state})
 print(json.dumps({"steps": steps}))</pre></div>
 
-<p>この実装なら <code>meta check</code> は通ります。では、誰かが「発送後もキャンセルできるようにしよう」と、仕様を変えずに実装だけ変えたらどうなるでしょう。</p>
+<p>With this implementation, <code>meta check</code> passes. Now suppose someone decides "let's allow cancelling after shipping" and changes only the implementation, not the spec.</p>
 
-<div class="code"><div class="label">order.py（バグ入り）</div><pre data-lang="py">    if action == "cancel" and s["status"] in ("Cart", "Paid", "Shipped"):</pre></div>
+<div class="code"><div class="label">order.py (with a bug)</div><pre data-lang="py">    if action == "cancel" and s["status"] in ("Cart", "Paid", "Shipped"):</pre></div>
 
-<div class="code out"><div class="label">meta check（抜粋）</div><pre>  <span class="o-ng">✗</span> machine Order conformance via json "python3 order.py" (26 traces)  line 47 · 718ms
+<div class="code out"><div class="label">meta check (excerpt)</div><pre>  <span class="o-ng">✗</span> machine Order conformance via json "python3 order.py" (26 traces)  line 47 · 718ms
       `Order` diverged from the spec on trace `edge#4` (shrunk from 6 to 3 steps)
       order.meta:47  step 3: the implementation accepted `cancel()` although
                      `require status in [Cart, Paid]` is false in { paid: 100, status: Shipped }
@@ -873,151 +876,151 @@ print(json.dumps({"steps": steps}))</pre></div>
   1 passed · 1 failed · 1 warning · 1 skipped  780ms
   <span class="o-ng">GATE FAILED</span></pre></div>
 
-<p>26本のトレースのうち1本で実装がモデルとずれました。失敗したトレースは6ステップでしたが、原因に必要な3ステップまで<strong>縮小</strong>（shrink）されています。縮めた候補は毎回実装で再実行して確かめているので、表示されるのは推測ではなく、実際に再現する最小の失敗です。</p>
+<p>On one of 26 traces, the implementation diverged from the model. The failing trace had 6 steps, but it was <strong>shrunk</strong> down to the 3 steps needed to show the cause. Each shrunk candidate is re-run against the implementation, so what you see is not a guess but a minimal failure that actually reproduces.</p>
 
-<p>モデルは「許可されるべき操作を許可し、正しい状態になること」に加えて、「拒否されるべき操作を拒否し、状態を変えないこと」も確かめます。発送後のキャンセルのような「やってはいけないことができてしまう」バグは、手書きのテストでは見落としがちです。</p>
+<p>The model checks not only that allowed operations are accepted and lead to the right state, but also that forbidden operations are rejected and leave the state unchanged. Bugs where "something you shouldn't be able to do is possible", like cancelling after shipping, are easy to miss with hand-written tests.</p>
 
 <div class="note">
-  <span class="note-title">デシジョンテーブルにも bind できる</span>
-  <p>デシジョンテーブルに <code>bind cli "python3 fee.py {plan} {amount}"</code> のように書くと、すべてのしきい値の両側に置いた入力（境界値）で実装を呼び出し、表と答えが一致するかを確かめます。</p>
+  <span class="note-title">Decision tables can be bound too</span>
+  <p>Write <code>bind cli "python3 fee.py {plan} {amount}"</code> on a decision table, and meta-lang calls the implementation with inputs on both sides of every threshold (boundary values) and checks that its answers match the table.</p>
 </div>
 </section>
 
 <!-- ============================================================ -->
 <section id="step5">
-<h2><span class="num">6</span>ゲートを守る（protect と meta.lock）</h2>
+<h2><span class="num">6</span>Protecting the gate (protect and meta.lock)</h2>
 
-<p>ここまでで、仕様（<code>.meta</code>）が実装の合否を決める物差しになりました。物差しは、測られる側に書き換えられては困ります。特に AI エージェントは、ゲートに落ちたときに「ゲートのほうを緩める」ことがありえます。</p>
+<p>By now the spec (<code>.meta</code>) has become the ruler that decides whether the implementation passes. The thing being measured must not be able to change the ruler. AI agents in particular may respond to a failing gate by loosening the gate.</p>
 
-<p>meta-lang は、<strong>仕様ファイル自身を常に保護対象</strong>として扱います。さらに <code>protect</code> で受け入れテストなどを追加できます。</p>
+<p>meta-lang <strong>always treats the spec file itself as protected</strong>. With <code>protect</code> you can add more, such as acceptance tests.</p>
 
 <div class="code"><div class="label">gate.meta</div><pre data-lang="meta">spec checkout {
-  // エージェントが読むのはよいが、変えてはいけないファイル
+  // files agents may read but must not change
   protect "tests/acceptance/**", "tsconfig.json"
 
   // ...
 }</pre></div>
 
-<p>保護されたファイルが変更されると、<code>meta check</code> は <code>RULER</code>（物差し）の検査で不合格にし、ほかのコマンド検査は「結果を信用できない」として実行しません。変更は2つの方法で検出します。</p>
+<p>When a protected file changes, <code>meta check</code> fails the <code>RULER</code> check and skips the other command checks, since their results can't be trusted. Changes are detected in two ways:</p>
 <ul>
-  <li><strong>git diff</strong>：比較基準（既定は <code>HEAD</code>、CI では <code>origin/main</code> など）から変わっていないか</li>
-  <li><strong>meta.lock</strong>：<code>meta lock</code> で記録した SHA-256 と一致するか</li>
+  <li><strong>git diff</strong>: has it changed since the base (<code>HEAD</code> by default, something like <code>origin/main</code> in CI)?</li>
+  <li><strong>meta.lock</strong>: does it match the SHA-256 recorded by <code>meta lock</code>?</li>
 </ul>
 
-<p>ステップ2で <code>--allow-ruler-changes</code> を付けたのはこのためです。コミット前の <code>gate.meta</code> は「物差しが変更された」状態に見えるので、そのままでは不合格になります。仕様を作る・変えるのは人間の仕事、という前提の設計です。</p>
+<p>This is why step 2 used <code>--allow-ruler-changes</code>. An uncommitted <code>gate.meta</code> looks like a changed ruler, so it fails as is. The design assumes that creating and changing the spec is a human's job.</p>
 
-<h3>ゲートを確定させる手順</h3>
+<h3>Locking in the gate</h3>
 
-<div class="code"><div class="label">shell</div><pre data-lang="sh">meta verify                          <span class="o-dim"># 形式モデルを検査</span>
-meta check --allow-ruler-changes     <span class="o-dim"># 仕様が未コミットの段階で、一度ゲートを通す</span>
-meta lock                            <span class="o-dim"># 仕様と保護ファイルを meta.lock にピン留め（人間が行う）</span>
+<div class="code"><div class="label">shell</div><pre data-lang="sh">meta verify                          <span class="o-dim"># check the formal models</span>
+meta check --allow-ruler-changes     <span class="o-dim"># run the gate once while the spec is uncommitted</span>
+meta lock                            <span class="o-dim"># pin the spec and protected files in meta.lock (a human does this)</span>
 git add gate.meta meta.lock
 git commit -m "Add quality gate"
-meta check                           <span class="o-dim"># 以降、エージェントと CI はこれだけを実行する</span></pre></div>
+meta check                           <span class="o-dim"># from now on, agents and CI run only this</span></pre></div>
 
-<p>ゲートを変えたいときも同じです。<code>gate.meta</code> を直し、<code>meta lock</code> し直して、両方をコミットします。<code>meta.lock</code> だけを作ってコミットし忘れると、次の <code>meta check</code> は <code>meta.lock</code> 自体を「未コミットの保護ファイル」として報告します。</p>
+<p>Changing the gate works the same way: edit <code>gate.meta</code>, run <code>meta lock</code> again, and commit both. If you create <code>meta.lock</code> but forget to commit it, the next <code>meta check</code> reports <code>meta.lock</code> itself as an uncommitted protected file.</p>
 
-<h3>終了コード</h3>
+<h3>Exit codes</h3>
 <div class="table-wrap"><table>
-  <thead><tr><th>コード</th><th>意味</th></tr></thead>
+  <thead><tr><th>Code</th><th>Meaning</th></tr></thead>
   <tbody>
-    <tr><td><code>0</code></td><td>合格</td></tr>
-    <tr><td><code>1</code></td><td>不合格（どれかの検査が失敗した）</td></tr>
-    <tr><td><code>2</code></td><td>仕様がコンパイルまたは検証を通らない（構文エラー、デシジョンテーブルの抜け、不変条件違反など）</td></tr>
+    <tr><td><code>0</code></td><td>Passed</td></tr>
+    <tr><td><code>1</code></td><td>Failed (some check failed)</td></tr>
+    <tr><td><code>2</code></td><td>The spec doesn't compile or verify (syntax error, decision-table gap, invariant violation, …)</td></tr>
   </tbody>
 </table></div>
 </section>
 
 <!-- ============================================================ -->
 <section id="agents">
-<h2><span class="num">7</span>エージェントと CI で使う</h2>
+<h2><span class="num">7</span>Using it with agents and CI</h2>
 
-<p>meta-lang はエージェントの作業の進め方は縛りません。固定するのは<strong>出口</strong>、つまり「作業を終える前に必ず通らなければならない、エージェントが書き換えられない検査」です。</p>
+<p>meta-lang doesn't constrain how an agent works. What it fixes is the <strong>exit</strong>: checks the agent must pass before it finishes, and cannot rewrite.</p>
 
 <h3>Claude Code</h3>
 <div class="code"><div class="label">shell</div><pre data-lang="sh">meta init --claude</pre></div>
-<p>これで2つのフックが入ります。</p>
+<p>This installs two hooks:</p>
 <ul>
-  <li><code>PreToolUse</code> → <code>meta hook claude-guard</code>：保護ファイルの編集や、保護ファイルを書き換えるシェルコマンドを実行前に拒否します。</li>
-  <li><code>Stop</code> → <code>meta hook claude-stop</code>：エージェントが作業を終えようとしたときにゲートを実行し、不合格ならエージェント向けレポートを返して作業を続けさせます。</li>
+  <li><code>PreToolUse</code> → <code>meta hook claude-guard</code>: blocks edits to protected files, and shell commands that would rewrite them, before they run.</li>
+  <li><code>Stop</code> → <code>meta hook claude-stop</code>: runs the gate when the agent tries to finish; on failure, it returns the agent report and keeps the agent working.</li>
 </ul>
 
-<h3>任意のエージェント</h3>
+<h3>Any agent</h3>
 <div class="code"><div class="label">shell</div><pre data-lang="sh">until meta check --format agent > feedback.txt; do
   your-agent --prompt "$(cat feedback.txt)"
 done</pre></div>
 
 <h3>GitHub Actions</h3>
-<p>プルリクエストごとにベースブランチと比較すると、コミット済みの改ざんも見つかります。<code>fetch-depth: 0</code> を忘れないでください。</p>
-<div class="code"><div class="label">.github/workflows/gate.yml（抜粋）</div><pre data-lang="yaml">- uses: actions/checkout@v4
+<p>Comparing each pull request against the base branch also catches tampering that has already been committed. Don't forget <code>fetch-depth: 0</code>.</p>
+<div class="code"><div class="label">.github/workflows/gate.yml (excerpt)</div><pre data-lang="yaml">- uses: actions/checkout@v4
   with:
     fetch-depth: 0
 - uses: karamage/meta-lang@v0.1.0
   with:
     spec: gate.meta</pre></div>
-<p>Action を使わずに <code>meta check --format github --base origin/main</code> を実行しても同じです。</p>
+<p>Running <code>meta check --format github --base origin/main</code> without the Action does the same thing.</p>
 </section>
 
 <!-- ============================================================ -->
 <section id="pitfalls">
-<h2><span class="num">8</span>つまずきやすい点</h2>
+<h2><span class="num">8</span>Common pitfalls</h2>
 
-<h3>未コミットの gate.meta で RULER が失敗する</h3>
-<p>仕様ファイルは常に保護対象なので、コミット前の変更は改ざんと同じに見えます。書いている途中は <code>--allow-ruler-changes</code> を付けて実行し、できあがったら <code>meta lock</code> してコミットします。</p>
+<h3>RULER fails on an uncommitted gate.meta</h3>
+<p>The spec file is always protected, so uncommitted changes look the same as tampering. While writing, run with <code>--allow-ruler-changes</code>; when done, run <code>meta lock</code> and commit.</p>
 
-<h3>デシジョンテーブルの行が1行に収まっていない</h3>
-<p>空白や改行は基本的に自由ですが、<code>decision</code> と <code>cases</code> の表の中だけは「1行が1つのルール」です。途中で改行しないでください。<code>meta fmt</code> を使うと列も揃います。</p>
+<h3>A decision-table row spans more than one line</h3>
+<p>Whitespace and newlines are mostly free, but inside <code>decision</code> and <code>cases</code> tables, one line is one rule. Don't break a row. <code>meta fmt</code> also aligns the columns.</p>
 
-<h3>ID に <code>-</code> を含めたら引き算になった</h3>
-<p><code>PAY-001</code> のように識別子どうしの間の <code>-</code> は名前の一部です。引き算は <code>a - b</code> のように空白を入れて書きます。</p>
+<h3>An ID containing <code>-</code> turned into subtraction</h3>
+<p>A <code>-</code> between identifiers, as in <code>PAY-001</code>, is part of the name. Write subtraction with spaces: <code>a - b</code>.</p>
 
-<h3>状態機械の結果が bounded になる</h3>
-<p>整数の引数が9個以上の値をとると、境界の値だけをサンプリングします。<code>Int where self in [100, 500]</code> のように候補を絞るか、<code>verify { depth 20 }</code> で探索の深さを増やします。</p>
+<h3>State machine results come out bounded</h3>
+<p>When an integer argument can take more than 8 values, only boundary values are sampled. Narrow the candidates, as in <code>Int where self in [100, 500]</code>, or deepen the search with <code>verify { depth 20 }</code>.</p>
 
-<h3>Tier によって必要な書き方が変わる</h3>
-<p><code>spec</code> の中に <code>tier prototype</code> / <code>standard</code>（既定）/ <code>critical</code> を書けます。<code>critical</code> にすると、すべての要件に ID と <code>trace</code>（テストがその ID に言及していること）が必要になり、コマンドには <code>timeout</code> が必須、<code>protect</code> と <code>meta.lock</code> も必須になります。認証や決済のように壊れたときの損失が大きいコードには <code>critical</code> を選びます。</p>
+<h3>The tier changes what you have to write</h3>
+<p>Inside <code>spec</code> you can write <code>tier prototype</code> / <code>standard</code> (default) / <code>critical</code>. With <code>critical</code>, every requirement needs an ID and a <code>trace</code> (a test that mentions that ID), every command needs a <code>timeout</code>, and <code>protect</code> and <code>meta.lock</code> are mandatory. Choose <code>critical</code> for code where breakage is expensive, such as authentication and payments.</p>
 
-<h3>TLA+ の代わりになるか</h3>
-<p>なりません。活性、公平性、スレッドの並行性は扱えますが、モデルは明示的な状態の有限グラフで、メッセージチャネルや分散したロール、上限のない証明はありません。業務ルールのうち、表と状態機械で書けるものを対象にしています。それ以上が必要なら、<code>meta compile --emit tla</code>（公平性と時相プロパティを含む）や <code>--emit smt2</code> でモデルを書き出して TLC や z3 に渡せます。</p>
+<h3>Does it replace TLA+?</h3>
+<p>No. It handles liveness, fairness and thread concurrency, but models are finite graphs of explicit states, with no message channels, distributed roles or unbounded proofs. It targets the business rules you can write as tables and state machines. If you need more, export the model with <code>meta compile --emit tla</code> (including fairness and temporal properties) or <code>--emit smt2</code> and hand it to TLC or z3.</p>
 </section>
 
 <!-- ============================================================ -->
 <section id="glossary">
-<h2><span class="num">9</span>用語集</h2>
+<h2><span class="num">9</span>Glossary</h2>
 <dl class="glossary">
-  <dt>ゲート（Quality Gate）</dt><dd>コードの変更が満たすべき条件の集まり。<code>meta check</code> が合否を返す。</dd>
-  <dt>要件（req）</dt><dd>検査をまとめる単位。ID とタイトルを持ち、失敗はこの単位で報告される。</dd>
-  <dt>デシジョンテーブル</dt><dd>入力の組み合わせごとに出力を決める表。網羅性と無矛盾性が証明される。</dd>
-  <dt>状態機械（machine）</dt><dd>状態と、状態を変える操作の集まり。到達可能な状態がすべて探索される。</dd>
-  <dt>不変条件（invariant）</dt><dd>状態機械のどの状態でも成り立つべき条件。</dd>
-  <dt>活性（liveness）</dt><dd>「良いことはいつか必ず起きる」という性質。<code>property</code> で書き、違反は永遠に繰り返すループ付きの反例で示される。</dd>
-  <dt>公平性（fairness）</dt><dd>実行できる操作をスケジューラがいつまでも無視しないという仮定。<code>fair action</code> などで指定する。</dd>
-  <dt>インタリーブ（interleaving）</dt><dd>同時に動く処理のステップが交互に入り混じる順序。複数の <code>step</code> を持つアクションは、あらゆる順序で検査される。</dd>
-  <dt>篩型（refinement type）</dt><dd><code>Int where self &gt;= 0</code> のように条件で絞り込んだ型。</dd>
-  <dt>反例（counterexample）</dt><dd>性質が成り立たないことを示す具体的な入力や手順。meta-lang は最短のものを出す。</dd>
-  <dt>トレース</dt><dd>状態機械に対する操作の列。<code>bind</code> ではモデルから自動生成され、実装に流される。</dd>
-  <dt>縮小（shrink）</dt><dd>失敗したトレースから不要なステップを削り、最小の再現手順にすること。</dd>
-  <dt>物差し（ruler）</dt><dd>仕様ファイルと <code>protect</code> したファイル。検査される側が変えてはいけない。</dd>
-  <dt>meta.lock</dt><dd>物差しのファイルの SHA-256 を記録したファイル。<code>meta lock</code> で人間が作る。</dd>
-  <dt>法則（law）</dt><dd><code>forall p in Plan, a in Cents: fee(p, a) &lt;= a</code> のような、定義域全体で成り立つべき性質。</dd>
+  <dt>Gate (Quality Gate)</dt><dd>The set of conditions a code change must satisfy. <code>meta check</code> returns pass or fail.</dd>
+  <dt>Requirement (req)</dt><dd>The unit that groups checks. It has an ID and a title, and failures are reported per requirement.</dd>
+  <dt>Decision table</dt><dd>A table that fixes the output for each combination of inputs. Exhaustiveness and consistency are proved.</dd>
+  <dt>State machine (machine)</dt><dd>State plus the operations that change it. Every reachable state is explored.</dd>
+  <dt>Invariant</dt><dd>A condition that must hold in every state of a state machine.</dd>
+  <dt>Liveness</dt><dd>The property that "something good eventually happens". Written with <code>property</code>; violations are shown as a counterexample with a loop that repeats forever.</dd>
+  <dt>Fairness</dt><dd>The assumption that the scheduler doesn't ignore an enabled operation forever. Specified with <code>fair action</code> and friends.</dd>
+  <dt>Interleaving</dt><dd>The order in which steps of concurrent work mix together. Actions with several <code>step</code>s are checked in every order.</dd>
+  <dt>Refinement type</dt><dd>A type narrowed by a condition, such as <code>Int where self &gt;= 0</code>.</dd>
+  <dt>Counterexample</dt><dd>A concrete input or sequence of steps showing that a property fails. meta-lang gives the shortest one.</dd>
+  <dt>Trace</dt><dd>A sequence of operations on a state machine. With <code>bind</code>, traces are generated from the model and fed to the implementation.</dd>
+  <dt>Shrink</dt><dd>Removing unnecessary steps from a failing trace to get a minimal reproduction.</dd>
+  <dt>Ruler</dt><dd>The spec file and the files listed in <code>protect</code>. The code under test must not change them.</dd>
+  <dt>meta.lock</dt><dd>A file recording the SHA-256 of the ruler files. Created by a human with <code>meta lock</code>.</dd>
+  <dt>Law</dt><dd>A property that must hold over a whole domain, such as <code>forall p in Plan, a in Cents: fee(p, a) &lt;= a</code>.</dd>
 </dl>
 </section>
 
 <!-- ============================================================ -->
 <section id="next">
-<h2><span class="num">10</span>次に読むもの</h2>
+<h2><span class="num">10</span>Where to go next</h2>
 <ul>
-  <li><a href="https://github.com/karamage/meta-lang/blob/main/examples/escrow/escrow.meta"><code>examples/escrow</code></a>：デシジョンテーブル、法則、状態機械、Python 実装との照合を1ファイルで全部使う例。<code>ESCROW_BUG=1 meta check examples/escrow/escrow.meta</code> でバグを仕込んで試せます。</li>
-  <li><a href="https://github.com/karamage/meta-lang/blob/main/examples/slugify/gate.meta"><code>examples/slugify</code></a>：<code>cases</code> 表とプロパティテスト <code>forall</code> を使った、すぐ動かせるゲート。</li>
-  <li><a href="https://github.com/karamage/meta-lang/blob/main/examples/typescript-payments/gate.meta"><code>examples/typescript-payments</code></a>：<code>critical</code> Tier で何が要求されるかの例。</li>
-  <li><a href="https://github.com/karamage/meta-lang/blob/main/docs/language.md">言語リファレンス</a>：構文と検査の詳細（英語）。</li>
-  <li><a href="https://github.com/karamage/meta-lang/blob/main/docs/diagnostics.md">診断コード一覧</a>：E0510 などのエラーの意味（英語）。</li>
-  <li><a href="https://github.com/karamage/meta-lang/blob/main/docs/agents.md">エージェントとの連携</a>：フックや CI の設定の詳細（英語）。</li>
+  <li><a href="https://github.com/karamage/meta-lang/blob/main/examples/escrow/escrow.meta"><code>examples/escrow</code></a>: decision tables, laws, a state machine and conformance against a Python implementation, all in one file. Plant a bug with <code>ESCROW_BUG=1 meta check examples/escrow/escrow.meta</code>.</li>
+  <li><a href="https://github.com/karamage/meta-lang/blob/main/examples/slugify/gate.meta"><code>examples/slugify</code></a>: a ready-to-run gate using a <code>cases</code> table and <code>forall</code> property tests.</li>
+  <li><a href="https://github.com/karamage/meta-lang/blob/main/examples/typescript-payments/gate.meta"><code>examples/typescript-payments</code></a>: what the <code>critical</code> tier demands.</li>
+  <li><a href="https://github.com/karamage/meta-lang/blob/main/docs/language.md">Language reference</a>: syntax and checks in detail.</li>
+  <li><a href="https://github.com/karamage/meta-lang/blob/main/docs/diagnostics.md">Diagnostics</a>: what errors like E0510 mean.</li>
+  <li><a href="https://github.com/karamage/meta-lang/blob/main/docs/agents.md">Agent integration</a>: hooks and CI setup in detail.</li>
 </ul>
 </section>
 
 <footer>
-  meta-lang は MIT または Apache-2.0 のデュアルライセンスです。このページのソースは <a href="https://github.com/karamage/meta-lang/tree/main/site"><code>site/</code></a> にあります。誤りを見つけたら Issue でお知らせください。
+  meta-lang is dual-licensed under MIT or Apache-2.0. The source of this page is in <a href="https://github.com/karamage/meta-lang/tree/main/site"><code>site/</code></a>. If you find a mistake, please open an issue. <a href="ja/" hreflang="ja" lang="ja">日本語版はこちら</a>.
 </footer>
 
 </main>
@@ -1073,12 +1076,12 @@ done</pre></div>
     var btn = document.createElement("button");
     btn.type = "button";
     btn.className = "copy";
-    btn.textContent = "コピー";
+    btn.textContent = "Copy";
     btn.addEventListener("click", function () {
       var text = pre.innerText.replace(/\s+# .*$/gm, function (s) { return pre.dataset.lang === "sh" ? "" : s; });
       navigator.clipboard.writeText(text).then(function () {
-        btn.textContent = "コピーしました";
-        setTimeout(function () { btn.textContent = "コピー"; }, 1500);
+        btn.textContent = "Copied";
+        setTimeout(function () { btn.textContent = "Copy"; }, 1500);
       });
     });
     label.appendChild(btn);

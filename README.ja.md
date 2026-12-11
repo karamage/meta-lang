@@ -15,7 +15,7 @@
   <a href="README.md"><img alt="English" src="https://img.shields.io/badge/README-English-blue"></a>
 </p>
 
-<p align="center">はじめての人は <a href="https://karamage.github.io/meta-lang/">meta-lang 入門</a>（実際の出力を見ながら進むチュートリアル）からどうぞ。</p>
+<p align="center">はじめての人は <a href="https://karamage.github.io/meta-lang/ja/">meta-lang 入門</a>（実際の出力を見ながら進むチュートリアル）からどうぞ。</p>
 
 <p align="center"><img src="docs/assets/demo.svg" alt="meta verify が5ステップの反例を表示している画面" width="760"></p>
 

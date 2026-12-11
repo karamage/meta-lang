@@ -14,7 +14,7 @@
   <a href="README.ja.md"><img alt="日本語" src="https://img.shields.io/badge/README-日本語-red"></a>
 </p>
 
-<p align="center">New to meta-lang? A step-by-step beginner's guide (in Japanese) is at <a href="https://karamage.github.io/meta-lang/">karamage.github.io/meta-lang</a>.</p>
+<p align="center">New to meta-lang? A step-by-step beginner's guide is at <a href="https://karamage.github.io/meta-lang/">karamage.github.io/meta-lang</a>.</p>
 
 <p align="center"><img src="docs/assets/demo.svg" alt="meta verify printing a five-step counterexample" width="760"></p>
 
