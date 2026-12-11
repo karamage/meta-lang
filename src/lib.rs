@@ -18,6 +18,7 @@ pub mod lock;
 pub mod lsp;
 pub mod report;
 pub mod sema;
+pub mod skills;
 pub mod style;
 pub mod syntax;
 pub mod verify;

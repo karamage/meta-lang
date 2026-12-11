@@ -21,6 +21,21 @@ Its job is to make that loop **safe to leave running**: the verdict is determini
 
 Passing runs print a single line, so loops stay cheap.
 
+## AI Coding Assistant Skills (`meta init --skills`)
+
+Install four [Agent Skills](https://agentskills.io) (`SKILL.md` format, compatible with Claude Code, Cursor, Gemini CLI, and Codex) directly into `.claude/skills/`:
+
+```sh
+meta init --skills
+```
+
+| Skill | Used when... |
+|---|---|
+| `meta-spec` | Writing or reviewing `.meta` models, temporal properties, Markov SLAs, and gates |
+| `meta-verify` | Running `meta verify`, `meta sim`, `meta trace`, or `--emit html` |
+| `meta-debug` | Interpreting E05xx counterexamples, lassos, deadlocks, and SLA failures |
+| `meta-bind` | Scaffolding adapters (`--emit scaffold-py\|ts\|go\|rust`) and wiring `bind json` |
+
 ## Claude Code
 
 ```sh

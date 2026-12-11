@@ -15,7 +15,7 @@ use crate::sema::eval::sample_type_domain;
 use crate::sema::{satisfies_type, SemanticModel, Ty, Val};
 use crate::style::plural;
 use crate::syntax::pretty;
-use crate::verify::machine::{atomic_successor, eval_action_expr};
+use crate::verify::machine::{atomic_successors, eval_action_expr};
 use crate::verify::{DecisionVector, TraceStep, VerifiedMachine};
 
 pub(super) fn check_decision_conform(
@@ -514,15 +514,13 @@ fn execute_and_verify_trace(calls: &[RawCall], env: &TraceEnv<'_>) -> Result<(),
             });
 
         // The model's view of this call: actions with steps run them back to
-        // back (the sequential view of a multi-step action); relational
-        // actions are judged by `require` and `ensure` alone.
+        // back (the sequential view of a multi-step action, branching on any
+        // `choose`); relational actions are judged by `require` and `ensure`.
         let atomic = (!act_decl.steps.is_empty()).then(|| {
-            atomic_successor(act_decl, &cur_state, &call.args, model)
-                .ok()
-                .flatten()
+            atomic_successors(act_decl, &cur_state, &call.args, model).unwrap_or_default()
         });
         let guard_holds = match &atomic {
-            Some(next) => next.is_some(),
+            Some(nexts) => !nexts.is_empty(),
             None => match &act_decl.require {
                 Some(req_expr) => eval_action_expr(req_expr, &cur_state, &call.args, None, model)
                     .map(|v| matches!(v, Val::Bool(true)))
@@ -675,9 +673,10 @@ fn execute_and_verify_trace(calls: &[RawCall], env: &TraceEnv<'_>) -> Result<(),
             }
         }
 
-        // 4. Check deterministic `step { ... }` transition equality
-        if let Some(Some(expected_next)) = &atomic {
-            if &next_sut != expected_next {
+        // 4. Check `step { ... }` transition equality (allowing any valid `choose` branch)
+        if let Some(expected_nexts) = &atomic {
+            if !expected_nexts.is_empty() && !expected_nexts.iter().any(|e| e == &next_sut) {
+                let expected_next = &expected_nexts[0];
                 let diffs: Vec<String> = expected_next
                     .iter()
                     .filter_map(|(k, want)| {
@@ -687,9 +686,17 @@ fn execute_and_verify_trace(calls: &[RawCall], env: &TraceEnv<'_>) -> Result<(),
                         })
                     })
                     .collect();
+                let exp_desc = if expected_nexts.len() == 1 {
+                    fmt_state(expected_next)
+                } else {
+                    format!(
+                        "one of {} valid states (e.g. {})",
+                        expected_nexts.len(),
+                        fmt_state(expected_next)
+                    )
+                };
                 rendered.push(format!(
-                    "{step_no}. {call_str} -> EXPECTED {}, ACTUAL {}",
-                    fmt_state(expected_next),
+                    "{step_no}. {call_str} -> EXPECTED {exp_desc}, ACTUAL {}",
                     fmt_state(&next_sut)
                 ));
                 return Err(TraceFailure {

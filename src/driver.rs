@@ -63,4 +63,27 @@ impl Loaded {
     pub fn compile(&self) -> Compiled {
         compile_with_dir(&self.src, Some(&self.spec_dir))
     }
+
+    pub fn compile_with_overrides(&self, overrides: &crate::verify::VerifyOverrides) -> Compiled {
+        crate::compile::compile_with_overrides(&self.src, Some(&self.spec_dir), overrides)
+    }
+
+    /// Parse and type-check without running exhaustive verification (used by `meta sim` and `meta trace`).
+    pub fn analyze(&self) -> Result<crate::sema::SemanticModel, Vec<crate::diag::Diagnostic>> {
+        let parsed = crate::syntax::parse(&self.src.text);
+        if parsed
+            .diagnostics
+            .iter()
+            .any(crate::diag::Diagnostic::is_error)
+        {
+            return Err(parsed.diagnostics);
+        }
+        let analyzed = crate::sema::analyze(&parsed.file, Some(&self.spec_dir));
+        let mut diags = parsed.diagnostics;
+        diags.extend(analyzed.diagnostics);
+        if diags.iter().any(crate::diag::Diagnostic::is_error) {
+            return Err(diags);
+        }
+        Ok(analyzed.model)
+    }
 }

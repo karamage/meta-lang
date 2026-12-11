@@ -220,8 +220,9 @@ impl<'a> Printer<'a> {
                     .map(|v| v.name.as_str())
                     .collect::<Vec<_>>()
                     .join(" | ");
+                let sym = if t.symmetric { "symmetric " } else { "" };
                 self.out
-                    .push_str(&format!("type {} = {joined}", t.name.name));
+                    .push_str(&format!("{sym}type {} = {joined}", t.name.name));
             }
             TypeDef::Alias(te) => {
                 let s = self.type_expr(te);
@@ -311,6 +312,18 @@ impl<'a> Printer<'a> {
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!("{{{inner}}}")
+            }
+            Expr::Map(entries, _) => {
+                if entries.is_empty() {
+                    "{=>}".into()
+                } else {
+                    let inner = entries
+                        .iter()
+                        .map(|(k, v)| format!("{} => {}", self.expr(k), self.expr(v)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("{{ {inner} }}")
+                }
             }
             Expr::Record { ty, fields, .. } => {
                 let inner = fields
@@ -657,7 +670,8 @@ impl<'a> Printer<'a> {
             self.lead(f.span);
             self.pad();
             let ty = self.type_expr(&f.ty);
-            self.out.push_str(&format!("{}: {ty},\n", f.name.name));
+            let eph = if f.ephemeral { "ephemeral " } else { "" };
+            self.out.push_str(&format!("{eph}{}: {ty},\n", f.name.name));
         }
         self.indent -= 1;
         self.pad();
@@ -722,18 +736,25 @@ impl<'a> Printer<'a> {
                 self.out.push(' ');
                 self.out.push_str(self.raw(t.span));
             }
+            if !prop.assumes.is_empty() {
+                let items: Vec<String> = prop
+                    .assumes
+                    .iter()
+                    .map(|ov| {
+                        let kw = match ov.fairness {
+                            Fairness::None => "unfair ",
+                            f => f.keyword(),
+                        };
+                        format!("{kw}{}", ov.action.name)
+                    })
+                    .collect();
+                self.out
+                    .push_str(&format!(" assume {{ {} }}", items.join(", ")));
+            }
             self.out.push_str(" {\n");
             self.indent += 1;
             self.pad();
-            let body = match &prop.formula {
-                Temporal::Always(e) => format!("always {}", self.expr(e)),
-                Temporal::Eventually(e) => format!("eventually {}", self.expr(e)),
-                Temporal::AlwaysEventually(e) => format!("always eventually {}", self.expr(e)),
-                Temporal::EventuallyAlways(e) => format!("eventually always {}", self.expr(e)),
-                Temporal::LeadsTo(a, b) => {
-                    format!("{} leads_to {}", self.expr(a), self.expr(b))
-                }
-            };
+            let body = crate::syntax::pretty::temporal(&prop.formula);
             self.out.push_str(&body);
             self.out.push('\n');
             self.indent -= 1;
@@ -769,10 +790,22 @@ impl<'a> Printer<'a> {
             self.pad();
             let params = self.params(&act.params);
             self.out.push_str(&format!(
-                "{}action {}({params}) {{\n",
+                "{}action {}({params})",
                 act.fairness.keyword(),
                 act.name.name
             ));
+            if let Some((w, _)) = act.weight {
+                self.out.push_str(&format!(" weight {w}"));
+            }
+            if !act.costs.is_empty() {
+                let cs: Vec<String> = act
+                    .costs
+                    .iter()
+                    .map(|(c, v, _)| format!("{} = {v}", c.name))
+                    .collect();
+                self.out.push_str(&format!(" cost {}", cs.join(", ")));
+            }
+            self.out.push_str(" {\n");
             self.indent += 1;
             for l in &act.locals {
                 self.lead(l.span);
@@ -796,6 +829,11 @@ impl<'a> Printer<'a> {
                     None => self.out.push_str("step {\n"),
                 }
                 self.indent += 1;
+                for (cvar, cexpr) in &st.choices {
+                    self.pad();
+                    let e = self.expr(cexpr);
+                    self.out.push_str(&format!("choose {} in {e}\n", cvar.name));
+                }
                 if let Some(aw) = &st.await_ {
                     self.pad();
                     let e = self.expr(aw);
@@ -820,6 +858,16 @@ impl<'a> Printer<'a> {
             self.indent -= 1;
             self.pad();
             self.out.push_str("}\n");
+        }
+
+        for ex in &m.expects {
+            self.out.push('\n');
+            self.lead(ex.span);
+            self.pad();
+            self.out.push_str(&format!(
+                "expect {}\n",
+                crate::syntax::pretty::quant_expect(ex)
+            ));
         }
 
         if let Some(v) = &m.verify_cfg {

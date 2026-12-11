@@ -1,24 +1,115 @@
-//! Liveness properties on the explored graph, and how their lasso-shaped
-//! counterexamples are reported.
+//! Temporal property checking (full LTL + `possibly` + per-property `assume`)
+//! on the explored state graph, and lasso counterexample rendering.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 use crate::verify::liveness::{self, Lasso};
+use crate::verify::ltl::{self, Ltl};
 
 impl Mc<'_> {
-    /// Check one liveness property; false (with a diagnostic) when it fails.
+    /// Effective fairness vector for `prop`, applying any `assume { ... }` overrides.
+    fn effective_fairness(&self, prop: &PropertyDecl) -> Vec<Fairness> {
+        let mut fairness: Vec<Fairness> = self.mac.actions.iter().map(|a| a.fairness).collect();
+        for ov in &prop.assumes {
+            if let Some(&idx) = self.act_index.get(&ov.action.name) {
+                fairness[idx] = ov.fairness;
+            }
+        }
+        fairness
+    }
+
+    /// Check one temporal property; false (with a diagnostic) when it fails.
     pub(super) fn check_liveness(
         &self,
         prop: &PropertyDecl,
         ex: &Explored,
         diags: &mut Vec<Diagnostic>,
     ) -> bool {
+        if prop.formula.as_safety_invariant().is_some() {
+            return true;
+        }
+        let n = ex.states.len();
+        let fairness = self.effective_fairness(prop);
+        let graph = liveness::Graph {
+            adj: &ex.adj,
+            complete: &ex.complete,
+            fairness: &fairness,
+            parents: &ex.parents,
+        };
+
+        // Fast path for the 4 classic patterns (keeps trigger-marking and exact
+        // region-escape hints identical to previous releases).
+        let simple = self.check_simple_liveness(prop, ex, &graph, diags);
+        let (lasso, escape_region, mark_trigger, what) = match simple {
+            SimpleCheck::Handled(ok) => return ok,
+            SimpleCheck::UseGeneral => {
+                let mut atom_vals: Vec<Vec<bool>> = Vec::new();
+                let mut atom_cache: BTreeMap<String, u8> = BTreeMap::new();
+                let ltl_formula = match self.lower_temporal(
+                    &prop.formula,
+                    ex,
+                    &graph,
+                    &mut atom_vals,
+                    &mut atom_cache,
+                ) {
+                    Ok(f) => f,
+                    Err(msg) => {
+                        diags.push(Diagnostic::error("E0540", msg, prop.span));
+                        return false;
+                    }
+                };
+                let mut letters = vec![0u64; n];
+                for (bit, vals) in atom_vals.iter().enumerate() {
+                    for (s, &v) in vals.iter().enumerate() {
+                        if v {
+                            letters[s] |= 1u64 << bit;
+                        }
+                    }
+                }
+                match ltl::check_ltl(&graph, &ltl_formula, &letters) {
+                    Ok(None) => return true,
+                    Ok(Some(lasso)) => (
+                        lasso,
+                        None::<Vec<bool>>,
+                        false,
+                        "violated by this fair infinite behaviour",
+                    ),
+                    Err(msg) => {
+                        diags.push(Diagnostic::error("E0540", msg, prop.span));
+                        return false;
+                    }
+                }
+            }
+        };
+
+        self.emit_liveness_diag(
+            prop,
+            ex,
+            &fairness,
+            &LassoReport {
+                lasso: &lasso,
+                region: escape_region.as_deref(),
+                mark_trigger,
+                what,
+            },
+            diags,
+        );
+        false
+    }
+
+    fn check_simple_liveness(
+        &self,
+        prop: &PropertyDecl,
+        ex: &Explored,
+        graph: &liveness::Graph<'_>,
+        diags: &mut Vec<Diagnostic>,
+    ) -> SimpleCheck {
         let n = ex.states.len();
         let eval_all = |e: &Expr, diags: &mut Vec<Diagnostic>| -> Option<Vec<bool>> {
             let mut out = Vec::with_capacity(n);
             for st in &ex.states {
-                match eval_pred(e, st, self.model) {
+                match self.eval_pred_in(e, st) {
                     Ok(b) => out.push(b),
                     Err(msg) => {
                         diags.push(Diagnostic::error("E0540", msg, e.span()));
@@ -29,62 +120,258 @@ impl Mc<'_> {
             Some(out)
         };
         let all = vec![true; n];
-        let (region, starts, accept): (Vec<bool>, Vec<usize>, Vec<bool>) = match &prop.formula {
-            Temporal::Always(_) => return true,
-            Temporal::Eventually(p) => {
+        let (region, starts, accept, mark_trigger, what) = match &prop.formula {
+            Temporal::Eventually(inner) if matches!(inner.as_ref(), Temporal::Atom(_)) => {
+                let Temporal::Atom(p) = inner.as_ref() else {
+                    unreachable!()
+                };
                 let Some(pv) = eval_all(p, diags) else {
-                    return false;
+                    return SimpleCheck::Handled(false);
                 };
                 let region: Vec<bool> = pv.iter().map(|b| !b).collect();
-                (region, vec![0], all)
+                (
+                    region,
+                    vec![0],
+                    all,
+                    false,
+                    "this behaviour never reaches a state where it holds",
+                )
             }
-            Temporal::AlwaysEventually(p) => {
+            Temporal::Always(inner)
+                if matches!(
+                    inner.as_ref(),
+                    Temporal::Eventually(a) if matches!(a.as_ref(), Temporal::Atom(_))
+                ) =>
+            {
+                let Temporal::Eventually(a) = inner.as_ref() else {
+                    unreachable!()
+                };
+                let Temporal::Atom(p) = a.as_ref() else {
+                    unreachable!()
+                };
                 let Some(pv) = eval_all(p, diags) else {
-                    return false;
+                    return SimpleCheck::Handled(false);
                 };
                 let region: Vec<bool> = pv.iter().map(|b| !b).collect();
                 let starts = (0..n).filter(|s| region[*s]).collect();
-                (region, starts, all)
+                (
+                    region,
+                    starts,
+                    all,
+                    false,
+                    "in this behaviour it stops holding for good",
+                )
             }
-            Temporal::EventuallyAlways(p) => {
+            Temporal::Eventually(inner)
+                if matches!(
+                    inner.as_ref(),
+                    Temporal::Always(a) if matches!(a.as_ref(), Temporal::Atom(_))
+                ) =>
+            {
+                let Temporal::Always(a) = inner.as_ref() else {
+                    unreachable!()
+                };
+                let Temporal::Atom(p) = a.as_ref() else {
+                    unreachable!()
+                };
                 let Some(pv) = eval_all(p, diags) else {
-                    return false;
+                    return SimpleCheck::Handled(false);
                 };
                 let accept: Vec<bool> = pv.iter().map(|b| !b).collect();
-                (all, vec![0], accept)
+                (
+                    all,
+                    vec![0],
+                    accept,
+                    false,
+                    "in this behaviour it keeps becoming false forever",
+                )
             }
-            Temporal::LeadsTo(p, q) => {
+            Temporal::LeadsTo(lhs, rhs)
+                if matches!(
+                    (lhs.as_ref(), rhs.as_ref()),
+                    (Temporal::Atom(_), Temporal::Atom(_))
+                ) =>
+            {
+                let (Temporal::Atom(p), Temporal::Atom(q)) = (lhs.as_ref(), rhs.as_ref()) else {
+                    unreachable!()
+                };
                 let Some(pv) = eval_all(p, diags) else {
-                    return false;
+                    return SimpleCheck::Handled(false);
                 };
                 let Some(qv) = eval_all(q, diags) else {
-                    return false;
+                    return SimpleCheck::Handled(false);
                 };
                 let region: Vec<bool> = qv.iter().map(|b| !b).collect();
                 let starts = (0..n).filter(|s| pv[*s] && !qv[*s]).collect();
-                (region, starts, all)
+                (
+                    region,
+                    starts,
+                    all,
+                    true,
+                    "in this behaviour the trigger holds but the response never follows",
+                )
             }
-        };
-        let fairness: Vec<Fairness> = self.mac.actions.iter().map(|a| a.fairness).collect();
-        let graph = liveness::Graph {
-            adj: &ex.adj,
-            complete: &ex.complete,
-            fairness: &fairness,
-            parents: &ex.parents,
-        };
-        let Some(lasso) = graph.find(&region, &starts, &accept) else {
-            return true;
+            _ => return SimpleCheck::UseGeneral,
         };
 
-        let what = match &prop.formula {
-            Temporal::Eventually(_) => "this behaviour never reaches a state where it holds",
-            Temporal::AlwaysEventually(_) => "in this behaviour it stops holding for good",
-            Temporal::EventuallyAlways(_) => "in this behaviour it keeps becoming false forever",
-            Temporal::LeadsTo(..) => {
-                "in this behaviour the trigger holds but the response never follows"
-            }
-            Temporal::Always(_) => unreachable!(),
+        let Some(lasso) = graph.find(&region, &starts, &accept) else {
+            return SimpleCheck::Handled(true);
         };
+        self.emit_liveness_diag(
+            prop,
+            ex,
+            graph.fairness,
+            &LassoReport {
+                lasso: &lasso,
+                region: Some(&region),
+                mark_trigger,
+                what,
+            },
+            diags,
+        );
+        SimpleCheck::Handled(false)
+    }
+
+    fn lower_temporal(
+        &self,
+        t: &Temporal,
+        ex: &Explored,
+        graph: &liveness::Graph<'_>,
+        atoms: &mut Vec<Vec<bool>>,
+        cache: &mut BTreeMap<String, u8>,
+    ) -> Result<Ltl, String> {
+        let alloc_atom = |key: String,
+                          vals: Vec<bool>,
+                          atoms: &mut Vec<Vec<bool>>,
+                          cache: &mut BTreeMap<String, u8>|
+         -> Result<Ltl, String> {
+            if let Some(&id) = cache.get(&key) {
+                return Ok(Ltl::atom(id));
+            }
+            if atoms.len() >= 64 {
+                return Err(
+                    "temporal formula has more than 64 distinct atomic propositions".into(),
+                );
+            }
+            let id = atoms.len() as u8;
+            atoms.push(vals);
+            cache.insert(key, id);
+            Ok(Ltl::atom(id))
+        };
+
+        match t {
+            Temporal::Atom(e) => {
+                let key = format!("expr:{}", crate::syntax::pretty::expr(e));
+                if let Some(&id) = cache.get(&key) {
+                    return Ok(Ltl::atom(id));
+                }
+                let mut vals = Vec::with_capacity(ex.states.len());
+                for st in &ex.states {
+                    vals.push(self.eval_pred_in(e, st)?);
+                }
+                alloc_atom(key, vals, atoms, cache)
+            }
+            Temporal::Possibly(inner) => {
+                let key = format!("EF:{}", crate::syntax::pretty::temporal(inner));
+                if let Some(&id) = cache.get(&key) {
+                    return Ok(Ltl::atom(id));
+                }
+                let inner_vals = self.eval_state_temporal(inner, ex, graph)?;
+                let ef_vals = ltl::eval_possibly(graph, &inner_vals);
+                alloc_atom(key, ef_vals, atoms, cache)
+            }
+            Temporal::Not(a) => Ok(Ltl::not(self.lower_temporal(a, ex, graph, atoms, cache)?)),
+            Temporal::And(a, b) => Ok(Ltl::and(
+                self.lower_temporal(a, ex, graph, atoms, cache)?,
+                self.lower_temporal(b, ex, graph, atoms, cache)?,
+            )),
+            Temporal::Or(a, b) => Ok(Ltl::or(
+                self.lower_temporal(a, ex, graph, atoms, cache)?,
+                self.lower_temporal(b, ex, graph, atoms, cache)?,
+            )),
+            Temporal::Implies(a, b) => Ok(Ltl::implies(
+                self.lower_temporal(a, ex, graph, atoms, cache)?,
+                self.lower_temporal(b, ex, graph, atoms, cache)?,
+            )),
+            Temporal::Always(a) => Ok(Ltl::always(
+                self.lower_temporal(a, ex, graph, atoms, cache)?,
+            )),
+            Temporal::Eventually(a) => Ok(Ltl::eventually(
+                self.lower_temporal(a, ex, graph, atoms, cache)?,
+            )),
+            Temporal::Until(a, b) => Ok(Ltl::until(
+                self.lower_temporal(a, ex, graph, atoms, cache)?,
+                self.lower_temporal(b, ex, graph, atoms, cache)?,
+            )),
+            Temporal::Unless(a, b) => Ok(Ltl::unless(
+                self.lower_temporal(a, ex, graph, atoms, cache)?,
+                self.lower_temporal(b, ex, graph, atoms, cache)?,
+            )),
+            Temporal::LeadsTo(a, b) => Ok(Ltl::leads_to(
+                self.lower_temporal(a, ex, graph, atoms, cache)?,
+                self.lower_temporal(b, ex, graph, atoms, cache)?,
+            )),
+        }
+    }
+
+    /// Evaluate a state-only temporal subformula (atoms, boolean ops, nested `possibly`).
+    fn eval_state_temporal(
+        &self,
+        t: &Temporal,
+        ex: &Explored,
+        graph: &liveness::Graph<'_>,
+    ) -> Result<Vec<bool>, String> {
+        let n = ex.states.len();
+        match t {
+            Temporal::Atom(e) => {
+                let mut out = Vec::with_capacity(n);
+                for st in &ex.states {
+                    out.push(self.eval_pred_in(e, st)?);
+                }
+                Ok(out)
+            }
+            Temporal::Possibly(inner) => {
+                let v = self.eval_state_temporal(inner, ex, graph)?;
+                Ok(ltl::eval_possibly(graph, &v))
+            }
+            Temporal::Not(a) => Ok(self
+                .eval_state_temporal(a, ex, graph)?
+                .into_iter()
+                .map(|b| !b)
+                .collect()),
+            Temporal::And(a, b) => {
+                let va = self.eval_state_temporal(a, ex, graph)?;
+                let vb = self.eval_state_temporal(b, ex, graph)?;
+                Ok(va.into_iter().zip(vb).map(|(x, y)| x && y).collect())
+            }
+            Temporal::Or(a, b) => {
+                let va = self.eval_state_temporal(a, ex, graph)?;
+                let vb = self.eval_state_temporal(b, ex, graph)?;
+                Ok(va.into_iter().zip(vb).map(|(x, y)| x || y).collect())
+            }
+            Temporal::Implies(a, b) => {
+                let va = self.eval_state_temporal(a, ex, graph)?;
+                let vb = self.eval_state_temporal(b, ex, graph)?;
+                Ok(va.into_iter().zip(vb).map(|(x, y)| !x || y).collect())
+            }
+            _ => Err("`possibly` cannot contain linear temporal operators".into()),
+        }
+    }
+
+    fn emit_liveness_diag(
+        &self,
+        prop: &PropertyDecl,
+        ex: &Explored,
+        fairness: &[Fairness],
+        report: &LassoReport<'_>,
+        diags: &mut Vec<Diagnostic>,
+    ) {
+        let LassoReport {
+            lasso,
+            region,
+            mark_trigger,
+            what,
+        } = *report;
         let mut d = Diagnostic::error(
             "E0540",
             format!(
@@ -94,31 +381,30 @@ impl Mc<'_> {
             prop.span,
         )
         .label("violated by an infinite fair behaviour")
-        .note(self.render_lasso(ex, &lasso, matches!(prop.formula, Temporal::LeadsTo(..))));
+        .note(self.render_lasso(ex, lasso, mark_trigger));
 
         // Which actions could have left the loop, and why did the scheduler not take them?
         let mut loop_set: BTreeSet<usize> = lasso.cycle.iter().map(|(s, _)| *s).collect();
         loop_set.insert(lasso.entry);
-        // Prefer actions that escape the property's region (they would
-        // satisfy it); otherwise any action that leaves the loop.
         let leaves = |ai: usize, escape: bool| {
             loop_set.iter().any(|s| {
                 ex.adj[*s].iter().any(|e| {
                     e.act == ai
-                        && !matches!(e.kind, EdgeKind::Crash(_))
+                        && !e.kind.is_crash()
                         && !loop_set.contains(&e.to)
-                        && (!escape || !region[e.to])
+                        && (!escape || region.is_none_or(|r| !r[e.to]))
                 })
             })
         };
-        let escape = (0..self.mac.actions.len()).any(|ai| leaves(ai, true));
+        let escape = region.is_some() && (0..self.mac.actions.len()).any(|ai| leaves(ai, true));
         let mut unfair = Vec::new();
         let mut weak = Vec::new();
         for (ai, a) in self.mac.actions.iter().enumerate() {
-            if a.fairness == Fairness::Fault || !leaves(ai, escape) {
+            let f = fairness[ai];
+            if f == Fairness::Fault || !leaves(ai, escape) {
                 continue;
             }
-            match a.fairness {
+            match f {
                 Fairness::None => unfair.push(format!("`{}`", a.name.name)),
                 Fairness::Weak => weak.push(format!("`{}`", a.name.name)),
                 _ => {}
@@ -151,7 +437,6 @@ impl Mc<'_> {
             d = d.help(hints.join("; also, "));
         }
         diags.push(d);
-        false
     }
 
     pub(super) fn render_lasso(&self, ex: &Explored, lasso: &Lasso, mark_trigger: bool) -> String {
@@ -173,7 +458,7 @@ impl Mc<'_> {
             n += 1;
             rows.push((
                 format!("step  {n}"),
-                self.edge_label(e.act, &e.args, e.kind),
+                self.edge_label(e.act, &e.args, &e.choices, e.kind),
             ));
             rows.push((
                 format!("state {n}{}", tag(e.to)),
@@ -192,7 +477,7 @@ impl Mc<'_> {
                 n += 1;
                 rows.push((
                     format!("step  {n}"),
-                    self.edge_label(e.act, &e.args, e.kind),
+                    self.edge_label(e.act, &e.args, &e.choices, e.kind),
                 ));
                 if i + 1 == lasso.cycle.len() {
                     tail = format!("  ...back in state {loop_start}; the loop repeats forever");
@@ -230,4 +515,16 @@ impl Mc<'_> {
         out.push_str(&tail);
         out
     }
+}
+
+enum SimpleCheck {
+    Handled(bool),
+    UseGeneral,
+}
+
+struct LassoReport<'a> {
+    lasso: &'a Lasso,
+    region: Option<&'a [bool]>,
+    mark_trigger: bool,
+    what: &'a str,
 }

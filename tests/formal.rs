@@ -593,3 +593,278 @@ fn emit_dot_draws_the_explored_state_graph() {
     assert!(d.contains("[label=\"checkout().reserve\"]"), "{d}");
     assert!(d.contains("style=dashed, color=firebrick"), "{d}");
 }
+
+#[test]
+fn ltl_until_unless_nested_and_possibly_catch_loopholes() {
+    let r = Repo::new();
+    // Buggy version: upgrading a Basic ticket to Flex allows refunding it,
+    // violating `always (tier == Basic implies always not refunded)`.
+    r.write(
+        "ticket.meta",
+        r#"
+type Tier = Unbooked | Basic | Flex
+spec s {
+  machine Ticket {
+    state { tier: Tier, booked: Bool, refunded: Bool }
+    init { tier: Unbooked, booked: false, refunded: false }
+    property BasicNeverRefunded {
+      always (tier == Basic implies always not refunded)
+    }
+    action buy_basic() {
+      require not booked
+      step { tier = Basic  booked = true }
+    }
+    action upgrade() {
+      require booked and tier == Basic and not refunded
+      step { tier = Flex }
+    }
+    action refund() {
+      require booked and tier == Flex and not refunded
+      step { refunded = true }
+    }
+    verify { deadlocks false }
+  }
+}
+"#,
+    );
+    let out = r.meta(&["verify", "ticket.meta"]);
+    assert_eq!(out.code(), 2, "{}", out.all());
+    assert!(out.all().contains("E0540"), "{}", out.all());
+    assert!(out.all().contains("buy_basic()"), "{}", out.all());
+    assert!(out.all().contains("upgrade()"), "{}", out.all());
+    assert!(out.all().contains("refund()"), "{}", out.all());
+
+    // `possibly` cannot wrap linear temporal operators (E0528).
+    r.write(
+        "bad_possibly.meta",
+        r#"
+spec s {
+  machine M {
+    state { x: Int where self in 0..=1 }
+    init { x: 0 }
+    property Bad { possibly always x == 0 }
+    action tick() { step { x = 1 - x } }
+  }
+}
+"#,
+    );
+    let out = r.meta(&["verify", "bad_possibly.meta"]);
+    assert_eq!(out.code(), 2, "{}", out.all());
+    assert!(out.all().contains("E0528"), "{}", out.all());
+
+    // Passing `until`, `unless`, `possibly`, and `assume`.
+    r.write(
+        "ok_ltl.meta",
+        r#"
+spec s {
+  machine Trash {
+    state { items: Int where self in 0..=2 }
+    init { items: 0 }
+    property CanEmpty { always possibly items == 0 }
+    property BoundedUntilEmpty { (items <= 2) unless (items == 0) }
+    property EmptiesWhenDeletesStop assume { fault delete, fair restore } {
+      eventually always items == 0
+    }
+    action delete() {
+      require items < 2
+      step { items = items + 1 }
+    }
+    action restore() {
+      require items > 0
+      step { items = items - 1 }
+    }
+  }
+}
+"#,
+    );
+    let out = r.meta(&["verify", "ok_ltl.meta"]);
+    assert_eq!(out.code(), 0, "{}", out.all());
+    assert!(
+        out.stdout().contains("3 liveness properties"),
+        "{}",
+        out.stdout()
+    );
+
+    // Invalid `assume` action name reports E0527.
+    r.write(
+        "bad_assume.meta",
+        r#"
+spec s {
+  machine M {
+    state { x: Int where self in 0..=1 }
+    init { x: 0 }
+    property P assume { fair ghost } { eventually x == 1 }
+    action go() { step { x = 1 } }
+  }
+}
+"#,
+    );
+    let out = r.meta(&["verify", "bad_assume.meta"]);
+    assert_eq!(out.code(), 2, "{}", out.all());
+    assert!(out.all().contains("E0527"), "{}", out.all());
+}
+
+#[test]
+fn enabled_query_and_choose_branching_work() {
+    let r = Repo::new();
+    r.write(
+        "queue.meta",
+        r#"
+type Msg = M1 | M2
+spec s {
+  machine Queue {
+    state {
+      inbox: Set<Msg>,
+      delivered: Set<Msg>,
+    }
+    init {
+      inbox: {M1, M2},
+      delivered: {},
+    }
+    terminal { is_empty(inbox) }
+    invariant DeliverAlwaysEnabled {
+      (not is_empty(inbox)) implies enabled(deliver)
+    }
+    reachable AllDelivered {
+      len(delivered) == 2
+    }
+    fair action deliver() {
+      require not is_empty(inbox)
+      step {
+        choose m in inbox
+        inbox = remove(inbox, m)
+        delivered = insert(delivered, m)
+      }
+    }
+  }
+}
+"#,
+    );
+    let out = r.meta(&["verify", "queue.meta"]);
+    assert_eq!(out.code(), 0, "{}", out.all());
+    assert!(out.stdout().contains("4 states"), "{}", out.stdout());
+}
+
+#[test]
+fn symmetric_enum_reduces_state_space_and_warns_when_broken() {
+    let r = Repo::new();
+    let body = r#"
+spec s {
+  machine Locks {
+    state {
+      held: Map<Node, Bool>,
+    }
+    init {
+      held: {=>},
+    }
+    action acquire(n: Node) {
+      require not get_or(held, n, false)
+      step { held = put(held, n, true) }
+    }
+    action release(n: Node) {
+      require get_or(held, n, false)
+      step { held = remove(held, n) }
+    }
+  }
+}
+"#;
+    // Without symmetry: 2^3 = 8 states.
+    r.write("plain.meta", &format!("type Node = N1 | N2 | N3\n{body}"));
+    let plain = r.meta(&["verify", "plain.meta"]);
+    assert_eq!(plain.code(), 0, "{}", plain.all());
+    assert!(plain.stdout().contains("8 states"), "{}", plain.stdout());
+
+    // With symmetry: only 4 canonical states (0, 1, 2, 3 held)!
+    r.write(
+        "sym.meta",
+        &format!("symmetric type Node = N1 | N2 | N3\n{body}"),
+    );
+    let sym = r.meta(&["verify", "sym.meta"]);
+    assert_eq!(sym.code(), 0, "{}", sym.all());
+    assert!(sym.stdout().contains("4 states"), "{}", sym.stdout());
+    assert!(
+        sym.stdout().contains("[symmetry reduced]"),
+        "{}",
+        sym.stdout()
+    );
+
+    // Referencing literal `N1` emits W0545 and falls back to full 8 states.
+    r.write(
+        "broken_sym.meta",
+        r#"
+symmetric type Node = N1 | N2 | N3
+spec s {
+  machine Locks {
+    state { held: Set<Node> }
+    init { held: {N1} }
+    action acquire(n: Node) {
+      require not contains(held, n)
+      step { held = insert(held, n) }
+    }
+    action release(n: Node) {
+      require contains(held, n)
+      step { held = remove(held, n) }
+    }
+  }
+}
+"#,
+    );
+    let broken = r.meta(&["verify", "broken_sym.meta"]);
+    assert_eq!(broken.code(), 0, "{}", broken.all());
+    assert!(broken.all().contains("W0545"), "{}", broken.all());
+    assert!(broken.stdout().contains("8 states"), "{}", broken.stdout());
+}
+
+#[test]
+fn ephemeral_state_resets_on_node_crash() {
+    let r = Repo::new();
+    r.write(
+        "cache_bug.meta",
+        r#"
+spec s {
+  machine Cache {
+    state {
+      disk: Int where self in 0..=1,
+      ephemeral mem: Int where self in 0..=1,
+    }
+    init { disk: 0, mem: 0 }
+    invariant AlwaysWarm { disk == 1 implies mem == 1 }
+    action write() {
+      require disk == 0
+      step { disk = 1  mem = 1 }
+    }
+    verify { crashes true }
+  }
+}
+"#,
+    );
+    let out = r.meta(&["verify", "cache_bug.meta"]);
+    assert_eq!(out.code(), 2, "{}", out.all());
+    assert!(out.all().contains("E0534"), "{}", out.all());
+    assert!(out.all().contains("node crashes"), "{}", out.all());
+}
+
+#[test]
+fn markov_chain_verifies_and_catches_sla_violation() {
+    let r = Repo::new();
+    r.write("sla.meta", &example_in("performance", "payment_sla.meta"));
+    let ok = r.meta(&["verify", "sla.meta"]);
+    assert_eq!(ok.code(), 0, "{}", ok.all());
+    assert!(ok.stdout().contains("mean 57.04"), "{}", ok.stdout());
+    assert!(
+        ok.stdout().contains("6 quantitative bounds proved"),
+        "{}",
+        ok.stdout()
+    );
+
+    // Tightening SLA above actual 99.2% must fail with E0542.
+    let tighter = example_in("performance", "payment_sla.meta").replace(
+        "expect prob(status == Succeeded) >= 99%",
+        "expect prob(status == Succeeded) >= 0.999",
+    );
+    r.write("sla_fail.meta", &tighter);
+    let bad = r.meta(&["verify", "sla_fail.meta"]);
+    assert_eq!(bad.code(), 2, "{}", bad.all());
+    assert!(bad.all().contains("E0542"), "{}", bad.all());
+    assert!(bad.all().contains("0.9920"), "{}", bad.all());
+}

@@ -60,6 +60,10 @@ impl SemanticModel {
             TypeExpr::Generic { name, args, .. } => match (name.name.as_str(), args.len()) {
                 ("List", 1) => Some(Ty::List(Box::new(self.resolve_type_expr_pure(&args[0])?))),
                 ("Set", 1) => Some(Ty::Set(Box::new(self.resolve_type_expr_pure(&args[0])?))),
+                ("Map", 2) => Some(Ty::Map(
+                    Box::new(self.resolve_type_expr_pure(&args[0])?),
+                    Box::new(self.resolve_type_expr_pure(&args[1])?),
+                )),
                 ("Option", 1) => Some(Ty::Option(Box::new(self.resolve_type_expr_pure(&args[0])?))),
                 _ => None,
             },
@@ -196,8 +200,15 @@ pub(super) const BUILTIN_FNS: &[&str] = &[
     "remove",
     "append",
     "set_at",
+    "map",
+    "put",
+    "get",
+    "get_or",
+    "keys",
+    "values",
     "running",
     "at",
+    "enabled",
 ];
 
 impl Checker {
@@ -341,6 +352,7 @@ impl Checker {
                         EnumDef {
                             name: t.name.name.clone(),
                             variants: vnames,
+                            symmetric: t.symmetric,
                             span: t.span,
                         },
                     );
@@ -495,7 +507,19 @@ impl Checker {
         match (name.name.as_str(), args.len()) {
             ("List", 1) => Ty::List(Box::new(self.resolve_type_expr(&args[0]))),
             ("Set", 1) => Ty::Set(Box::new(self.resolve_type_expr(&args[0]))),
+            ("Map", 2) => Ty::Map(
+                Box::new(self.resolve_type_expr(&args[0])),
+                Box::new(self.resolve_type_expr(&args[1])),
+            ),
             ("Option", 1) => Ty::Option(Box::new(self.resolve_type_expr(&args[0]))),
+            ("Map", _) => {
+                self.diags.push(Diagnostic::error(
+                    "E0244",
+                    "`Map` takes exactly 2 type arguments (`Map<K, V>`)",
+                    span,
+                ));
+                Ty::Unknown
+            }
             ("List" | "Set" | "Option", _) => {
                 self.diags.push(Diagnostic::error(
                     "E0244",
@@ -511,7 +535,7 @@ impl Checker {
                         format!("unknown generic type `{}`", name.name),
                         name.span,
                     )
-                    .help("built-in generic types are `List<T>`, `Set<T>` and `Option<T>`"),
+                    .help("built-in generic types are `List<T>`, `Set<T>`, `Map<K, V>` and `Option<T>`"),
                 );
                 Ty::Unknown
             }
@@ -977,6 +1001,80 @@ impl Checker {
                     &format!("property `{}`", prop.name.name),
                 );
             }
+            self.check_temporal_well_formed(&prop.formula, prop.span);
+            if !prop.assumes.is_empty() {
+                if !prop.formula.is_liveness() {
+                    self.diags.push(Diagnostic::error(
+                        "E0527",
+                        format!(
+                            "`assume` on property `{}` applies only to liveness properties",
+                            prop.name.name
+                        ),
+                        prop.span,
+                    ));
+                }
+                let action_names: BTreeSet<&str> =
+                    mac.actions.iter().map(|a| a.name.name.as_str()).collect();
+                let mut seen_assumed = BTreeSet::new();
+                for ov in &prop.assumes {
+                    if !action_names.contains(ov.action.name.as_str()) {
+                        let mut d = Diagnostic::error(
+                            "E0527",
+                            format!(
+                                "`assume` on property `{}` names unknown action `{}`",
+                                prop.name.name, ov.action.name
+                            ),
+                            ov.action.span,
+                        );
+                        if let Some(s) = suggest(&ov.action.name, action_names.iter().copied()) {
+                            d = d.help(format!("did you mean `{s}`?"));
+                        }
+                        self.diags.push(d);
+                    } else if !seen_assumed.insert(ov.action.name.clone()) {
+                        self.diags.push(Diagnostic::error(
+                            "E0527",
+                            format!(
+                                "`assume` on property `{}` names action `{}` more than once",
+                                prop.name.name, ov.action.name
+                            ),
+                            ov.action.span,
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Check quantitative `expect prob(...)` / `expect cost(...)` declarations.
+        let declared_costs: BTreeSet<&str> = mac
+            .actions
+            .iter()
+            .flat_map(|a| a.costs.iter().map(|(c, _, _)| c.name.as_str()))
+            .collect();
+        for ex in &mac.expects {
+            match &ex.metric {
+                QuantMetric::Prob(pred) => {
+                    let ty = self.infer_expr(pred, state_env);
+                    self.expect_ty(&Ty::Bool, &ty, pred.span(), "`expect prob(...)`");
+                }
+                QuantMetric::Cost { counter, .. } => {
+                    if !declared_costs.contains(counter.name.as_str()) {
+                        let mut d = Diagnostic::error(
+                            "E0529",
+                            format!(
+                                "`expect cost({})` references unknown cost counter `{}` in machine `{}`",
+                                counter.name, counter.name, mac.name.name
+                            ),
+                            counter.span,
+                        );
+                        if let Some(s) = suggest(&counter.name, declared_costs.iter().copied()) {
+                            d = d.help(format!("did you mean `{s}`?"));
+                        } else {
+                            d = d.help("declare costs on actions with `action foo() cost latency = 20 { ... }`");
+                        }
+                        self.diags.push(d);
+                    }
+                }
+            }
         }
 
         if mac.actions.is_empty() {
@@ -1109,8 +1207,30 @@ impl Checker {
                         ));
                     }
                 }
+                let mut step_env = act_env.clone();
+                for (cvar, cexpr) in &st.choices {
+                    let cty = self.infer_expr(cexpr, &step_env);
+                    let elem_ty = match cty.base() {
+                        Ty::List(inner) | Ty::Set(inner) => (**inner).clone(),
+                        Ty::Map(k, _) => (**k).clone(),
+                        Ty::Range => Ty::Int,
+                        Ty::Unknown => Ty::Unknown,
+                        other => {
+                            self.diags.push(Diagnostic::error(
+                                "E0233",
+                                format!(
+                                    "`choose` requires a `List`, `Set`, `Map` or `Range`, found `{}`",
+                                    other.display()
+                                ),
+                                cexpr.span(),
+                            ));
+                            Ty::Unknown
+                        }
+                    };
+                    step_env.insert(cvar.name.clone(), elem_ty);
+                }
                 if let Some(aw) = &st.await_ {
-                    let ty = self.infer_expr(aw, &act_env);
+                    let ty = self.infer_expr(aw, &step_env);
                     self.expect_ty(
                         &Ty::Bool,
                         &ty,
@@ -1131,7 +1251,7 @@ impl Checker {
                         .get(&fname.name)
                         .or_else(|| local_tys.get(&fname.name));
                     if let Some(expected_ty) = target {
-                        let got = self.infer_expr(fexpr, &act_env);
+                        let got = self.infer_expr(fexpr, &step_env);
                         self.expect_ty(
                             expected_ty,
                             &got,
@@ -1168,6 +1288,38 @@ impl Checker {
                     ens.span(),
                     &format!("`ensure` postcondition of action `{}`", act.name.name),
                 );
+            }
+        }
+    }
+
+    fn check_temporal_well_formed(&mut self, formula: &Temporal, span: Span) {
+        match formula {
+            Temporal::Atom(_) => {}
+            Temporal::Possibly(inner) => {
+                if inner.has_linear_temporal_op() {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0528",
+                            "`possibly` cannot contain linear temporal operators (`always`, `eventually`, `until`, `unless`, `leads_to`)",
+                            span,
+                        )
+                        .help("use `possibly p` for reachability of a state predicate `p` (nested `possibly` and boolean connectives are allowed)"),
+                    );
+                } else {
+                    self.check_temporal_well_formed(inner, span);
+                }
+            }
+            Temporal::Not(a) | Temporal::Always(a) | Temporal::Eventually(a) => {
+                self.check_temporal_well_formed(a, span);
+            }
+            Temporal::And(a, b)
+            | Temporal::Or(a, b)
+            | Temporal::Implies(a, b)
+            | Temporal::Until(a, b)
+            | Temporal::Unless(a, b)
+            | Temporal::LeadsTo(a, b) => {
+                self.check_temporal_well_formed(a, span);
+                self.check_temporal_well_formed(b, span);
             }
         }
     }
