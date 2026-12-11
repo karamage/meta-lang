@@ -7,5 +7,5 @@ Install locally:
 ```sh
 cd editors/vscode
 npx @vscode/vsce package
-code --install-extension meta-lang-0.1.0.vsix
+code --install-extension meta-lang-0.1.1.vsix
 ```

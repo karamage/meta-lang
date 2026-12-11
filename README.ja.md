@@ -359,7 +359,7 @@ done
 - uses: actions/checkout@v4
   with:
     fetch-depth: 0
-- uses: karamage/meta-lang@v0.1.0
+- uses: karamage/meta-lang@v0.1.1
   with:
     spec: gate.meta
 ```

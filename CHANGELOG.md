@@ -2,9 +2,9 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.1.1] - 2026-12-11
 
-Concurrency and liveness, after a study of [FizzBee](https://github.com/fizzbee-io/fizzbee).
+Full temporal logic, concurrency, symmetry reduction, Markov chain SLAs, simulation, interactive exploration, and AI agent skills, after a study of [FizzBee](https://github.com/fizzbee-io/fizzbee).
 
 ### Formal models
 
@@ -67,4 +67,5 @@ Initial release.
 - Claude Code integration: `meta hook claude-guard` (PreToolUse) and `meta hook claude-stop` (Stop).
 - A reusable GitHub Action and an install script for prebuilt binaries.
 
+[0.1.1]: https://github.com/karamage/meta-lang/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/karamage/meta-lang/releases/tag/v0.1.0
