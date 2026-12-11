@@ -3,10 +3,30 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>meta-lang 入門</title>
-<meta name="description" content="meta-lang を初めて触る人のためのチュートリアル。最初のゲート、デシジョンテーブル、状態機械、実装との照合、ゲートの保護までを、実際の出力を見ながら順に進めます。">
+<title>meta-lang 入門 — AIエージェントハーネス・AGENTS.md 機械検証＆形式仕様ガイド</title>
+<meta name="description" content="AIコーディングエージェント向け検証ハーネス＆形式仕様言語 meta-lang の入門ガイド。自然言語の AGENTS.md / CLAUDE.md を超える決定論的ハーネスエンジニアリング、決定表・状態機械の形式検証、アーキテクチャ境界・ADR・改ざん防止品質ゲートまで実例で解説します。">
+<meta name="keywords" content="meta-lang, ハーネス, ハーネスエンジニアリング, エージェントハーネス, 検証ハーネス, AGENTS.md, CLAUDE.md, AIコーディングエージェント, Claude Code, Cursor, Codex, Gemini CLI, Agent Skills, 仕様駆動開発, 品質ゲート, 形式検証, モデル検査, ADR">
+<meta property="og:type" content="website">
+<meta property="og:title" content="meta-lang — AGENTS.md を機械検証へ進化させる AI エージェントハーネス＆形式仕様言語">
+<meta property="og:description" content="自然言語の AGENTS.md / CLAUDE.md では防げない逸脱・ドリフト・テスト改ざんを、形式検証＋コンポーネント境界＋ADR＋meta.lock の決定論的ハーネスで解決。">
+<meta property="og:url" content="https://karamage.github.io/meta-lang/ja/">
+<link rel="canonical" href="https://karamage.github.io/meta-lang/ja/">
 <link rel="alternate" hreflang="en" href="https://karamage.github.io/meta-lang/">
 <link rel="alternate" hreflang="ja" href="https://karamage.github.io/meta-lang/ja/">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "meta-lang",
+  "applicationCategory": "DeveloperApplication",
+  "operatingSystem": "macOS, Linux",
+  "inLanguage": "ja",
+  "url": "https://karamage.github.io/meta-lang/ja/",
+  "codeRepository": "https://github.com/karamage/meta-lang",
+  "description": "自然言語の AGENTS.md / CLAUDE.md を機械検証する決定論的 AI コーディングエージェント用ハーネス＆形式仕様言語。ハーネスエンジニアリング・仕様駆動開発・形式モデル検査・ADR・品質ゲートを単一バイナリで実現。",
+  "keywords": "ハーネス, ハーネスエンジニアリング, AGENTS.md, CLAUDE.md, AIコーディングエージェント, 品質ゲート, 形式検証, 仕様駆動開発"
+}
+</script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Noto+Sans+JP:wght@400;500;700&display=swap" rel="stylesheet">
@@ -361,6 +381,11 @@ footer { margin-top: 80px; padding-top: 24px; border-top: 1px solid var(--line);
 <p>テストを書いても、テストそのものが間違っていたら意味がありません。仕様書を書いても、仕様に「この場合どうする」が抜けていたら、実装者はその場で勝手に決めます。AI コーディングエージェントに「テストを通して」と頼むと、実装を直すよりテストを書き換えるほうが楽なら、テストのほうを書き換えることもあります。</p>
 
 <p>meta-lang はこの3つの問題を、1つのファイルと2つのコマンドで扱います。</p>
+
+<div class="note">
+  <span class="note-title"><code>AGENTS.md</code> / <code>CLAUDE.md</code> と組み合わせる「ハーネスエンジニアリング」</span>
+  <p>自然言語で書いた <code>AGENTS.md</code> や <code>CLAUDE.md</code> は、コード変更とともに陳腐化し、ビルドを落とす強制力もありません。短い <code>AGENTS.md</code> から <code>meta map</code>・<code>meta contract &lt;file&gt;</code>・<code>meta check --format agent</code> を案内し、実体のルール強制を <code>gate.meta</code> に任せることで、Claude Code / Cursor / Codex / Gemini CLI 向けの改ざん不能な<strong>検証ハーネス</strong>とローカル Workbench（<code>meta serve</code>）が手に入ります。</p>
+</div>
 
 <figure class="diagram">
   <svg viewBox="0 0 760 230" role="img" aria-label=".meta ファイルを meta verify が検査し、続いて meta check が実装とコードベースを検査して、CI とエージェントに合否を返す流れ">

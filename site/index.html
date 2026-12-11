@@ -3,10 +3,29 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>meta-lang: a beginner's guide</title>
-<meta name="description" content="A hands-on tutorial for newcomers to meta-lang: your first gate, decision tables, state machines, checking an implementation against the spec, and protecting the gate, all with real output.">
+<title>meta-lang: Deterministic Agent Harness, AGENTS.md Upgrade &amp; Formal Verification Guide</title>
+<meta name="description" content="Hands-on guide to meta-lang — a deterministic AI coding agent harness and machine-checked companion to AGENTS.md and CLAUDE.md. Formally verify decision tables and state machines, enforce architecture boundaries and ADRs, and build tamper-proof quality gates for Claude Code, Cursor, Codex, and Gemini CLI.">
+<meta name="keywords" content="meta-lang, agent harness, harness engineering, AGENTS.md, CLAUDE.md, AI coding agents, Claude Code, Cursor, Codex, Gemini CLI, Agent Skills, spec-driven development, quality gate, formal verification, model checking, ADR, architecture boundaries">
+<meta property="og:type" content="website">
+<meta property="og:title" content="meta-lang — Deterministic Agent Harness &amp; Formal Verification Language">
+<meta property="og:description" content="Turn prose AGENTS.md / CLAUDE.md rules into a machine-checked verification harness with formal model checking, source-bound ADRs, signature locks, and tamper-proof Quality Gates.">
+<meta property="og:url" content="https://karamage.github.io/meta-lang/">
+<link rel="canonical" href="https://karamage.github.io/meta-lang/">
 <link rel="alternate" hreflang="en" href="https://karamage.github.io/meta-lang/">
 <link rel="alternate" hreflang="ja" href="https://karamage.github.io/meta-lang/ja/">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "meta-lang",
+  "applicationCategory": "DeveloperApplication",
+  "operatingSystem": "macOS, Linux",
+  "url": "https://karamage.github.io/meta-lang/",
+  "codeRepository": "https://github.com/karamage/meta-lang",
+  "description": "Deterministic AI coding agent harness and formal specification language — machine-checked upgrade to AGENTS.md and CLAUDE.md with model checking, ADRs, component boundaries, and tamper-proof Quality Gates.",
+  "keywords": "agent harness, harness engineering, AGENTS.md, CLAUDE.md, AI coding agents, formal verification, quality gate, spec-driven development"
+}
+</script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Inter:wght@400;500;700&display=swap" rel="stylesheet">
@@ -361,6 +380,11 @@ footer { margin-top: 80px; padding-top: 24px; border-top: 1px solid var(--line);
 <p>Tests are worthless if the tests themselves are wrong. A written spec that never says what happens in some case leaves the implementer to decide on the spot. And if you ask an AI coding agent to "make the tests pass", it may rewrite the tests whenever that is easier than fixing the code.</p>
 
 <p>meta-lang handles all three problems with one file and two commands.</p>
+
+<div class="note">
+  <span class="note-title">Using meta-lang as a Verification Harness alongside <code>AGENTS.md</code> / <code>CLAUDE.md</code></span>
+  <p>Prose instruction files like <code>AGENTS.md</code> and <code>CLAUDE.md</code> drift over time and cannot fail a build. Pair a short <code>AGENTS.md</code> (pointing your agent to <code>meta map</code>, <code>meta contract &lt;file&gt;</code>, and <code>meta check --format agent</code>) with <code>gate.meta</code> to get a deterministic, tamper-proof <strong>coding agent harness</strong> for Claude Code, Cursor, Codex, and Gemini CLI — complete with a live local Workbench (<code>meta serve</code>).</p>
+</div>
 
 <figure class="diagram">
   <svg viewBox="0 0 760 230" role="img" aria-label="meta verify checks the .meta file, then meta check checks the implementation and codebase, and returns pass or fail to CI and agents">

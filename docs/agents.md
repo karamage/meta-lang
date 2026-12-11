@@ -1,14 +1,26 @@
-# Using meta-lang with coding agents
+# Using meta-lang as a Coding Agent Harness (`AGENTS.md` / `CLAUDE.md`)
 
-meta-lang is built for one loop:
+meta-lang is built for **harness engineering** — turning prose `AGENTS.md` / `CLAUDE.md` rules into one deterministic, tamper-proof loop:
 
 ```text
-agent works ──▶ meta check ──▶ pass ──▶ done
-      ▲              │
-      └── agent report (where, what, how to fix)
+orient (meta map / meta contract) ──▶ agent works ──▶ meta check ──▶ pass ──▶ done
+                                            ▲              │
+                                            └── agent report (where, what, ADR rationale, how to fix)
 ```
 
 Its job is to make that loop **safe to leave running**: the verdict is deterministic, the feedback is precise enough to act on in one turn, and the agent cannot win by moving the goalposts.
+
+## Pairing with `AGENTS.md` / `CLAUDE.md`
+
+Keep your repository's `AGENTS.md` (or `CLAUDE.md`) short and point the coding agent directly to the machine-checked harness:
+
+```markdown
+## Verification Harness (`meta-lang`)
+- Orient with `meta map` before starting a task.
+- Before editing any file, run `meta contract <file>` and obey its forbidden imports, locked signatures, `@meta-label` sections, and governing ADRs (never re-propose rejected alternatives).
+- Run `meta check --format agent` after editing and fix every reported failure in code.
+- Never edit protected files (`gate.meta`, `meta.lock`, or `protect` globs) or run `meta lock` yourself.
+```
 
 ## The agent report
 

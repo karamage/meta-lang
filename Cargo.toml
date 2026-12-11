@@ -3,13 +3,13 @@ name = "meta-lang"
 version = "0.1.1"
 edition = "2021"
 rust-version = "1.88"
-description = "A specification language that compiles to deterministic Quality Gates for AI coding agents."
+description = "Deterministic agent harness & formal specification language — machine-checked upgrade to AGENTS.md/CLAUDE.md with model checking, ADRs, and tamper-proof Quality Gates."
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/karamage/meta-lang"
 documentation = "https://github.com/karamage/meta-lang/blob/main/docs/language.md"
 exclude = ["docs/assets/*", "editors/*", ".github/*"]
-keywords = ["specification", "quality-gate", "ai-agents", "dsl", "ci"]
+keywords = ["agent-harness", "agents-md", "quality-gate", "formal-verification", "ai-agents"]
 categories = ["development-tools", "command-line-utilities", "compilers"]
 
 [[bin]]

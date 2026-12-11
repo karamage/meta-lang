@@ -22,7 +22,8 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>meta-lang Workbench</title>
+<title>meta-lang Workbench — Agent Harness, Architecture Map &amp; Formal Verification</title>
+<meta name="description" content="Interactive Workbench for meta-lang: deterministic AI coding agent harness and machine-checked companion to AGENTS.md/CLAUDE.md with formal verification, component boundaries, ADRs, and edit contracts.">
 <style>
 :root {
   --ground: #ede9e4;

@@ -7,8 +7,8 @@
 </p>
 
 <p align="center">
-  <b>コーディングエージェントは、人間がレビューできる速度を超えてコードを書く。</b><br>
-  <code>meta-lang</code> は単一の静的 Rust バイナリで、まず仕様を<b>形式検証</b>（型・決定表・並行状態機械・完全 LTL・Markov SLA）し、次に<b>コンポーネント境界・設計判断（ADR）・却下済み代替案・シグネチャロック・実装適合テストをコードベースに直接紐づける</b>品質ゲート言語です。
+  <b><code>AGENTS.md</code> / <code>CLAUDE.md</code> を機械検証へ進化させる、決定論的 AI エージェントハーネス＆形式仕様言語。</b><br>
+  コーディングエージェントは人間がレビューできる速度を超えてコードを書く。<code>meta-lang</code> は<b>ハーネスエンジニアリング</b>と<b>仕様駆動開発（Spec-Driven Development）</b>のための単一静的 Rust バイナリです。まず仕様自体を<b>形式検証</b>（型・決定表・並行状態機械・完全 LTL・Markov SLA）し、次に<b>コンポーネント境界・設計判断（ADR）・却下済み代替案・シグネチャロック・実装適合テストをコードベースに直接紐づける</b>ことで、Claude Code / Cursor / Codex / Gemini CLI に改ざん不能な検証ハーネスを提供します。
 </p>
 
 <p align="center">
@@ -20,6 +20,7 @@
 
 <p align="center">
   <a href="#ライブ-workbench">ライブ Workbench</a> ·
+  <a href="#agentsmd--claudemd-を超えるハーネスエンジニアリング">AGENTS.md &amp; ハーネス</a> ·
   <a href="#アーキテクチャと形式証明を-1-ファイルに">アーキテクチャ＋証明</a> ·
   <a href="#1-ファイルで-2-種類のバグを捕まえる">モデル検査＆適合テスト</a> ·
   <a href="#エージェント開発ループ">エージェント運用</a> ·
@@ -61,6 +62,23 @@
     </picture>
   </a>
 </p>
+
+---
+
+## `AGENTS.md` / `CLAUDE.md` を超えるハーネスエンジニアリング
+
+**`AGENTS.md`** や **`CLAUDE.md`**、`.cursorrules` といった自然言語の指示書は導入しやすい一方、それだけでは堅牢な **AI コーディングエージェント用ハーネス（検証ハーネス）** として機能しきれません。
+
+| 自然言語の `AGENTS.md` / `CLAUDE.md` の限界 | `meta-lang` ハーネスによる解決 |
+|---|---|
+| **自然言語はビルドを落とせない**（コンテキストが長くなると無視される） | `meta check` が `gate.meta` を決定論的な CI ＆ `Stop` フックの終了ゲート（`0`/`1`/`2`）として強制。 |
+| **コード変更でドキュメントが静かに陳腐化する** | `meta reconcile` が宣言境界と実インポート・Git 共変更を突合し、`lock symbol` / `@meta-label` が `meta.lock` で実装を固定。 |
+| **肥大化した `AGENTS.md` がトークンを浪費する** | `meta contract <file>` が編集対象ファイルに関係する境界・ロック・ADR だけをピンポイント出力。 |
+| **セッションを跨ぐと却下済みの案をエージェントが再提案する** | `adr` に `rationale` と `reject`（却下済み代替案）を記録し、違反時に再提案禁止を明示。 |
+| **テストを通すためにエージェントがテスト側を改ざんする** | `protect`＋SHA-256 `meta.lock`＋`PreToolUse` ガード（`claude-guard`）で物差し自体を保護。 |
+| **仕様そのものの抜け漏れ・競合に気づけない** | `meta verify` が実装前に決定表・並行競合・デッドロック・LTL 活性・Markov SLA を形式証明。 |
+
+**`AGENTS.md`** には「編集前に `meta contract <file>`、編集後に `meta check --format agent` を実行する」という最小限の導線だけを書き、実際のルール強制と検証は `meta-lang` の**決定論的ハーネス**に任せる構成が最適です。
 
 ---
 

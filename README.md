@@ -7,8 +7,8 @@
 </p>
 
 <p align="center">
-  <b>Coding agents write code faster than humans can review it.</b><br>
-  <code>meta-lang</code> is a single static Rust binary that <b>formally verifies</b> your specification first (types, decision tables, concurrent state machines, full LTL + Markov SLAs) — then <b>binds components, ADRs, rejected alternatives, locked signatures, and conformance tests directly to your codebase</b> so agents stay inside the guardrails.
+  <b>The deterministic Agent Harness &amp; machine-checked upgrade to <code>AGENTS.md</code> / <code>CLAUDE.md</code>.</b><br>
+  Coding agents write code faster than humans can review it. <code>meta-lang</code> is a single static Rust binary for <b>harness engineering</b> and <b>spec-driven development</b>: it <b>formally verifies</b> your specification first (types, decision tables, concurrent state machines, full LTL + Markov SLAs) — then <b>binds components, ADRs, rejected alternatives, locked signatures, and conformance tests directly to your codebase</b> so Claude Code, Cursor, Codex, and Gemini CLI stay inside tamper-proof guardrails.
 </p>
 
 <p align="center">
@@ -20,6 +20,7 @@
 
 <p align="center">
   <a href="#live-workbenches">Live Workbenches</a> ·
+  <a href="#beyond-agentsmd--harness-engineering">Beyond AGENTS.md (Harness)</a> ·
   <a href="#architecture--formal-proof-one-file">Architecture + Proof</a> ·
   <a href="#two-bugs-one-file">Model Checking &amp; Conformance</a> ·
   <a href="#agentic-engineering-loop">Agent Loop</a> ·
@@ -61,6 +62,23 @@
     </picture>
   </a>
 </p>
+
+---
+
+## Beyond `AGENTS.md` & `CLAUDE.md`: Deterministic Harness Engineering
+
+Prose instruction files like **`AGENTS.md`**, **`CLAUDE.md`**, and `.cursorrules` are a great starting point, but prose alone fails as a **coding agent harness**:
+
+| Failure mode of prose `AGENTS.md` / `CLAUDE.md` | How the `meta-lang` Verification Harness fixes it |
+|---|---|
+| **Prose cannot fail a build** — agents ignore rules under long context | `meta check` compiles `gate.meta` into a deterministic CI & `Stop`-hook exit gate (`0` / `1` / `2`). |
+| **Docs drift silently** as code changes | `meta reconcile` diffs declared `component` boundaries against live imports & Git co-change; `lock symbol` / `@meta-label` pin code to `meta.lock`. |
+| **Verbose context bloat** — dumping a huge `AGENTS.md` wastes tokens | `meta contract <file>` projects only the boundaries, locked symbols, and `adr` rules relevant to the file being edited. |
+| **Agents re-propose rejected ideas** across sessions | `adr` records `rationale` and `reject <slug> "..."`; failures explicitly warn *"Do not re-propose already-rejected alternatives."* |
+| **Agents weaken tests** to make CI green | `protect` + SHA-256 `meta.lock` + `PreToolUse` `claude-guard` make the test ruler tamper-proof. |
+| **Spec contradictions go unnoticed** | `meta verify` formally model-checks decision tables, concurrency races, deadlocks, LTL liveness, and Markov SLAs before any code runs. |
+
+Keep a short **`AGENTS.md`** pointing your coding agent to **`meta map`**, **`meta contract <file>`**, and **`meta check --format agent`** — and let `meta-lang` enforce the actual **verification harness** mechanically.
 
 ---
 
