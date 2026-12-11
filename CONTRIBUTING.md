@@ -38,11 +38,13 @@ Layers only depend downwards, in the order listed under `layers` in [`gate.meta`
 
 ```sh
 meta compile examples/escrow/escrow.meta --emit tla > escrow.tla
-printf 'SPECIFICATION Spec\nINVARIANTS TypeOK Conservation\n' > escrow.cfg
+printf 'SPECIFICATION Spec\nINVARIANTS TypeOK Conservation\nPROPERTIES Settles\n' > escrow.cfg
 java -cp tla2tools.jar tlc2.TLC escrow           # expect: No error has been found, 7 distinct states
 
 meta compile examples/escrow/escrow.meta --emit smt2 | z3 -in   # expect: unsat on every line
 ```
+
+The header comment of every exported module lists the `INVARIANTS` and `PROPERTIES` to put in the `.cfg`. When you change liveness or fairness, also check that TLC and `meta verify` disagree in the same way on a broken variant: remove `fair` from `refund` in the spec (`meta verify` reports E0540) and delete `WF_vars(refund)` from the exported module (TLC reports `Temporal property Settles was violated`). `scripts/tlc-crosscheck.py target/release/meta tla2tools.jar` runs 144 fairness and property combinations through both and fails on any disagreement.
 
 ## Adding a check kind
 

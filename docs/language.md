@@ -138,6 +138,8 @@ Quantifiers range over a type, a range (`lo..=hi`, `lo..hi`), a `List` or a `Set
 
 Built-in functions: `abs(x)`, `min(a, b)`, `max(a, b)`, `clamp(x, lo, hi)`, `len(xs)`, `is_empty(xs)`, `sum(xs)`, `contains(xs, x)`, `starts_with(s, p)`, `ends_with(s, p)`, `is_some(o)`, `is_none(o)`, `unwrap_or(o, default)`, `Some(x)`.
 
+Collections are values, so updates return a new collection: `insert(set, x)`, `remove(set_or_list, x)` (a list loses its first `x`), `append(list, x)` and `set_at(list, i, x)`. Inside a machine, `running(action)` and `at(action.step)` count running threads (see [Concurrency](#concurrency-multi-step-actions)).
+
 ## Functions and laws
 
 ```meta
@@ -250,11 +252,16 @@ machine Escrow {
 | `init { f: v, ... }` | The initial state; every field exactly once |
 | `terminal { p }` | States where stopping is fine (excluded from deadlock checking) |
 | `invariant Name { p }` | Must hold in every reachable state |
-| `action a(params) { ... }` | A transition. Parameters may be refined to bound the inputs. |
+| `property Name { ... }` | A temporal property: `always p`, `eventually p`, `always eventually p`, `eventually always p` or `p leads_to q` (see [Liveness and fairness](#liveness-and-fairness)) |
+| `transition Name { p }` | Must hold for every step; bare names are the post-state, `old.f` the pre-state. Steps that change no field are exempt. |
+| `reachable Name { p }` | Some reachable state satisfies `p`. Guards against a model that is safe only because it cannot do anything. |
+| `action a(params) { ... }` | A transition. Parameters may be refined to bound the inputs. Prefix `fair`, `strong fair` or `fault` to state how the scheduler treats it. |
 | `require p` | Guard: the action is enabled only when `p` holds. Bare names are the current state. |
 | `step { f = e ... }` | Simultaneous assignment. Right-hand sides read the current state; unassigned fields keep their value. |
 | `ensure p` | Postcondition. **Bare names are the post-state; `old.f` is the pre-state.** Without `step`, `ensure` alone defines the transition relationally. |
-| `verify { ... }` | Search limits: `depth N` (default 10), `max_states N` (5000), `deadlocks true\|false` (default: on when `terminal` is given), `reachability true\|false` (default on) |
+| `step label { await p  f = e ... }` | Several `step`s make the action non-atomic: it runs as a thread (see [Concurrency](#concurrency-multi-step-actions)). |
+| `var x: T = e` | A thread-local variable of a multi-step action |
+| `verify { ... }` | Search limits: `depth N` (default 10), `max_states N` (5000), `deadlocks true\|false` (default: on when `terminal` is given), `reachability true\|false` (default on), `threads N` (default 2), `crashes true\|false` (default off) |
 
 `meta verify` explores the state space breadth-first from `init`, firing every action with every input from its parameter domain, and checks:
 
@@ -263,11 +270,114 @@ machine Escrow {
 | `init` satisfies the field types and every invariant | E0530, E0531 |
 | No step drives a field outside its type | E0532 |
 | Every `ensure` holds | E0533 |
-| Every invariant holds in every reachable state | E0534 |
-| No reachable non-terminal state is stuck | E0535 |
+| Every invariant and `always` property holds in every reachable state | E0534 |
+| No reachable non-terminal state is stuck, and no running threads wait on each other forever | E0535 |
 | Every action is enabled somewhere | E0536 |
+| Every `transition` rule holds on every step | E0538 |
+| Every liveness `property` holds on every fair infinite behaviour | E0540 |
+| Every `reachable` goal is reached | E0541 |
 
-Because the search is breadth-first, every counterexample is a **shortest** trace from `init`. The result states whether it covered the complete state space (`proved over the full state space`) or stopped at a bound (`checked (bounded: depth 10, sampled action inputs)`). Integer parameters with more than 8 values are sampled at their boundaries; refine them (`amount: Int where self in [100, 2_500]`) to make the search exhaustive.
+Because the search is breadth-first, every safety counterexample is a **shortest** trace from `init`. The result states whether it covered the complete state space (`proved over the full state space`) or stopped at a bound (`checked (bounded: depth 10, sampled action inputs)`). Integer parameters with more than 8 values are sampled at their boundaries; refine them (`amount: Int where self in [100, 2_500]`) to make the search exhaustive.
+
+### Liveness and fairness
+
+Invariants say nothing bad ever happens. Liveness properties say something good eventually does: the money is paid out, the job finishes, the lock is released.
+
+```meta
+property Settles { status == Funded leads_to status in [Released, Refunded] }
+property Completes { eventually job == Done }
+property Progress { always eventually queue_len == 0 }
+property Stable { eventually always leader_elected }
+```
+
+| Form | Holds when every fair infinite behaviour … |
+|---|---|
+| `eventually p` | reaches a state where `p` holds |
+| `always eventually p` | passes through `p`-states again and again, forever |
+| `eventually always p` | reaches a point after which `p` holds forever |
+| `p leads_to q` | follows every `p`-state with a `q`-state (then or later) |
+| `always p` | keeps `p` in every state (the same as an `invariant`) |
+
+A behaviour may *stutter*: nothing obliges the system to take an action, so a property that needs progress fails until you say which actions must eventually happen. That is what fairness is for, and it is the same model as TLA+:
+
+| Prefix | Meaning |
+|---|---|
+| (none) | The scheduler may ignore the action forever. |
+| `fair action` | **Weak fairness**: if the action stays enabled, it eventually happens. |
+| `strong fair action` | **Strong fairness**: if the action is enabled again and again (even with gaps), it eventually happens. |
+| `fault action` | The action may happen, but only finitely often: crashes, dropped messages, timeouts. A behaviour cannot fail forever. |
+
+A violated liveness property is reported as a *lasso*: a trace from `init`, then either a loop that repeats forever or a state the behaviour never leaves. The help line says which action could have broken the loop and why the scheduler did not have to take it:
+
+```text
+error[E0540]: liveness property `HeldUnitsComeBack` of machine `Shop` fails: in this behaviour the trigger holds but the response never follows
+   = note: counterexample (an infinite behaviour: 2 step(s), then nothing happens forever):
+             state 0 (init):    { held: 0, sold: 0, stock: 1 }
+             step  1:           checkout().reserve
+             state 1:           { held: 1, sold: 0, stock: 0 } ‖ checkout() at charge
+             step  2:           checkout() crashes before `charge`
+             state 2 (trigger): { held: 1, sold: 0, stock: 0 }
+             ...then it stays in state 2 forever: no fair action is enabled there
+   = help: `expire` could leave the loop but is not `fair`, so the scheduler may ignore it forever; write `fair action` if the system must eventually take it
+```
+
+Liveness is checked on the explored state graph: fair strongly connected components are found with the Emerson–Lei algorithm, and `fault` actions and crashes are never part of a loop. When the search is bounded, only fully explored states take part, so a reported lasso is always a real behaviour; the verdict then says `checked (bounded: …)` instead of `proved`.
+
+### Concurrency: multi-step actions
+
+An action with one `step` is atomic. An action with several steps is not: each step is a separate transition, so other actions, and other running copies of the same action, interleave between them. This is how check-then-act races, lost updates and deadlocks are found.
+
+```meta
+machine Counter {
+  state {
+    count: Int where self in 0..=3,
+    done: Int where self in 0..=3,
+  }
+  init { count: 0, done: 0 }
+
+  invariant NoLostUpdate {
+    running(increment) == 0 implies count == done
+  }
+
+  action increment() {
+    var tmp: Int = 0
+    require done < 2
+    step read { tmp = count }
+    step write {
+      count = tmp + 1
+      done = done + 1
+    }
+  }
+
+  verify { threads 2 }
+}
+```
+
+```text
+error[E0534]: invariant `NoLostUpdate` violated in machine `Counter` after 4 step(s)
+   = note: counterexample trace (shortest path, 4 transition(s)):
+             state 0 (init):   { count: 0, done: 0 }
+             step  1:          increment().read
+             state 1:          { count: 0, done: 0 } ‖ increment() at write [tmp: 0]
+             step  2:          increment().read
+             state 2:          { count: 0, done: 0 } ‖ 2× increment() at write [tmp: 0]
+             step  3:          increment().write
+             state 3:          { count: 1, done: 1 } ‖ increment() at write [tmp: 0]
+             step  4:          increment().write
+             state 4 (broken): { count: 1, done: 2 }
+```
+
+- **Starting.** The action starts when its `require` holds and fewer than `threads` actions are running. Its first step runs immediately.
+- **Steps.** Each step is an atomic, simultaneous assignment to state fields and `var` locals. Labels (`step read`) name the steps in traces and in `at(...)`.
+- **`await p`.** The step can run only when `p` holds; until then the thread waits. That is how locks and condition variables are modelled: `await not locked` then `locked = true`.
+- **Crashes.** With `verify { crashes true }`, a running thread may stop between any two of its steps, leaving the state as its completed steps left it. A crash is a fault: liveness properties assume crashes stop eventually.
+- **Thread queries.** `running(a)` counts running threads of action `a`; `at(a.label)` counts those about to run step `label`. Use them where an invariant holds only between operations, or to state mutual exclusion: `at(transfer.move) <= 1`.
+- **Deadlock.** If threads are running but none can take a step and no action can start, `meta verify` reports E0535 and names every blocked step and its `await`.
+- **Invariants** are checked in every state, including the states between the steps of a running action. `ensure` is not allowed on a multi-step action; use a `transition` rule or an invariant with `running(...)`.
+
+Running threads are part of the state, and identical threads are interchangeable, so two copies of the same action at the same step with the same locals count as one state.
+
+`bind` tests a multi-step action in its **sequential view**: the implementation receives one call per action, and the model runs all of the action's steps back to back to predict the result. Interleavings are verified in the model, where every one of them can be enumerated.
 
 ## Conformance: `bind`
 
@@ -343,9 +453,12 @@ step 3: the implementation accepted `release()` although `require status == Fund
 | Refinement inhabitation | proved | always (a witness is found) or reported |
 | Decision table completeness, consistency, dead rows | proved | always, for the patterns above |
 | Law | `proved exhaustively` or `holds on N boundary-partitioned instances` | every quantified domain was enumerated |
-| Machine properties | `proved over the full state space` or `checked (bounded: …)` | the search finished below `depth`/`max_states` with every action input enumerated |
+| Machine properties: invariants, `transition` rules, deadlocks, races | `proved over the full state space` or `checked (bounded: …)` | the search finished below `depth`/`max_states` with every action input enumerated |
+| Liveness `property`s under fairness | the same | the same; a reported lasso is always a real behaviour, even when the search is bounded |
 
-For unbounded proofs, `meta compile --emit smt2` restates laws, decision tables and inductive invariant preservation for every action as SMT-LIB 2 for z3 or cvc5, and `--emit tla` produces a TLA+ module (`TypeOK`, `Init`, `Next`, `Spec`, one operator per invariant, and every law as an `ASSUME`) for TLC or Apalache. Both exporters are checked against the real tools: TLC explores the same 7 states for `examples/escrow` that `meta verify` does, and z3 proves every obligation `unsat`. Constructs the exporters do not cover are left out with a comment, never approximated.
+For unbounded proofs, `meta compile --emit smt2` restates laws, decision tables and inductive invariant preservation for every action as SMT-LIB 2 for z3 or cvc5, and `--emit tla` produces a TLA+ module (`TypeOK`, `Init`, `Next`, `Spec` with `WF_vars`/`SF_vars` for fair actions, one operator per invariant and property, `transition` rules as `[][...]_vars`, and every law as an `ASSUME`) for TLC or Apalache. Liveness properties of a machine with `fault` actions are stated for the behaviours in which faults stop (`FaultsStop => ...`). Both exporters are checked against the real tools: TLC explores the same 7 states for `examples/escrow` that `meta verify` does, agrees with its liveness verdicts on 144 combinations of fairness, faults and temporal operators (`scripts/tlc-crosscheck.py`), and z3 proves every obligation `unsat`. Machines with multi-step actions are not exported.
+
+`meta compile --emit dot` draws the explored state graph of every machine (up to 400 states) for Graphviz, with crashes as dashed red edges. Constructs the exporters do not cover are left out with a comment, never approximated.
 
 ## Values and `let`
 
@@ -639,10 +752,18 @@ machine_item= "doc" STRING
             | "state" "{" { IDENT ":" type_expr [ "," ] } "}"
             | "init" "{" { IDENT ":" expr [ "," ] } "}"
             | "terminal" "{" expr "}"
-            | "invariant" IDENT [ STRING ] "{" expr "}"
-            | "action" IDENT params "{" [ "require" expr ] [ "step" "{" { IDENT "=" expr } "}" ] [ "ensure" expr ] "}"
-            | "verify" "{" { ( "depth" | "max_states" ) INT | ( "deadlocks" | "reachability" ) BOOL } "}"
+            | ( "invariant" | "reachable" | "transition" ) IDENT [ STRING ] "{" expr "}"
+            | "property" IDENT [ STRING ] "{" temporal "}"
+            | [ "fair" | "strong" "fair" | "fault" ] "action" IDENT params "{" { action_item } "}"
+            | "verify" "{" { ( "depth" | "max_states" | "threads" ) INT
+                           | ( "deadlocks" | "reachability" | "crashes" ) BOOL } "}"
             | bind ;
+temporal    = "always" expr | "eventually" expr | "always" "eventually" expr
+            | "eventually" "always" expr | expr "leads_to" expr ;
+action_item = "var" IDENT ":" type "=" expr
+            | "require" expr
+            | "step" [ IDENT ] "{" [ "await" expr ] { IDENT "=" expr } "}"
+            | "ensure" expr ;
 bind        = "bind" ( "cli" | "json" ) STRING { run_opt } [ "{" { ( "traces" | "steps" | "seed" ) INT } "}" ] ;
 
 expr        = "if" expr "then" expr "else" expr

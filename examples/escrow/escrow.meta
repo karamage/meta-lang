@@ -43,6 +43,11 @@ spec escrow {
         status in [Funded, Disputed] iff held > 0
       }
 
+      // Funds never stay locked: a dispute can delay the payout, not prevent it.
+      property Settles {
+        status == Funded leads_to status in [Released, Refunded]
+      }
+
       action deposit(amount: Int where self in [100, 2_500]) {
         require status == Open
         step {
@@ -67,7 +72,8 @@ spec escrow {
         ensure status == Released
       }
 
-      action refund() {
+      // `fair`: an escrow agent eventually refunds a stuck deal.
+      fair action refund() {
         require status in [Funded, Disputed]
         step {
           status = Refunded

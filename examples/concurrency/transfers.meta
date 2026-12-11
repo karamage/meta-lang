@@ -1,0 +1,84 @@
+// Two transfers run at once, in opposite directions, and each one locks
+// both accounts before it moves the money.
+//
+//   meta verify examples/concurrency/transfers.meta
+//
+// This version takes the locks in one global order (A, then B), so it
+// verifies. Make each transfer lock its own source account first instead:
+// in `lock_first` replace `A` with `from`, and in `lock_second` replace `B`
+// with `other(from)`:
+//
+//   await not contains(locked, from)          locked = insert(locked, from)
+//   await not contains(locked, other(from))   locked = insert(locked, other(from))
+//
+// and `meta verify` reports the deadlock: A->B holds A and waits for B,
+// B->A holds B and waits for A, and it names both blocked steps.
+
+type Acct = A | B
+type Cents = Int where self in 0..=2
+
+fn other(x: Acct) -> Acct = match x { A => B, B => A }
+
+// Cents moved from A to B (negative: from B to A); never overdraws.
+fn amount(from: Acct, a: Int, b: Int) -> Int = if from == A then min(a, 1) else 0 - min(b, 1)
+
+spec transfers {
+  tier standard
+
+  req TRF-001 "Concurrent transfers never deadlock, never lose money and always finish" {
+    machine Bank {
+      state {
+        a: Cents,
+        b: Cents,
+        locked: Set<Acct>,
+        // Transfers still allowed to start; keeps the model finite.
+        budget: Int where self in 0..=2,
+      }
+
+      init {
+        a: 1,
+        b: 1,
+        locked: {},
+        budget: 2,
+      }
+
+      invariant Conservation {
+        a + b == 2
+      }
+
+      // `at(action.step)` counts the threads about to run that step.
+      invariant OneMoverAtATime {
+        at(transfer.move) <= 1
+      }
+
+      property TransfersFinish {
+        running(transfer) > 0 leads_to running(transfer) == 0
+      }
+
+      fair action transfer(from: Acct) {
+        require budget > 0
+        step lock_first {
+          await not contains(locked, A)
+          locked = insert(locked, A)
+          budget = budget - 1
+        }
+        step lock_second {
+          await not contains(locked, B)
+          locked = insert(locked, B)
+        }
+        step move {
+          a = a - amount(from, a, b)
+          b = b + amount(from, a, b)
+        }
+        step unlock {
+          locked = {}
+        }
+      }
+
+      verify {
+        depth 20
+        threads 2
+      }
+    }
+  }
+}

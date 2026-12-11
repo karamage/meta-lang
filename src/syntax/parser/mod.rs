@@ -58,7 +58,13 @@ const MACHINE_ITEMS: &[&str] = &[
     "init",
     "terminal",
     "invariant",
+    "property",
+    "reachable",
+    "transition",
     "action",
+    "fair",
+    "strong",
+    "fault",
     "verify",
     "bind",
 ];

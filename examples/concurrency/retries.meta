@@ -1,0 +1,75 @@
+// A job that may fail and be retried. Does it always finish?
+//
+//   meta verify examples/concurrency/retries.meta
+//
+// Liveness depends on what the scheduler promises:
+//   - `fair action succeed()`: once the job runs, success stays possible, so
+//     it eventually happens.
+//   - `fault action crash()`: crashes happen, but only finitely often.
+//
+// Turn `crash` into a plain `action` and `Completes` fails: the job can crash
+// and be retried forever. `meta verify` prints that loop, and the hint says
+// that `succeed` is only weakly fair; `strong fair action succeed()` is the
+// other way to rule the loop out.
+
+type Job = Queued | Running | Done
+
+spec retries {
+  tier standard
+
+  req JOB-001 "Every job completes despite crashes" {
+    machine Worker {
+      state {
+        job: Job,
+        attempts: Int where self in 0..=3,
+      }
+
+      init {
+        job: Queued,
+        attempts: 0,
+      }
+
+      terminal {
+        job == Done
+      }
+
+      property Completes {
+        eventually job == Done
+      }
+
+      property StaysDone {
+        eventually always job == Done
+      }
+
+      transition AttemptsNeverReset {
+        attempts >= old.attempts
+      }
+
+      reachable RetriedTwice {
+        attempts == 2 and job == Done
+      }
+
+      fair action start() {
+        require job == Queued
+        step {
+          job = Running
+          attempts = min(attempts + 1, 3)
+        }
+      }
+
+      fair action succeed() {
+        require job == Running
+        step {
+          job = Done
+        }
+      }
+
+      fault action crash() {
+        require job == Running
+        step {
+          job = Queued
+        }
+      }
+    }
+  }
+}

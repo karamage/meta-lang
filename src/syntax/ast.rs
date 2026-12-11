@@ -453,13 +453,122 @@ pub struct InvariantDecl {
     pub span: Span,
 }
 
+/// How the scheduler must treat an action in infinite behaviours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Fairness {
+    /// May be ignored forever (a behaviour may stutter instead).
+    #[default]
+    None,
+    /// `fair action`: weak fairness. If it stays enabled, it eventually happens.
+    Weak,
+    /// `strong fair action`: if it is enabled infinitely often, it eventually happens.
+    Strong,
+    /// `fault action`: may happen, but only finitely often (a crash, a dropped message).
+    Fault,
+}
+
+impl Fairness {
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Fairness::None => "",
+            Fairness::Weak => "fair ",
+            Fairness::Strong => "strong fair ",
+            Fairness::Fault => "fault ",
+        }
+    }
+}
+
+/// `var tmp: Int = 0`: a thread-local variable of a multi-step action.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalDecl {
+    pub name: Ident,
+    pub ty: TypeExpr,
+    pub init: Expr,
+    pub span: Span,
+}
+
+/// One atomic `step [label] { await p  field = e ... }` of an action.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StepBlock {
+    pub label: Option<Ident>,
+    pub await_: Option<Expr>,
+    pub assigns: Vec<(Ident, Expr)>,
+    pub span: Span,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActionDecl {
     pub name: Ident,
+    pub fairness: Fairness,
     pub params: Vec<Param>,
+    pub locals: Vec<LocalDecl>,
     pub require: Option<Expr>,
-    pub step: Option<Vec<(Ident, Expr)>>,
+    /// Zero steps: relational (`ensure` only). One: atomic. More: the action
+    /// runs as a thread and other actions may interleave between its steps.
+    pub steps: Vec<StepBlock>,
     pub ensure: Option<Expr>,
+    pub span: Span,
+}
+
+impl ActionDecl {
+    /// The assignments of an atomic, single-step action.
+    pub fn step(&self) -> Option<&[(Ident, Expr)]> {
+        match self.steps.as_slice() {
+            [only] => Some(&only.assigns),
+            _ => None,
+        }
+    }
+
+    /// Runs as a thread: other actions can interleave between its steps.
+    pub fn is_multi_step(&self) -> bool {
+        self.steps.len() > 1
+    }
+
+    /// `name` or `#n` for the step at `idx`.
+    pub fn step_label(&self, idx: usize) -> String {
+        match self.steps.get(idx).and_then(|s| s.label.as_ref()) {
+            Some(l) => l.name.clone(),
+            None => format!("#{}", idx + 1),
+        }
+    }
+}
+
+/// A temporal formula over states, checked on infinite behaviours.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Temporal {
+    /// `always p`: p holds in every reachable state.
+    Always(Expr),
+    /// `eventually p`: every fair behaviour reaches a p-state.
+    Eventually(Expr),
+    /// `always eventually p`: p holds infinitely often.
+    AlwaysEventually(Expr),
+    /// `eventually always p`: from some point on, p holds forever.
+    EventuallyAlways(Expr),
+    /// `p leads_to q`: whenever p holds, q holds then or later.
+    LeadsTo(Expr, Expr),
+}
+
+impl Temporal {
+    pub fn exprs(&self) -> Vec<&Expr> {
+        match self {
+            Temporal::Always(e)
+            | Temporal::Eventually(e)
+            | Temporal::AlwaysEventually(e)
+            | Temporal::EventuallyAlways(e) => vec![e],
+            Temporal::LeadsTo(a, b) => vec![a, b],
+        }
+    }
+
+    pub fn is_liveness(&self) -> bool {
+        !matches!(self, Temporal::Always(_))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PropertyDecl {
+    pub name: Ident,
+    pub title: Option<StrLit>,
+    pub formula: Temporal,
     pub span: Span,
 }
 
@@ -469,6 +578,10 @@ pub struct VerifyCfg {
     pub max_states: Option<(usize, Span)>,
     pub deadlocks: Option<(bool, Span)>,
     pub reachability: Option<(bool, Span)>,
+    /// Upper bound on concurrently running multi-step actions (default 2).
+    pub threads: Option<(usize, Span)>,
+    /// A running multi-step action may crash between any two of its steps.
+    pub crashes: Option<(bool, Span)>,
     pub span: Span,
 }
 
@@ -481,8 +594,14 @@ pub struct MachineDecl {
     pub init_span: Span,
     pub terminal: Option<Expr>,
     pub invariants: Vec<InvariantDecl>,
+    /// `property Name { <temporal formula> }`
+    pub properties: Vec<PropertyDecl>,
+    /// `reachable Name { p }`: some reachable state satisfies p.
+    pub reachables: Vec<InvariantDecl>,
+    /// `transition Name { p }`: p (with `old.f` for the pre-state) holds on every step.
+    pub transitions: Vec<InvariantDecl>,
     pub actions: Vec<ActionDecl>,
-    pub verify_cfg: Option<VerifyCfg>,
+    pub verify_cfg: Option<Box<VerifyCfg>>,
     pub bind: Option<BindDecl>,
     pub mods: Vec<Modifier>,
     pub span: Span,

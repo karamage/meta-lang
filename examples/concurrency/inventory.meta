@@ -1,0 +1,83 @@
+// One unit left, two shoppers. Can it be sold twice?
+//
+//   meta verify examples/concurrency/inventory.meta    model-checks every interleaving
+//   meta check  examples/concurrency/inventory.meta    holds inventory.py to the model
+//
+// `checkout` is not atomic. It reserves the unit, charges the card (a slow
+// call to a payment provider, during which other checkouts run), and only then
+// commits the sale. With `crashes true` a checkout may also die between any
+// two of its steps.
+//
+// Break it and run `meta verify` again:
+//   1. The classic check-then-act race: make `reserve` only look at the stock
+//      (`await stock > 0`, no assignments) and take the unit in `commit`
+//      (`stock = stock - 1`). Two checkouts both see the last unit, and the
+//      second commit drives `stock` to -1.
+//   2. Remove `fair` from `expire`. A checkout that crashed after `reserve`
+//      keeps the unit forever, and `HeldUnitsComeBack` fails with a lasso.
+
+type Units = Int where self in 0..=2
+
+spec inventory {
+  tier standard
+
+  req INV-001 "The last unit is never sold twice, and a crashed checkout cannot hide it forever" {
+    machine Shop {
+      state {
+        // On the shelf, reserved by a checkout (live or crashed), and sold.
+        stock: Units,
+        held: Units,
+        sold: Units,
+      }
+
+      init {
+        stock: 1,
+        held: 0,
+        sold: 0,
+      }
+
+      invariant Conservation {
+        stock + held + sold == 1
+      }
+
+      property HeldUnitsComeBack {
+        held > 0 leads_to held == 0
+      }
+
+      reachable SoldOut {
+        sold == 1
+      }
+
+      fair action checkout() {
+        require stock > 0
+        step reserve {
+          stock = stock - 1
+          held = held + 1
+        }
+        // The payment provider is called here; nothing in the shop changes.
+        step charge {
+        }
+        step commit {
+          held = held - 1
+          sold = sold + 1
+        }
+      }
+
+      // A janitor returns units that no running checkout holds any more.
+      fair action expire() {
+        require held > running(checkout)
+        step {
+          held = held - 1
+          stock = stock + 1
+        }
+      }
+
+      verify {
+        threads 2
+        crashes true
+      }
+
+      bind json "python3 inventory.py"
+    }
+  }
+}

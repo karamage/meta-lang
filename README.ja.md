@@ -3,6 +3,7 @@
 <p align="center">
   <b>まず仕様を検査し、次にコードを仕様に従わせる仕様記述言語。</b><br>
   ルールを型、デシジョンテーブル、状態機械で書くと、<code>meta verify</code> が数ミリ秒でモデル検査して最短の反例を出します。<br>
+  競合状態、デッドロック、公平性のもとでの活性（liveness）も検査します。<br>
   <code>meta check</code> は同じモデルに対して実装（言語は問いません）を実際に動かして照合し、<br>
   ファイル全体を CI と AI コーディングエージェントのための Quality Gate にします。
 </p>
@@ -82,12 +83,86 @@ meta check  examples/escrow/escrow.meta
 ESCROW_BUG=1 meta check examples/escrow/escrow.meta    # 2つ目のバグを仕込む
 ```
 
+## 競合状態、デッドロック、「いつかは必ず」
+
+業務ルールはコードの行と行のあいだでも壊れます。[`examples/concurrency/inventory.meta`](examples/concurrency/inventory.meta) は在庫最後の1個を売る例です。`checkout` はアトミックではありません。商品を確保し、決済サービスを呼び、そのあとで販売を確定します。これを2人の買い物客が同時に実行します。
+
+```meta
+fair action checkout() {
+  require stock > 0
+  step reserve {
+    await stock > 0         // バグ: いま在庫を見て、取るのはあと
+  }
+  step charge {
+  }
+  step commit {
+    stock = stock - 1
+    sold = sold + 1
+  }
+}
+
+verify { threads 2  crashes true }
+```
+
+`step` の境目ごとに他のアクションが割り込めるので、`meta verify` は2つの checkout のあらゆるインタリーブを探索します。
+
+```text
+error[E0532]: action `checkout` produced `stock = -1`, violating refinement type `Units`
+   = note: counterexample trace (shortest path, 6 transition(s)):
+             state 0 (init):   { held: 0, sold: 0, stock: 1 }
+             step  1:          checkout().reserve
+             state 1:          { held: 0, sold: 0, stock: 1 } ‖ checkout() at charge
+             step  2:          checkout().reserve
+             state 2:          { held: 0, sold: 0, stock: 1 } ‖ 2× checkout() at charge
+             ...
+             step  6:          checkout().commit
+             state 6 (broken): { held: 0, sold: 2, stock: -1 }
+```
+
+修正版は `reserve` で商品を取ります。すると次の問題が出てきます。`crashes true` では、checkout が確保した直後にクラッシュすることがあり、商品は棚から消えたままになります。そこで確保を戻す `expire` アクションを足し、「確保された商品は必ず戻る」を活性プロパティとして書きます。
+
+```meta
+property HeldUnitsComeBack { held > 0 leads_to held == 0 }
+
+fair action expire() {
+  require held > running(checkout)   // 確保されているのに、それを持つ checkout が動いていない
+  step { held = held - 1  stock = stock + 1 }
+}
+```
+
+`expire` から `fair` を外すと、プロパティは無限に続く反例と、その理由付きで失敗します。
+
+```text
+error[E0540]: liveness property `HeldUnitsComeBack` of machine `Shop` fails: in this behaviour the trigger holds but the response never follows
+   = note: counterexample (an infinite behaviour: 2 step(s), then nothing happens forever):
+             state 0 (init):    { held: 0, sold: 0, stock: 1 }
+             step  1:           checkout().reserve
+             state 1:           { held: 1, sold: 0, stock: 0 } ‖ checkout() at charge
+             step  2:           checkout() crashes before `charge`
+             state 2 (trigger): { held: 1, sold: 0, stock: 0 }
+             ...then it stays in state 2 forever: no fair action is enabled there
+   = help: `expire` could leave the loop but is not `fair`, so the scheduler may ignore it forever; write `fair action` if the system must eventually take it
+```
+
+デッドロックでは、互いを待っているステップを名指しします（[`transfers.meta`](examples/concurrency/transfers.meta)）。
+
+```text
+error[E0535]: deadlock in machine `Bank` after 2 step(s): 2 running threads can never continue
+   = note: transfer(from: A) is blocked at `lock_second` on `await not contains(locked, other(from))`
+   = note: transfer(from: B) is blocked at `lock_second` on `await not contains(locked, other(from))`
+   = help: threads that wait for each other deadlock; acquire shared resources in one global order, or release before waiting
+```
+
+同じファイルは [`inventory.py`](examples/concurrency/inventory.py) にも `bind` されています。`meta check` は各アクションを逐次的に実行したときの振る舞いとして実装を検査します。
+
 ## 何を検査するか
 
 **コードを動かす前に、モデルを検査します**（`meta verify`）。
 
 - **デシジョンテーブル**が*網羅的*（どの入力もいずれかの行に当たる）で、*矛盾がなく*（重なる行は同じ結果を返す）、*死んだ行*がなく、*型が正しい*ことを証明します。漏れがあれば `role: Admin, mfa: false` のように、どの行にも当たらない入力そのものを返します。
-- **状態機械**を幅優先で探索し、不変条件、事後条件（`ensure`。`old.x` で遷移前の値を参照）、各ステップ後の篩型、デッドロック、到達しないアクションを検査します。違反はすべて `init` からの最短トレースで報告します。
+- **状態機械**を幅優先で探索し、不変条件、事後条件（`ensure`。`old.x` で遷移前の値を参照）、`transition` ルール、各ステップ後の篩型、デッドロック、到達しないアクション、`reachable` で書いた到達目標を検査します。違反はすべて `init` からの最短トレースで報告します。
+- **並行性**: `step` を複数持つアクションはスレッドとして動き、ステップの合間に他のアクションが割り込みます。`await` でロックや条件待ちを表し、`verify { threads N, crashes true }` でスレッド数の上限とステップ間でのクラッシュを指定します。`running(a)` と `at(a.step)` を使えば、処理中の作業について不変条件を書けます。競合状態、更新の消失、デッドロックはインタリーブされたトレースとして返ります。
+- **活性**: `eventually`、`always eventually`、`eventually always`、`leads_to` を使う `property` を、`fair`、`strong fair`、`fault` アクションのもとで検査します（TLA+ と同じ意味論）。違反は「投げ縄」として報告します。最初のトレースと、そのあと永遠に繰り返すループです。
 - `forall p in Plan, a in Cents: fee(p, a) <= a` のような**法則**を定義域全体で検査します。デシジョンテーブルは関数として呼べます。
 - **篩型**（`Int where self >= 0`）が空でないことを証明します。矛盾した型のせいで他の検査が空振りすることはありません。
 
@@ -111,13 +186,14 @@ ESCROW_BUG=1 meta check examples/escrow/escrow.meta    # 2つ目のバグを仕�
 | | TLA+ / Alloy | プロパティベーステスト | リンター・ゲート用スクリプト | LLM レビュー | **meta-lang** |
 |---|:-:|:-:|:-:|:-:|:-:|
 | 仕様そのもののバグを反例付きで見つける | ✓ | | | | ✓ |
+| 競合状態、デッドロック、公平性のもとでの活性 | ✓ | | | | ✓ |
 | 実装をモデルと照合する | | ✓（モデルは手書き） | | | ✓（モデルから生成） |
 | 同じ入力なら同じ判定 | ✓ | ✓（シード固定時） | ✓ | | ✓ |
 | 検査対象のコードがテストを書き換えられない | | | 自前で作れば | | ✓ `protect` + `meta.lock` |
 | コードベースのルール（import、レイヤー、禁止パターン） | | | ✓ | 場合による | ✓ |
 | エージェントがそのまま動ける出力（`file:line`、ルール、修正方法） | | 一部 | 一部 | ✓ | ✓ |
 
-meta-lang は TLA+ の代わりではありません。時相演算子、活性（liveness）、並行性は扱えず、モデルは有限か上限付きです。対象は、テーブルと逐次的な状態機械で書ける大量の業務ルールで、それをコードのゲートと同じツールで検査します。それ以上が必要なときは、`meta compile --emit tla` と `--emit smt2` でモデルを書き出し、TLC、Apalache、z3、cvc5 に渡せます。
+meta-lang は TLA+ の代わりではありません。モデルは明示的な状態の有限グラフです（上限付きで探索した場合は出力にそう書きます）。並行性は共有状態の上のスレッドで、メッセージチャネルや分散したロールは扱いません。リファインメント写像や上限のない証明もありません。対象は、テーブルと状態機械（並行なものを含む）で書ける大量の業務ルールで、それをコードのゲートと同じツールで検査します。それ以上が必要なときは、`meta compile --emit tla`（公平性と時相プロパティを含む）と `--emit smt2` でモデルを書き出し、TLC、Apalache、z3、cvc5 に渡せます。活性の検査結果は、公平性とプロパティの 144 通りの組み合わせすべてで TLC と一致します（[`scripts/tlc-crosscheck.py`](scripts/tlc-crosscheck.py)）。並行性と公平性のモデルは [FizzBee](https://github.com/fizzbee-io/fizzbee) と TLA+ を参考にしています。
 
 ## インストール
 
@@ -239,6 +315,10 @@ done
 | `law Name { forall x in T: p }` | 成り立つべき性質 |
 | `decision d(a: A, b: B) -> R { \| a \| b \| -> \| r \| ... }` | デシジョンテーブル。網羅性と無矛盾性を証明 |
 | `machine M { state, init, terminal, invariant, action { require, step, ensure } }` | 状態機械。モデル検査の対象 |
+| `property P { a leads_to b }`、`eventually`、`always eventually`、`eventually always` | 活性。公平性のもとで検査 |
+| `fair action`、`strong fair action`、`fault action` | スケジューラが必ず実行すべきもの、有限回しか起きないもの |
+| `action a() { var x: T = e  step s1 { ... }  step s2 { await p ... } }` | 非アトミックなアクション。スレッドとして動き、割り込まれ、クラッシュしうる |
+| `transition R { x >= old.x }`、`reachable G { p }` | 全ステップで成り立つルール、到達できるべき状態 |
 | `bind json "cmd"` / `bind cli "cmd {arg}"` | 実装をテーブルや状態機械と照合 |
 | `include "shared.meta"` | 型、関数、法則の共有 |
 | `spec name { tier ...; base ...; protect ... }` | 1ファイル1ゲート。厳しさ、比較基準、物差し |
@@ -256,7 +336,7 @@ done
 
 - `meta fmt` は仕様を正規の形に整形します（テーブルは揃え、コメントは残します）。
 - `meta lsp` は組み込みの言語サーバーです。入力中の診断（反例付き）、ホバー、ドキュメントシンボル、整形に対応しています。
-- `meta compile --emit` は `markdown`（Mermaid の状態遷移図と真理値表を含む生きたドキュメント）、`tla`、`smt2`、`agent-prompt`、`json`、`plan`、`github-actions` を出力します。
+- `meta compile --emit` は `markdown`（Mermaid の状態遷移図と真理値表を含む生きたドキュメント）、`tla`、`smt2`、`dot`（Graphviz 用の探索済み状態グラフ全体）、`agent-prompt`、`json`、`plan`、`github-actions` を出力します。
 - [editors/vscode](editors/vscode) にシンタックスハイライトがあります。
 
 ## リスクに合わせてゲートを選ぶ

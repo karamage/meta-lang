@@ -4,6 +4,7 @@
 
 pub mod decision;
 pub mod law;
+pub(crate) mod liveness;
 pub mod machine;
 
 use std::time::Instant;
@@ -15,7 +16,9 @@ use crate::sema::check::SemanticModel;
 
 pub use decision::{DecisionVector, VerifiedDecision};
 pub use law::VerifiedLaw;
-pub use machine::{ConformanceTrace, DiagramEdge, TraceStep, VerifiedMachine};
+pub use machine::{
+    ConformanceTrace, DiagramEdge, ReachWitness, StateGraph, TraceStep, VerifiedMachine,
+};
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ProofCertificate {
@@ -281,5 +284,358 @@ spec t {
         let (_, diags) = run_verify(src);
         assert!(diags.iter().any(|d| d.code == "E0505"), "{diags:?}");
         assert!(diags.iter().any(|d| d.code == "E0506"), "{diags:?}");
+    }
+
+    fn codes(diags: &[Diagnostic]) -> Vec<&str> {
+        diags.iter().map(|d| d.code).collect()
+    }
+
+    fn all_text(diags: &[Diagnostic]) -> String {
+        diags
+            .iter()
+            .map(|d| format!("{} {}\n{}", d.code, d.message, d.notes.join("\n")))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    const COUNTER: &str = r#"
+spec c {
+  machine Counter {
+    state { count: Int where self in 0..=3, done: Int where self in 0..=3 }
+    init { count: 0, done: 0 }
+    invariant NoLostUpdate { running(increment) == 0 implies count == done }
+    action increment() {
+      var tmp: Int = 0
+      require done < 2
+      step read { tmp = count }
+      step write {
+        count = tmp + 1
+        done = done + 1
+      }
+    }
+    verify { threads 2 }
+  }
+}
+"#;
+
+    #[test]
+    fn interleaved_steps_expose_a_lost_update() {
+        let (_, diags) = run_verify(COUNTER);
+        let text = all_text(&diags);
+        assert!(codes(&diags).contains(&"E0534"), "{text}");
+        assert!(text.contains("NoLostUpdate"), "{text}");
+        assert!(text.contains("2× increment() at write [tmp: 0]"), "{text}");
+        assert!(text.contains("4 transition(s)"), "{text}");
+    }
+
+    #[test]
+    fn one_thread_or_one_step_removes_the_race() {
+        let (proof, diags) = run_verify(&COUNTER.replace("threads 2", "threads 1"));
+        assert!(diags.is_empty(), "{}", all_text(&diags));
+        let m = &proof.machines[0];
+        assert_eq!(m.threads, Some(1));
+        assert!(m.exhaustive);
+        assert!(m.verdict().contains("(1 thread)"), "{}", m.verdict());
+
+        let atomic = COUNTER
+            .replace(
+                "running(increment) == 0 implies count == done",
+                "count == done",
+            )
+            .replace("      var tmp: Int = 0\n", "")
+            .replace(
+                "      step read { tmp = count }\n      step write {\n        count = tmp + 1",
+                "      step {\n        count = count + 1",
+            );
+        let (proof, diags) = run_verify(&atomic);
+        assert!(diags.is_empty(), "{}", all_text(&diags));
+        assert_eq!(proof.machines[0].threads, None);
+    }
+
+    #[test]
+    fn await_makes_the_section_critical() {
+        let guarded = COUNTER.replace(
+            "step read { tmp = count }",
+            "step read {\n        await at(increment.write) == 0\n        tmp = count\n      }",
+        );
+        let (proof, diags) = run_verify(&guarded);
+        assert!(diags.is_empty(), "{}", all_text(&diags));
+        assert!(proof.machines[0].exhaustive);
+    }
+
+    #[test]
+    fn crashes_between_steps_break_conservation() {
+        let src = r#"
+spec bank {
+  machine Transfer {
+    state { alice: Int where self in 0..=100, bob: Int where self in 0..=100 }
+    init { alice: 100, bob: 0 }
+    invariant Conservation { running(transfer) == 0 implies alice + bob == 100 }
+    action transfer(amount: Int where self in [30, 50]) {
+      require alice >= amount
+      step debit { alice = alice - amount }
+      step credit { bob = bob + amount }
+    }
+    verify { threads 1  crashes false }
+  }
+}
+"#;
+        let (_, diags) = run_verify(src);
+        assert!(diags.is_empty(), "{}", all_text(&diags));
+        let (_, diags) = run_verify(&src.replace("crashes false", "crashes true"));
+        let text = all_text(&diags);
+        assert!(codes(&diags).contains(&"E0534"), "{text}");
+        assert!(
+            text.contains("transfer(amount: 30) crashes before `credit`"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn threads_waiting_on_each_other_deadlock() {
+        let src = r#"
+type Owner = Nobody | P1 | P2
+spec locks {
+  machine Locks {
+    state { a: Owner, b: Owner }
+    init { a: Nobody, b: Nobody }
+    action p1() {
+      step take_a { await a == Nobody  a = P1 }
+      step take_b { await b == Nobody  b = P1 }
+      step done { a = Nobody  b = Nobody }
+    }
+    action p2() {
+      step take_b { await b == Nobody  b = P2 }
+      step take_a { await a == Nobody  a = P2 }
+      step done { a = Nobody  b = Nobody }
+    }
+  }
+}
+"#;
+        let (_, diags) = run_verify(src);
+        let text = all_text(&diags);
+        assert!(codes(&diags).contains(&"E0535"), "{text}");
+        assert!(
+            text.contains("p1() is blocked at `take_b` on `await b == Nobody`"),
+            "{text}"
+        );
+        assert!(
+            text.contains("p2() is blocked at `take_a` on `await a == Nobody`"),
+            "{text}"
+        );
+
+        // One global lock order fixes it.
+        let ordered = src.replace(
+            "      step take_b { await b == Nobody  b = P2 }\n      step take_a { await a == Nobody  a = P2 }",
+            "      step take_a { await a == Nobody  a = P2 }\n      step take_b { await b == Nobody  b = P2 }",
+        );
+        let (_, diags) = run_verify(&ordered);
+        assert!(diags.is_empty(), "{}", all_text(&diags));
+    }
+
+    const QUEUE: &str = r#"
+type Phase = Idle | Waiting | Served
+spec q {
+  machine Queue {
+    state { phase: Phase }
+    init { phase: Idle }
+    property Answered { phase == Waiting leads_to phase == Served }
+    fair action submit() {
+      require phase == Idle
+      step { phase = Waiting }
+    }
+    SERVE action serve() {
+      require phase == Waiting
+      step { phase = Served }
+    }
+    FAIL action fail() {
+      require phase == Waiting
+      step { phase = Idle }
+    }
+  }
+}
+"#;
+
+    fn queue(serve: &str, fail: &str) -> String {
+        QUEUE
+            .replace("SERVE action", &format!("{serve} action"))
+            .replace("FAIL action", &format!("{fail} action"))
+            .replace("     action", "    action")
+    }
+
+    #[test]
+    fn liveness_needs_fairness() {
+        let (_, diags) = run_verify(&queue("", "fault"));
+        let text = all_text(&diags);
+        assert!(codes(&diags).contains(&"E0540"), "{text}");
+        assert!(text.contains("then nothing happens forever"), "{text}");
+        assert!(text.contains("(trigger)"), "{text}");
+        assert!(
+            diags[0]
+                .help
+                .iter()
+                .any(|h| h.contains("`serve` could leave the loop but is not `fair`")),
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn weak_fairness_is_defeated_by_an_intermittent_guard() {
+        let (_, diags) = run_verify(&queue("fair", ""));
+        let text = all_text(&diags);
+        assert!(codes(&diags).contains(&"E0540"), "{text}");
+        assert!(text.contains("2-step loop forever"), "{text}");
+        assert!(
+            diags[0].help.iter().any(|h| h.contains("only weakly fair")),
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn strong_fairness_or_finite_faults_restore_liveness() {
+        for (serve, fail) in [
+            ("strong fair", ""),
+            ("fair", "fault"),
+            ("strong fair", "fault"),
+        ] {
+            let (proof, diags) = run_verify(&queue(serve, fail));
+            assert!(diags.is_empty(), "{serve}/{fail}: {}", all_text(&diags));
+            assert_eq!(
+                proof.machines[0].liveness_proved,
+                vec!["Answered".to_string()]
+            );
+            assert!(proof.machines[0].verdict().contains("1 liveness property"));
+        }
+    }
+
+    #[test]
+    fn eventually_always_and_always_eventually() {
+        let src = queue("fair", "fault").replace(
+            "property Answered { phase == Waiting leads_to phase == Served }",
+            "property Settles { eventually always phase == Served }\n    property Progress { always eventually phase != Waiting }\n    property Starts { eventually phase == Waiting }",
+        );
+        let (proof, diags) = run_verify(&src);
+        assert!(diags.is_empty(), "{}", all_text(&diags));
+        assert_eq!(proof.machines[0].liveness_proved.len(), 3);
+
+        // A loop that keeps leaving `Served` violates `eventually always`.
+        let flapping = src.replace(
+            "fault action fail() {\n      require phase == Waiting",
+            "fair action fail() {\n      require phase == Served",
+        );
+        let (_, diags) = run_verify(&flapping);
+        let text = all_text(&diags);
+        assert!(text.contains("liveness property `Settles`"), "{text}");
+    }
+
+    #[test]
+    fn reachability_goals_and_transition_rules() {
+        let src = r#"
+spec r {
+  machine M {
+    state { n: Int where self in 0..=3 }
+    init { n: 0 }
+    reachable Three { n == 3 }
+    transition Grows { n > old.n }
+    action inc() {
+      require n < 3
+      step { n = n + 1 }
+    }
+  }
+}
+"#;
+        let (proof, diags) = run_verify(src);
+        assert!(diags.is_empty(), "{}", all_text(&diags));
+        let m = &proof.machines[0];
+        assert_eq!(m.reachable_witnesses[0].steps, 3);
+        assert_eq!(m.transitions_proved, vec!["Grows".to_string()]);
+
+        let (_, diags) = run_verify(&src.replace("n == 3", "n == 4"));
+        assert!(codes(&diags).contains(&"E0541"), "{}", all_text(&diags));
+
+        let (_, diags) = run_verify(
+            &src.replace("action inc() {", "action reset() {\n      require n == 3\n      step { n = 0 }\n    }\n    action inc() {"),
+        );
+        let text = all_text(&diags);
+        assert!(codes(&diags).contains(&"E0538"), "{text}");
+        assert!(text.contains("`Grows` broken by `reset`"), "{text}");
+    }
+
+    #[test]
+    fn rejects_malformed_concurrency() {
+        let bad_ensure = COUNTER.replace(
+            "      step write {",
+            "      ensure count >= 0\n      step write {",
+        );
+        let (_, diags) = run_verify(&bad_ensure);
+        assert!(codes(&diags).contains(&"E0524"), "{}", all_text(&diags));
+
+        let bad_label = COUNTER.replace("running(increment) == 0", "at(increment.wrte) == 0");
+        let (_, diags) = run_verify(&bad_label);
+        let text = all_text(&diags);
+        assert!(codes(&diags).contains(&"E0526"), "{text}");
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.help.iter().any(|h| h.contains("`write`"))),
+            "{diags:?}"
+        );
+
+        let dup = COUNTER.replace(
+            "invariant NoLostUpdate",
+            "property NoLostUpdate { always count >= 0 }\n    invariant NoLostUpdate",
+        );
+        let (_, diags) = run_verify(&dup);
+        assert!(codes(&diags).contains(&"E0525"), "{}", all_text(&diags));
+
+        let one_step_local = r#"
+spec x {
+  machine M {
+    state { n: Int where self in 0..=1 }
+    init { n: 0 }
+    action a() {
+      var t: Int = 0
+      step { n = 1 }
+    }
+  }
+}
+"#;
+        let (_, diags) = run_verify(one_step_local);
+        assert!(codes(&diags).contains(&"E0524"), "{}", all_text(&diags));
+    }
+
+    #[test]
+    fn collection_builtins_model_sets_and_lists() {
+        let src = r#"
+type Node = N1 | N2
+spec s {
+  machine Members {
+    state { members: Set<Node>, log: List<Node> }
+    init { members: {}, log: [] }
+    invariant Bounded { len(members) <= 2 and len(log) >= 0 }
+    action join(n: Node) {
+      require not contains(members, n)
+      step {
+        members = insert(members, n)
+        log = append(log, n)
+      }
+    }
+    action leave(n: Node) {
+      require contains(members, n)
+      step {
+        members = remove(members, n)
+        log = remove(log, n)
+      }
+    }
+    action rename() {
+      require len(log) == 2
+      step { log = set_at(log, 0, N2) }
+    }
+  }
+}
+"#;
+        let (proof, diags) = run_verify(src);
+        assert!(diags.is_empty(), "{}", all_text(&diags));
+        assert!(proof.machines[0].reachable_states > 4);
     }
 }

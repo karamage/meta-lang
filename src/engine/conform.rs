@@ -15,7 +15,7 @@ use crate::sema::eval::sample_type_domain;
 use crate::sema::{satisfies_type, SemanticModel, Ty, Val};
 use crate::style::plural;
 use crate::syntax::pretty;
-use crate::verify::machine::eval_action_expr;
+use crate::verify::machine::{atomic_successor, eval_action_expr};
 use crate::verify::{DecisionVector, TraceStep, VerifiedMachine};
 
 pub(super) fn check_decision_conform(
@@ -513,12 +513,22 @@ fn execute_and_verify_trace(calls: &[RawCall], env: &TraceEnv<'_>) -> Result<(),
                 _ => None,
             });
 
-        // Dynamically evaluate formal `require` on `cur_state` + `call.args`
-        let guard_holds = match &act_decl.require {
-            Some(req_expr) => eval_action_expr(req_expr, &cur_state, &call.args, None, model)
-                .map(|v| matches!(v, Val::Bool(true)))
-                .unwrap_or(false),
-            None => true,
+        // The model's view of this call: actions with steps run them back to
+        // back (the sequential view of a multi-step action); relational
+        // actions are judged by `require` and `ensure` alone.
+        let atomic = (!act_decl.steps.is_empty()).then(|| {
+            atomic_successor(act_decl, &cur_state, &call.args, model)
+                .ok()
+                .flatten()
+        });
+        let guard_holds = match &atomic {
+            Some(next) => next.is_some(),
+            None => match &act_decl.require {
+                Some(req_expr) => eval_action_expr(req_expr, &cur_state, &call.args, None, model)
+                    .map(|v| matches!(v, Val::Bool(true)))
+                    .unwrap_or(false),
+                None => true,
+            },
         };
 
         if !guard_holds {
@@ -666,14 +676,8 @@ fn execute_and_verify_trace(calls: &[RawCall], env: &TraceEnv<'_>) -> Result<(),
         }
 
         // 4. Check deterministic `step { ... }` transition equality
-        if let Some(step_assigns) = &act_decl.step {
-            let mut expected_next = cur_state.clone();
-            for (fname, fexpr) in step_assigns {
-                if let Ok(v) = eval_action_expr(fexpr, &cur_state, &call.args, None, model) {
-                    expected_next.insert(fname.name.clone(), v);
-                }
-            }
-            if next_sut != expected_next {
+        if let Some(Some(expected_next)) = &atomic {
+            if &next_sut != expected_next {
                 let diffs: Vec<String> = expected_next
                     .iter()
                     .filter_map(|(k, want)| {
@@ -685,7 +689,7 @@ fn execute_and_verify_trace(calls: &[RawCall], env: &TraceEnv<'_>) -> Result<(),
                     .collect();
                 rendered.push(format!(
                     "{step_no}. {call_str} -> EXPECTED {}, ACTUAL {}",
-                    fmt_state(&expected_next),
+                    fmt_state(expected_next),
                     fmt_state(&next_sut)
                 ));
                 return Err(TraceFailure {
