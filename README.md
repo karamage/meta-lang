@@ -2,8 +2,8 @@
 
 <p align="center">
   <b>A specification language that checks the spec first, then holds your code to it.</b><br>
-  Write the rules as types, decision tables and state machines. <code>meta verify</code> model-checks them in milliseconds<br>
-  and prints the shortest counterexample. <code>meta check</code> runs the real implementation, in any language, against the same model,<br>
+  Write the rules as types, decision tables and state machines. <code>meta verify</code> model-checks them in milliseconds,<br>
+  including races, deadlocks and liveness under fairness, and prints the shortest counterexample. <code>meta check</code> runs the real implementation, in any language, against the same model,<br>
   and turns the whole file into a Quality Gate for CI and AI coding agents.
 </p>
 
@@ -82,12 +82,86 @@ meta check  examples/escrow/escrow.meta
 ESCROW_BUG=1 meta check examples/escrow/escrow.meta    # plants bug 2
 ```
 
+## Races, deadlocks and "eventually"
+
+Business rules break between the lines of code, too. [`examples/concurrency/inventory.meta`](examples/concurrency/inventory.meta) sells the last unit in stock. `checkout` is not atomic: it reserves the unit, calls the payment provider, and only then commits, and two shoppers run it at once:
+
+```meta
+fair action checkout() {
+  require stock > 0
+  step reserve {
+    await stock > 0         // the bug: look now, take the unit later
+  }
+  step charge {
+  }
+  step commit {
+    stock = stock - 1
+    sold = sold + 1
+  }
+}
+
+verify { threads 2  crashes true }
+```
+
+Every `step` is a point where other actions can run, so `meta verify` explores every interleaving of the two checkouts:
+
+```text
+error[E0532]: action `checkout` produced `stock = -1`, violating refinement type `Units`
+   = note: counterexample trace (shortest path, 6 transition(s)):
+             state 0 (init):   { held: 0, sold: 0, stock: 1 }
+             step  1:          checkout().reserve
+             state 1:          { held: 0, sold: 0, stock: 1 } ‖ checkout() at charge
+             step  2:          checkout().reserve
+             state 2:          { held: 0, sold: 0, stock: 1 } ‖ 2× checkout() at charge
+             ...
+             step  6:          checkout().commit
+             state 6 (broken): { held: 0, sold: 2, stock: -1 }
+```
+
+The fix takes the unit in `reserve`. Then a new question appears: with `crashes true` a checkout can die after reserving, and the unit is gone from the shelf. A janitor action returns it, and a liveness property says it always does:
+
+```meta
+property HeldUnitsComeBack { held > 0 leads_to held == 0 }
+
+fair action expire() {
+  require held > running(checkout)   // held, but by no running checkout
+  step { held = held - 1  stock = stock + 1 }
+}
+```
+
+Drop `fair` from `expire` and the property fails with an infinite counterexample, plus the reason:
+
+```text
+error[E0540]: liveness property `HeldUnitsComeBack` of machine `Shop` fails: in this behaviour the trigger holds but the response never follows
+   = note: counterexample (an infinite behaviour: 2 step(s), then nothing happens forever):
+             state 0 (init):    { held: 0, sold: 0, stock: 1 }
+             step  1:           checkout().reserve
+             state 1:           { held: 1, sold: 0, stock: 0 } ‖ checkout() at charge
+             step  2:           checkout() crashes before `charge`
+             state 2 (trigger): { held: 1, sold: 0, stock: 0 }
+             ...then it stays in state 2 forever: no fair action is enabled there
+   = help: `expire` could leave the loop but is not `fair`, so the scheduler may ignore it forever; write `fair action` if the system must eventually take it
+```
+
+Deadlocks name the steps that wait on each other ([`transfers.meta`](examples/concurrency/transfers.meta)):
+
+```text
+error[E0535]: deadlock in machine `Bank` after 2 step(s): 2 running threads can never continue
+   = note: transfer(from: A) is blocked at `lock_second` on `await not contains(locked, other(from))`
+   = note: transfer(from: B) is blocked at `lock_second` on `await not contains(locked, other(from))`
+   = help: threads that wait for each other deadlock; acquire shared resources in one global order, or release before waiting
+```
+
+The same file still binds to [`inventory.py`](examples/concurrency/inventory.py), and `meta check` tests it in the sequential view of each action.
+
 ## What it checks
 
 **The model, before any code runs** (`meta verify`):
 
 - **Decision tables** are proved *complete* (every input matches a row), *consistent* (overlapping rows agree), free of *dead rows*, and *well-typed*. A gap comes back as the exact missing input: `role: Admin, mfa: false`.
-- **State machines** are explored breadth-first: invariants, postconditions (`ensure`, with `old.x` for the pre-state), refinement types after every step, deadlocks and unreachable actions. Every violation is a shortest trace from `init`.
+- **State machines** are explored breadth-first: invariants, postconditions (`ensure`, with `old.x` for the pre-state), `transition` rules, refinement types after every step, deadlocks, unreachable actions and `reachable` goals. Every violation is a shortest trace from `init`.
+- **Concurrency**: an action with several `step`s runs as a thread, so other actions interleave between its steps. `await` models locks and conditions, `verify { threads N, crashes true }` bounds the threads and lets them crash between steps, and `running(a)` / `at(a.step)` let invariants talk about work in progress. Races, lost updates and deadlocks come back as interleaved traces.
+- **Liveness**: `property` with `eventually`, `always eventually`, `eventually always` and `leads_to`, under `fair`, `strong fair` and `fault` actions (TLA+ semantics). A violation is a lasso: a trace and the loop that repeats forever.
 - **Laws** such as `forall p in Plan, a in Cents: fee(p, a) <= a` are checked over the domain, and decision tables can be called like functions.
 - **Refinement types** (`Int where self >= 0`) are proved inhabited, so a contradictory type cannot make the other checks vacuous.
 
@@ -111,13 +185,14 @@ The output says how strong each result is: `proved over the full state space` wh
 | | TLA+ / Alloy | Property-based tests | Linters and gate scripts | LLM reviewer | **meta-lang** |
 |---|:-:|:-:|:-:|:-:|:-:|
 | Finds bugs in the spec itself, with a counterexample | ✓ | | | | ✓ |
+| Races, deadlocks and liveness under fairness | ✓ | | | | ✓ |
 | Tests the real implementation against the model | | ✓ (model written by hand) | | | ✓ (generated from the model) |
 | Same input, same verdict | ✓ | ✓ (seeded) | ✓ | | ✓ |
 | The code under test cannot rewrite the tests | | | only if you build it | | ✓ `protect` + `meta.lock` |
 | Codebase rules: imports, layers, banned patterns | | | ✓ | sometimes | ✓ |
 | Output an agent can act on (`file:line`, rule, fix) | | partly | partly | ✓ | ✓ |
 
-meta-lang is not a TLA+ replacement. It has no temporal operators, no liveness properties and no concurrency, and its models are finite or bounded. It covers the large class of business rules that fit in tables and sequential state machines, and checks them in the same tool that gates the code. When you need more, `meta compile --emit tla` and `--emit smt2` export the models for TLC, Apalache, z3 or cvc5.
+meta-lang is not a TLA+ replacement. Its models are explicit-state and finite (or bounded, and it says so), concurrency is threads over shared state rather than message channels or distributed roles, and there are no refinement mappings or unbounded proofs. It covers the large class of business rules that fit in tables and state machines, including the concurrent ones, and checks them in the same tool that gates the code. When you need more, `meta compile --emit tla` (fairness and temporal properties included) and `--emit smt2` export the models for TLC, Apalache, z3 or cvc5; the liveness checker agrees with TLC on all 144 fairness and property combinations in [`scripts/tlc-crosscheck.py`](scripts/tlc-crosscheck.py). The concurrency and fairness model borrows from [FizzBee](https://github.com/fizzbee-io/fizzbee) and TLA+.
 
 ## Install
 
@@ -239,6 +314,10 @@ or run `meta check --format github --base origin/main` anywhere (`--format sarif
 | `law Name { forall x in T: p }` | Property that must hold |
 | `decision d(a: A, b: B) -> R { \| a \| b \| -> \| r \| ... }` | Decision table, proved complete and consistent |
 | `machine M { state, init, terminal, invariant, action { require, step, ensure } }` | State machine, model-checked |
+| `property P { a leads_to b }`, `eventually`, `always eventually`, `eventually always` | Liveness, checked under fairness |
+| `fair action`, `strong fair action`, `fault action` | What the scheduler must (or may only finitely often) do |
+| `action a() { var x: T = e  step s1 { ... }  step s2 { await p ... } }` | A non-atomic action: runs as a thread, interleaves, may crash |
+| `transition R { x >= old.x }`, `reachable G { p }` | Rules on every step; states that must be reachable |
 | `bind json "cmd"` / `bind cli "cmd {arg}"` | Hold an implementation to a table or machine |
 | `include "shared.meta"` | Share types, functions and laws |
 | `spec name { tier ...; base ...; protect ... }` | One gate per file; strictness; diff base; the ruler |
@@ -256,7 +335,7 @@ Reference: [docs/language.md](docs/language.md). Diagnostics: [docs/diagnostics.
 
 - `meta fmt` formats specs canonically (tables aligned, comments kept).
 - `meta lsp` is a built-in language server: diagnostics with counterexamples as you type, hover, document symbols, formatting.
-- `meta compile --emit` produces `markdown` (living docs with Mermaid state diagrams and truth tables), `tla`, `smt2`, `agent-prompt`, `json`, `plan` and `github-actions`.
+- `meta compile --emit` produces `markdown` (living docs with Mermaid state diagrams and truth tables), `tla`, `smt2`, `dot` (the full explored state graph for Graphviz), `agent-prompt`, `json`, `plan` and `github-actions`.
 - [editors/vscode](editors/vscode) has syntax highlighting.
 
 ## Match the gate to the stakes

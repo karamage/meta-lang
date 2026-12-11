@@ -89,6 +89,22 @@ impl<'a> Printer<'a> {
         }
     }
 
+    /// Emit, on their own lines, the comments that come before `line`.
+    fn lead_line(&mut self, line: usize) {
+        while self.next < self.comments.len() && self.comments[self.next].line < line {
+            let text = self.comments[self.next].text.clone();
+            self.pad();
+            self.out.push_str(&text);
+            self.out.push('\n');
+            self.next += 1;
+        }
+    }
+
+    fn lead(&mut self, span: Span) {
+        let line = self.line(span.start);
+        self.lead_line(line);
+    }
+
     fn trailing(&mut self, line: usize) {
         while self.next < self.comments.len() && self.comments[self.next].line == line {
             let text = self.comments[self.next].text.clone();
@@ -630,10 +646,15 @@ impl<'a> Printer<'a> {
                 .push_str(&format!("doc {}\n\n", self.raw(doc.span)));
         }
 
+        if let Some(f) = m.state.first() {
+            let line = self.line(f.span.start).saturating_sub(1);
+            self.lead_line(line);
+        }
         self.pad();
         self.out.push_str("state {\n");
         self.indent += 1;
         for f in &m.state {
+            self.lead(f.span);
             self.pad();
             let ty = self.type_expr(&f.ty);
             self.out.push_str(&format!("{}: {ty},\n", f.name.name));
@@ -642,10 +663,12 @@ impl<'a> Printer<'a> {
         self.pad();
         self.out.push_str("}\n\n");
 
+        self.lead(m.init_span);
         self.pad();
         self.out.push_str("init {\n");
         self.indent += 1;
         for (k, v) in &m.init {
+            self.lead(k.span);
             self.pad();
             let e = self.expr(v);
             self.out.push_str(&format!("{}: {e},\n", k.name));
@@ -656,6 +679,8 @@ impl<'a> Printer<'a> {
 
         if let Some(term) = &m.terminal {
             self.out.push('\n');
+            let line = self.line(term.span().start).saturating_sub(1);
+            self.lead_line(line);
             self.pad();
             let e = self.expr(term);
             self.out.push_str("terminal {\n");
@@ -670,6 +695,7 @@ impl<'a> Printer<'a> {
 
         for inv in &m.invariants {
             self.out.push('\n');
+            self.lead(inv.span);
             self.pad();
             self.out.push_str(&format!("invariant {}", inv.name.name));
             if let Some(t) = &inv.title {
@@ -687,23 +713,96 @@ impl<'a> Printer<'a> {
             self.out.push_str("}\n");
         }
 
+        for prop in &m.properties {
+            self.out.push('\n');
+            self.lead(prop.span);
+            self.pad();
+            self.out.push_str(&format!("property {}", prop.name.name));
+            if let Some(t) = &prop.title {
+                self.out.push(' ');
+                self.out.push_str(self.raw(t.span));
+            }
+            self.out.push_str(" {\n");
+            self.indent += 1;
+            self.pad();
+            let body = match &prop.formula {
+                Temporal::Always(e) => format!("always {}", self.expr(e)),
+                Temporal::Eventually(e) => format!("eventually {}", self.expr(e)),
+                Temporal::AlwaysEventually(e) => format!("always eventually {}", self.expr(e)),
+                Temporal::EventuallyAlways(e) => format!("eventually always {}", self.expr(e)),
+                Temporal::LeadsTo(a, b) => {
+                    format!("{} leads_to {}", self.expr(a), self.expr(b))
+                }
+            };
+            self.out.push_str(&body);
+            self.out.push('\n');
+            self.indent -= 1;
+            self.pad();
+            self.out.push_str("}\n");
+        }
+
+        for (kw, preds) in [("transition", &m.transitions), ("reachable", &m.reachables)] {
+            for inv in preds {
+                self.out.push('\n');
+                self.lead(inv.span);
+                self.pad();
+                self.out.push_str(&format!("{kw} {}", inv.name.name));
+                if let Some(t) = &inv.title {
+                    self.out.push(' ');
+                    self.out.push_str(self.raw(t.span));
+                }
+                self.out.push_str(" {\n");
+                self.indent += 1;
+                self.pad();
+                let e = self.expr(&inv.expr);
+                self.out.push_str(&e);
+                self.out.push('\n');
+                self.indent -= 1;
+                self.pad();
+                self.out.push_str("}\n");
+            }
+        }
+
         for act in &m.actions {
             self.out.push('\n');
+            self.lead(act.span);
             self.pad();
             let params = self.params(&act.params);
-            self.out
-                .push_str(&format!("action {}({params}) {{\n", act.name.name));
+            self.out.push_str(&format!(
+                "{}action {}({params}) {{\n",
+                act.fairness.keyword(),
+                act.name.name
+            ));
             self.indent += 1;
+            for l in &act.locals {
+                self.lead(l.span);
+                self.pad();
+                let ty = self.type_expr(&l.ty);
+                let e = self.expr(&l.init);
+                self.out
+                    .push_str(&format!("var {}: {ty} = {e}\n", l.name.name));
+            }
             if let Some(req) = &act.require {
+                self.lead(req.span());
                 self.pad();
                 let e = self.expr(req);
                 self.out.push_str(&format!("require {e}\n"));
             }
-            if let Some(steps) = &act.step {
+            for st in &act.steps {
+                self.lead(st.span);
                 self.pad();
-                self.out.push_str("step {\n");
+                match &st.label {
+                    Some(l) => self.out.push_str(&format!("step {} {{\n", l.name)),
+                    None => self.out.push_str("step {\n"),
+                }
                 self.indent += 1;
-                for (k, v) in steps {
+                if let Some(aw) = &st.await_ {
+                    self.pad();
+                    let e = self.expr(aw);
+                    self.out.push_str(&format!("await {e}\n"));
+                }
+                for (k, v) in &st.assigns {
+                    self.lead(k.span);
                     self.pad();
                     let e = self.expr(v);
                     self.out.push_str(&format!("{} = {e}\n", k.name));
@@ -713,6 +812,7 @@ impl<'a> Printer<'a> {
                 self.out.push_str("}\n");
             }
             if let Some(ens) = &act.ensure {
+                self.lead(ens.span());
                 self.pad();
                 let e = self.expr(ens);
                 self.out.push_str(&format!("ensure {e}\n"));
@@ -724,6 +824,7 @@ impl<'a> Printer<'a> {
 
         if let Some(v) = &m.verify_cfg {
             self.out.push('\n');
+            self.lead(v.span);
             self.pad();
             self.out.push_str("verify {\n");
             self.indent += 1;
@@ -743,6 +844,14 @@ impl<'a> Printer<'a> {
                 self.pad();
                 self.out.push_str(&format!("reachability {b}\n"));
             }
+            if let Some((n, _)) = v.threads {
+                self.pad();
+                self.out.push_str(&format!("threads {n}\n"));
+            }
+            if let Some((b, _)) = v.crashes {
+                self.pad();
+                self.out.push_str(&format!("crashes {b}\n"));
+            }
             self.indent -= 1;
             self.pad();
             self.out.push_str("}\n");
@@ -750,6 +859,7 @@ impl<'a> Printer<'a> {
 
         if let Some(b) = &m.bind {
             self.out.push('\n');
+            self.lead(b.span);
             self.pad();
             self.bind_decl(b);
             self.out.push('\n');
@@ -1251,6 +1361,50 @@ spec demo {
         assert!(
             once.contains("| s                | x          | -> | Bool  |"),
             "{once}"
+        );
+    }
+
+    #[test]
+    fn machines_keep_comments_and_new_syntax() {
+        let input = r#"spec s {
+  machine M {
+    state { n: Int where self in 0..=2 }
+    init { n: 0 }
+    // progress
+    property P { n == 0 leads_to n == 2 }
+    reachable Two { n == 2 }
+    transition Up { n >= old.n }
+    // the worker
+    fair action work() {
+      var t: Int = 0
+      require n < 2
+      step read { t = n }
+      // write back
+      step write { await n == t  n = t + 1 }
+    }
+    strong fair action noop() { require n == 2  step { n = n } }
+    fault action glitch() { require false  step { n = 0 } }
+    verify { threads 2  crashes true }
+  }
+}
+"#;
+        let out = format(input).expect("formats cleanly");
+        for needle in [
+            "    // progress\n    property P {\n      n == 0 leads_to n == 2\n    }",
+            "    transition Up {",
+            "    reachable Two {",
+            "    // the worker\n    fair action work() {\n      var t: Int = 0\n      require n < 2\n      step read {",
+            "      // write back\n      step write {\n        await n == t\n        n = t + 1\n      }",
+            "    strong fair action noop() {",
+            "    fault action glitch() {",
+            "      threads 2\n      crashes true",
+        ] {
+            assert!(out.contains(needle), "missing {needle:?} in:\n{out}");
+        }
+        assert_eq!(
+            format(&out).expect("formats cleanly"),
+            out,
+            "not idempotent"
         );
     }
 }

@@ -116,14 +116,42 @@ impl Tla<'_> {
     fn machine(&self, vm: &VerifiedMachine) -> String {
         let p = &self.prefix;
         let mac = &vm.decl;
+        if let Some(act) = mac.actions.iter().find(|a| a.is_multi_step()) {
+            return format!(
+                "\\* machine {} not translated: action `{}` has several steps (threads), which this exporter does not encode\n",
+                vm.name, act.name.name
+            );
+        }
         let vars: Vec<String> = self.state.iter().map(|f| format!("{p}{f}")).collect();
+        let invariants: Vec<String> = mac
+            .invariants
+            .iter()
+            .map(|i| i.name.name.clone())
+            .chain(
+                mac.properties
+                    .iter()
+                    .filter(|x| !x.formula.is_liveness())
+                    .map(|x| x.name.name.clone()),
+            )
+            .map(|n| format!(" {p}{n}"))
+            .collect();
+        let properties: Vec<String> = mac
+            .properties
+            .iter()
+            .filter(|x| x.formula.is_liveness())
+            .map(|x| x.name.name.clone())
+            .chain(mac.transitions.iter().map(|t| t.name.name.clone()))
+            .map(|n| format!(" {p}{n}"))
+            .collect();
         let mut out = format!(
-            "\\* machine {}\n\\* TLC: SPECIFICATION {p}Spec  INVARIANTS {p}TypeOK{}\nVARIABLES {}\n{p}vars == <<{}>>\n\n",
+            "\\* machine {}\n\\* TLC: SPECIFICATION {p}Spec  INVARIANTS {p}TypeOK{}{}\nVARIABLES {}\n{p}vars == <<{}>>\n\n",
             vm.name,
-            mac.invariants
-                .iter()
-                .map(|i| format!(" {p}{}", i.name.name))
-                .collect::<String>(),
+            invariants.concat(),
+            if properties.is_empty() {
+                String::new()
+            } else {
+                format!("  PROPERTIES{}", properties.concat())
+            },
             vars.join(", "),
             vars.join(", ")
         );
@@ -142,6 +170,8 @@ impl Tla<'_> {
         out.push('\n');
 
         let mut next = Vec::new();
+        // `(fairness, disjunct)` for every translated action, for `Spec`.
+        let mut fair: Vec<(Fairness, String)> = Vec::new();
         for act in &mac.actions {
             let name = format!("{p}{}", act.name.name);
             let params: Vec<&str> = act.params.iter().map(|x| x.name.name.as_str()).collect();
@@ -155,6 +185,7 @@ impl Tla<'_> {
                     out.push_str(&format!("{head} ==\n{body}\n"));
                     if params.is_empty() {
                         next.push(format!("  \\/ {name}"));
+                        fair.push((act.fairness, name.clone()));
                     } else {
                         let binds: Vec<String> = act
                             .params
@@ -166,6 +197,7 @@ impl Tla<'_> {
                             })
                             .collect();
                         next.push(format!("  \\/ \\E {} : {head}", binds.join(", ")));
+                        fair.push((act.fairness, format!("\\E {} : {head}", binds.join(", "))));
                     }
                 }
                 Err(why) => out.push_str(&format!("\\* action {name} not translated: {why}\n\n")),
@@ -181,13 +213,78 @@ impl Tla<'_> {
             }
         }
         out.push_str(&format!("{p}Next ==\n{}\n\n", next.join("\n")));
-        out.push_str(&format!("{p}Spec == {p}Init /\\ [][{p}Next]_{p}vars\n\n"));
+        let mut spec = format!("{p}Init /\\ [][{p}Next]_{p}vars");
+        for (f, a) in &fair {
+            match f {
+                Fairness::Weak => spec.push_str(&format!("\n  /\\ WF_{p}vars({a})")),
+                Fairness::Strong => spec.push_str(&format!("\n  /\\ SF_{p}vars({a})")),
+                _ => {}
+            }
+        }
+        out.push_str(&format!("{p}Spec == {spec}\n\n"));
         for inv in &mac.invariants {
             match self.expr(&inv.expr) {
                 Ok(e) => out.push_str(&format!("{p}{} == {e}\n", inv.name.name)),
                 Err(why) => out.push_str(&format!(
                     "\\* invariant {} not translated: {why}\n",
                     inv.name.name
+                )),
+            }
+        }
+
+        // Faults happen only finitely often: liveness is claimed for the
+        // behaviours in which they eventually stop.
+        let faults: Vec<&String> = fair
+            .iter()
+            .filter(|(f, _)| *f == Fairness::Fault)
+            .map(|(_, a)| a)
+            .collect();
+        let guard = if faults.is_empty() {
+            String::new()
+        } else {
+            let any: Vec<String> = faults.iter().map(|a| format!("({a})")).collect();
+            out.push_str(&format!(
+                "{p}FaultsStop == <>[][~({})]_{p}vars\n",
+                any.join(" \\/ ")
+            ));
+            format!("{p}FaultsStop => ")
+        };
+        for prop in &mac.properties {
+            let body = match &prop.formula {
+                Temporal::Always(e) => self.expr(e),
+                Temporal::Eventually(e) => self.expr(e).map(|e| format!("{guard}<>({e})")),
+                Temporal::AlwaysEventually(e) => self.expr(e).map(|e| format!("{guard}[]<>({e})")),
+                Temporal::EventuallyAlways(e) => self.expr(e).map(|e| format!("{guard}<>[]({e})")),
+                Temporal::LeadsTo(a, b) => self
+                    .expr(a)
+                    .and_then(|a| self.expr(b).map(|b| format!("{guard}(({a}) ~> ({b}))"))),
+            };
+            match body {
+                Ok(b) => out.push_str(&format!("{p}{} == {b}\n", prop.name.name)),
+                Err(why) => out.push_str(&format!(
+                    "\\* property {} not translated: {why}\n",
+                    prop.name.name
+                )),
+            }
+        }
+        for rule in &mac.transitions {
+            match self.post().expr(&rule.expr) {
+                Ok(e) => out.push_str(&format!("{p}{} == [][{e}]_{p}vars\n", rule.name.name)),
+                Err(why) => out.push_str(&format!(
+                    "\\* transition {} not translated: {why}\n",
+                    rule.name.name
+                )),
+            }
+        }
+        for goal in &mac.reachables {
+            match self.expr(&goal.expr) {
+                Ok(e) => out.push_str(&format!(
+                    "\\* reachable {0}: check INVARIANT {p}{0}_Unreached and expect TLC to report a violation (the witness)\n{p}{0}_Unreached == ~({e})\n",
+                    goal.name.name
+                )),
+                Err(why) => out.push_str(&format!(
+                    "\\* reachable {} not translated: {why}\n",
+                    goal.name.name
                 )),
             }
         }
@@ -200,7 +297,10 @@ impl Tla<'_> {
         if let Some(req) = &act.require {
             lines.push(self.expr(req)?);
         }
-        match &act.step {
+        if act.is_multi_step() {
+            return Err("multi-step actions (threads) are not encoded".into());
+        }
+        match act.step() {
             Some(steps) => {
                 let mut assigned = BTreeSet::new();
                 for (f, e) in steps {

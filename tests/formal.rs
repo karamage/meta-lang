@@ -6,8 +6,13 @@ mod common;
 use common::Repo;
 
 fn example(name: &str) -> String {
+    example_in("escrow", name)
+}
+
+fn example_in(dir: &str, name: &str) -> String {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("examples/escrow")
+        .join("examples")
+        .join(dir)
         .join(name);
     std::fs::read_to_string(p).unwrap()
 }
@@ -30,7 +35,9 @@ fn verify_proves_the_escrow_showcase() {
     assert!(s.contains("decision fee"), "{s}");
     assert!(s.contains("complete and disjoint"), "{s}");
     assert!(
-        s.contains("invariant + deadlock freedom proved over the full state space"),
+        s.contains(
+            "1 invariant, 1 liveness property + deadlock freedom proved over the full state space"
+        ),
         "{s}"
     );
     assert!(s.contains("law FeeNeverExceedsAmount"), "{s}");
@@ -441,4 +448,148 @@ fn every_diagnostic_code_is_documented() {
         missing.is_empty(),
         "undocumented in docs/diagnostics.md: {missing:?}"
     );
+}
+
+#[test]
+fn verify_checks_every_interleaving_and_crash_of_the_inventory() {
+    let r = Repo::new();
+    r.write("shop.meta", &example_in("concurrency", "inventory.meta"));
+    let out = r.meta(&["verify", "shop.meta"]);
+    assert_eq!(out.code(), 0, "{}", out.all());
+    let s = out.stdout();
+    assert!(s.contains("(2 threads, crashes)"), "{s}");
+    assert!(
+        s.contains("1 liveness property, no stuck threads proved over the full state space"),
+        "{s}"
+    );
+    assert!(s.contains("1 reachability goal witnessed"), "{s}");
+
+    // The classic check-then-act race.
+    let racy = example_in("concurrency", "inventory.meta")
+        .replace(
+            "        step reserve {\n          stock = stock - 1\n          held = held + 1\n        }",
+            "        step reserve {\n          await stock > 0\n        }",
+        )
+        .replace(
+            "        step commit {\n          held = held - 1",
+            "        step commit {\n          stock = stock - 1",
+        );
+    r.write("shop.meta", &racy);
+    let out = r.meta(&["verify", "shop.meta"]);
+    assert_eq!(out.code(), 2, "{}", out.all());
+    let e = out.stdout();
+    assert!(e.contains("error[E0532]"), "{e}");
+    assert!(e.contains("2× checkout() at commit"), "{e}");
+    assert!(e.contains("{ held: 0, sold: 2, stock: -1 }"), "{e}");
+}
+
+#[test]
+fn verify_prints_a_lasso_when_a_liveness_property_fails() {
+    let r = Repo::new();
+    let spec = example_in("concurrency", "inventory.meta")
+        .replace("      fair action expire()", "      action expire()");
+    r.write("shop.meta", &spec);
+    let out = r.meta(&["verify", "shop.meta"]);
+    assert_eq!(out.code(), 2, "{}", out.all());
+    let e = out.stdout();
+    assert!(e.contains("error[E0540]"), "{e}");
+    assert!(e.contains("HeldUnitsComeBack"), "{e}");
+    assert!(e.contains("checkout() crashes before `charge`"), "{e}");
+    assert!(e.contains("stays in state 2 forever"), "{e}");
+    assert!(
+        e.contains("`expire` could leave the loop but is not `fair`"),
+        "{e}"
+    );
+}
+
+#[test]
+fn verify_names_the_blocked_steps_of_a_deadlock() {
+    let r = Repo::new();
+    let spec = example_in("concurrency", "transfers.meta")
+        .replace(
+            "          await not contains(locked, A)\n          locked = insert(locked, A)",
+            "          await not contains(locked, from)\n          locked = insert(locked, from)",
+        )
+        .replace(
+            "          await not contains(locked, B)\n          locked = insert(locked, B)",
+            "          await not contains(locked, other(from))\n          locked = insert(locked, other(from))",
+        );
+    r.write("bank.meta", &spec);
+    let out = r.meta(&["verify", "bank.meta"]);
+    assert_eq!(out.code(), 2, "{}", out.all());
+    let e = out.stdout();
+    assert!(e.contains("error[E0535]"), "{e}");
+    assert!(e.contains("2 running threads can never continue"), "{e}");
+    assert!(
+        e.contains("transfer(from: A) is blocked at `lock_second`"),
+        "{e}"
+    );
+    assert!(
+        e.contains("transfer(from: B) is blocked at `lock_second`"),
+        "{e}"
+    );
+}
+
+#[test]
+fn conformance_tests_a_multi_step_action_in_its_sequential_view() {
+    let r = Repo::new();
+    r.write("shop.meta", &example_in("concurrency", "inventory.meta"))
+        .write("inventory.py", &example_in("concurrency", "inventory.py"));
+    r.commit();
+    let out = r.meta(&["check", "shop.meta"]);
+    assert_eq!(out.code(), 0, "{}", out.all());
+    let out = r.meta_env(&["check", "shop.meta"], &[("INVENTORY_BUG", "1")]);
+    assert_eq!(out.code(), 1, "{}", out.all());
+    let e = out.stdout();
+    assert!(
+        e.contains("accepted `checkout()` although `require stock > 0` is false"),
+        "{e}"
+    );
+}
+
+#[test]
+fn emit_tla_states_fairness_faults_and_temporal_properties() {
+    let r = Repo::new();
+    r.write("jobs.meta", &example_in("concurrency", "retries.meta"));
+    let out = r.meta(&["compile", "jobs.meta", "--emit", "tla"]);
+    assert_eq!(out.code(), 0, "{}", out.all());
+    let t = out.stdout();
+    assert!(t.contains("/\\ WF_vars(start)"), "{t}");
+    assert!(t.contains("/\\ WF_vars(succeed)"), "{t}");
+    assert!(t.contains("FaultsStop == <>[][~((crash))]_vars"), "{t}");
+    assert!(
+        t.contains("Completes == FaultsStop => <>((job = \"Done\"))"),
+        "{t}"
+    );
+    assert!(
+        t.contains("AttemptsNeverReset == [][(attempts' >= attempts)]_vars"),
+        "{t}"
+    );
+    assert!(
+        t.contains("PROPERTIES Completes StaysDone AttemptsNeverReset"),
+        "{t}"
+    );
+
+    // Machines with multi-step actions are left out, never approximated.
+    r.write("shop.meta", &example_in("concurrency", "inventory.meta"));
+    let out = r.meta(&["compile", "shop.meta", "--emit", "tla"]);
+    assert_eq!(out.code(), 0, "{}", out.all());
+    assert!(
+        out.stdout().contains("machine Shop not translated"),
+        "{}",
+        out.stdout()
+    );
+}
+
+#[test]
+fn emit_dot_draws_the_explored_state_graph() {
+    let r = Repo::new();
+    r.write("shop.meta", &example_in("concurrency", "inventory.meta"));
+    let out = r.meta(&["compile", "shop.meta", "--emit", "dot"]);
+    assert_eq!(out.code(), 0, "{}", out.all());
+    let d = out.stdout();
+    assert!(d.contains("digraph Shop {"), "{d}");
+    assert!(d.contains("start -> s0;"), "{d}");
+    assert!(d.contains("[label=\"checkout().reserve\"]"), "{d}");
+    assert!(d.contains("style=dashed, color=firebrick"), "{d}");
 }

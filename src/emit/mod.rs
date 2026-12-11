@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::*;
 use crate::sema::{SemanticModel, Ty};
-use crate::syntax::ast::{Expr, QuantDomain};
+use crate::syntax::ast::{Expr, QuantDomain, Temporal};
 use crate::syntax::pretty;
 
 mod smt;
@@ -29,17 +29,19 @@ pub enum Emit {
     Markdown,
     Tla,
     Smt2,
+    Dot,
     AgentPrompt,
     GithubActions,
 }
 
 impl Emit {
-    pub const NAMES: [&'static str; 7] = [
+    pub const NAMES: [&'static str; 8] = [
         "plan",
         "json",
         "markdown",
         "tla",
         "smt2",
+        "dot",
         "agent-prompt",
         "github-actions",
     ];
@@ -51,6 +53,7 @@ impl Emit {
             "markdown" | "md" => Emit::Markdown,
             "tla" | "tlaplus" => Emit::Tla,
             "smt2" | "smt" | "smtlib2" => Emit::Smt2,
+            "dot" | "graphviz" => Emit::Dot,
             "agent-prompt" | "prompt" | "agent" => Emit::AgentPrompt,
             "github-actions" | "gha" => Emit::GithubActions,
             _ => return None,
@@ -67,6 +70,7 @@ pub fn emit(gate: &Gate, spec_rel: &str, what: Emit) -> String {
         }
         Emit::Markdown => markdown(gate, spec_rel),
         Emit::Tla => tla::tla(gate, spec_rel),
+        Emit::Dot => dot(gate, spec_rel),
         Emit::Smt2 => smt::smt2(gate, spec_rel),
         Emit::AgentPrompt => agent_prompt(gate, spec_rel),
         Emit::GithubActions => github_actions(gate, spec_rel),
@@ -261,6 +265,27 @@ fn markdown(gate: &Gate, spec_rel: &str) -> String {
                         .join(", ")
                 ));
             }
+            let ticks = |xs: &[String]| {
+                xs.iter()
+                    .map(|i| format!("`{i}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            if !m.liveness_proved.is_empty() {
+                out.push_str(&format!("- **Liveness**: {}\n", ticks(&m.liveness_proved)));
+            }
+            if !m.transitions_proved.is_empty() {
+                out.push_str(&format!(
+                    "- **Transition rules**: {}\n",
+                    ticks(&m.transitions_proved)
+                ));
+            }
+            for w in &m.reachable_witnesses {
+                out.push_str(&format!(
+                    "- **Reachable** `{}`: witnessed in {} step(s)\n",
+                    w.name, w.steps
+                ));
+            }
             out.push('\n');
 
             // Mermaid stateDiagram-v2!
@@ -411,6 +436,22 @@ fn agent_prompt(gate: &Gate, spec_rel: &str) -> String {
                     inv.name.name,
                     pretty::expr(&inv.expr)
                 ));
+            }
+            for prop in &m.decl.properties {
+                let f = match &prop.formula {
+                    Temporal::Always(e) => format!("always {}", pretty::expr(e)),
+                    Temporal::Eventually(e) => format!("eventually {}", pretty::expr(e)),
+                    Temporal::AlwaysEventually(e) => {
+                        format!("always eventually {}", pretty::expr(e))
+                    }
+                    Temporal::EventuallyAlways(e) => {
+                        format!("eventually always {}", pretty::expr(e))
+                    }
+                    Temporal::LeadsTo(a, b) => {
+                        format!("{} leads_to {}", pretty::expr(a), pretty::expr(b))
+                    }
+                };
+                out.push_str(&format!("- Property `{}`: `{f}`\n", prop.name.name));
             }
             for act in &m.decl.actions {
                 let ps = act
@@ -631,4 +672,57 @@ pub(super) fn collect_calls(e: &Expr, out: &mut BTreeSet<String>) {
         }
         Expr::Int(..) | Expr::Bool(..) | Expr::Str(_) | Expr::Var(_) => {}
     }
+}
+
+/// `--emit dot`: the full explored state graph of every machine, for Graphviz.
+fn dot(gate: &Gate, spec_rel: &str) -> String {
+    fn esc(s: &str) -> String {
+        s.replace('\\', "\\\\").replace('"', "\\\"")
+    }
+    let mut out = format!("// Generated from {spec_rel} by meta-lang ({REPO_URL})\n// Render with: dot -Tsvg -o states.svg\n");
+    if gate.proof.machines.is_empty() {
+        out.push_str("// No `machine` declarations in this spec.\ndigraph meta {}\n");
+        return out;
+    }
+    for vm in &gate.proof.machines {
+        let id = sanitize_ident(&vm.name);
+        let Some(g) = &vm.graph else {
+            out.push_str(&format!(
+                "// machine {}: {} states is too many to draw (limit {})\n",
+                vm.name,
+                vm.reachable_states,
+                crate::verify::machine::MAX_DRAWN_STATES
+            ));
+            continue;
+        };
+        out.push_str(&format!(
+            "digraph {id} {{\n  label=\"machine {} · {}\";\n  labelloc=t;\n  fontname=\"Helvetica\";\n  node [shape=box, style=\"rounded\", fontname=\"Helvetica\", fontsize=10];\n  edge [fontname=\"Helvetica\", fontsize=9];\n  start [shape=point, width=0.15];\n  start -> s0;\n",
+            esc(&vm.name),
+            esc(&vm.verdict())
+        ));
+        for (i, label) in g.states.iter().enumerate() {
+            let shape = if g.terminal.contains(&i) {
+                ", peripheries=2"
+            } else {
+                ""
+            };
+            out.push_str(&format!(
+                "  s{i} [label=\"{}\"{shape}];\n",
+                esc(&label.replace(" ‖ ", "\n‖ "))
+            ));
+        }
+        for (from, to, label) in &g.edges {
+            let style = if label.contains(" crashes before ") {
+                ", style=dashed, color=firebrick"
+            } else {
+                ""
+            };
+            out.push_str(&format!(
+                "  s{from} -> s{to} [label=\"{}\"{style}];\n",
+                esc(label)
+            ));
+        }
+        out.push_str("}\n");
+    }
+    out
 }

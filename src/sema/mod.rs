@@ -2,6 +2,7 @@
 //! type checker for `meta-lang` specifications.
 
 pub mod check;
+pub mod domain;
 pub mod eval;
 mod infer;
 pub mod types;

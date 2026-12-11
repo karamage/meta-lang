@@ -40,6 +40,10 @@ spec meta-lang {
       expect stdout contains "QUALITY GATE PASSED"
     run "cargo run --quiet -- check examples/escrow/escrow.meta --format agent" timeout 5m
       expect stdout contains "QUALITY GATE PASSED"
+    run "cargo run --quiet -- check examples/concurrency/inventory.meta --format agent" timeout 5m
+      expect stdout contains "QUALITY GATE PASSED"
+    run "cargo run --quiet -- verify examples/concurrency/transfers.meta" timeout 5m
+    run "cargo run --quiet -- verify examples/concurrency/retries.meta" timeout 5m
   }
 
   req LAYERS "Compiler layers only depend downwards" {

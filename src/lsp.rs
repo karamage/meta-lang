@@ -169,22 +169,43 @@ impl LspState {
 
         for m in &gate.proof.machines {
             if contains_offset(m.decl.span, offset) {
-                let md = format!(
-                    "**`machine {}`** *(formally verified)*\n\n\
+                let list = |xs: &[String]| {
+                    if xs.is_empty() {
+                        "0".to_string()
+                    } else {
+                        format!("**{}** (`{}`)", xs.len(), xs.join("`, `"))
+                    }
+                };
+                let goals: Vec<String> = m
+                    .reachable_witnesses
+                    .iter()
+                    .map(|w| format!("{} in {} steps", w.name, w.steps))
+                    .collect();
+                let mut md = format!(
+                    "**`machine {}`** *(formally verified)*\n\n{}\n\n\
                      - Reachable states: **{}**\n\
                      - Transitions explored: **{}**\n\
-                     - Invariants proved: **{}** (`{}`)\n\
-                     - Actions reachable: **{}** (`{}`)\n\
+                     - Invariants proved: {}\n\
+                     - Liveness properties: {}\n\
+                     - Transition rules: {}\n\
+                     - Actions reachable: {}\n\
                      - Conformance traces synthesized: **{}**",
                     m.name,
+                    m.verdict(),
                     m.reachable_states,
                     m.transitions_explored,
-                    m.invariants_proved.len(),
-                    m.invariants_proved.join("`, `"),
-                    m.actions_reachable.len(),
-                    m.actions_reachable.join("`, `"),
+                    list(&m.invariants_proved),
+                    list(&m.liveness_proved),
+                    list(&m.transitions_proved),
+                    list(&m.actions_reachable),
                     m.traces.len()
                 );
+                if !goals.is_empty() {
+                    md.push_str(&format!(
+                        "\n- Reachability goals witnessed: `{}`",
+                        goals.join("`, `")
+                    ));
+                }
                 return hover_md(&src, m.decl.name.span, md);
             }
         }

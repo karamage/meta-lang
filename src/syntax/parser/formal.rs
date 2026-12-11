@@ -514,6 +514,9 @@ impl Parser<'_> {
         let mut init_span = name.span;
         let mut terminal = None;
         let mut invariants = Vec::new();
+        let mut properties = Vec::new();
+        let mut reachables = Vec::new();
+        let mut transitions = Vec::new();
         let mut actions = Vec::new();
         let mut verify_cfg = None;
         let mut bind = None;
@@ -547,10 +550,20 @@ impl Parser<'_> {
                 self.expect_punct(TokenKind::RBrace)?;
             } else if self.at_kw("invariant") {
                 invariants.push(self.parse_invariant_decl()?);
-            } else if self.at_kw("action") {
+            } else if self.at_kw("reachable") {
+                reachables.push(self.parse_named_pred("reachable")?);
+            } else if self.at_kw("transition") {
+                transitions.push(self.parse_named_pred("transition")?);
+            } else if self.at_kw("property") {
+                properties.push(self.parse_property_decl()?);
+            } else if self.at_kw("action")
+                || self.at_kw("fair")
+                || self.at_kw("fault")
+                || (self.at_kw("strong") && self.nth(1).kind == TokenKind::Ident("fair".into()))
+            {
                 actions.push(self.parse_action_decl()?);
             } else if self.at_kw("verify") {
-                verify_cfg = Some(self.parse_verify_cfg()?);
+                verify_cfg = Some(Box::new(self.parse_verify_cfg()?));
             } else if self.at_kw("bind") {
                 bind = Some(self.parse_bind_decl()?);
             } else {
@@ -584,6 +597,9 @@ impl Parser<'_> {
             init_span,
             terminal,
             invariants,
+            properties,
+            reachables,
+            transitions,
             actions,
             verify_cfg,
             bind,
@@ -622,8 +638,13 @@ impl Parser<'_> {
     }
 
     pub(super) fn parse_invariant_decl(&mut self) -> Option<InvariantDecl> {
-        let start = self.expect_kw("invariant")?;
-        let name = self.parse_ident("an invariant name")?;
+        self.parse_named_pred("invariant")
+    }
+
+    /// `<kw> Name ["title"] { expr }`, shared by `invariant`, `reachable` and `transition`.
+    pub(super) fn parse_named_pred(&mut self, kw: &str) -> Option<InvariantDecl> {
+        let start = self.expect_kw(kw)?;
+        let name = self.parse_ident(&format!("a `{kw}` name"))?;
         let title = if matches!(self.cur().kind, TokenKind::Str(_)) {
             Some(self.parse_str("an invariant title")?)
         } else {
@@ -640,8 +661,76 @@ impl Parser<'_> {
         })
     }
 
+    /// `property Name ["title"] { always eventually p }` and the other temporal forms.
+    pub(super) fn parse_property_decl(&mut self) -> Option<PropertyDecl> {
+        let start = self.expect_kw("property")?;
+        let name = self.parse_ident("a property name")?;
+        let title = if matches!(self.cur().kind, TokenKind::Str(_)) {
+            Some(self.parse_str("a property title")?)
+        } else {
+            None
+        };
+        self.expect_punct(TokenKind::LBrace)?;
+        let formula = if self.eat_kw("always").is_some() {
+            if self.eat_kw("eventually").is_some() {
+                Temporal::AlwaysEventually(self.parse_expr()?)
+            } else {
+                Temporal::Always(self.parse_expr()?)
+            }
+        } else if self.eat_kw("eventually").is_some() {
+            if self.eat_kw("always").is_some() {
+                Temporal::EventuallyAlways(self.parse_expr()?)
+            } else {
+                Temporal::Eventually(self.parse_expr()?)
+            }
+        } else {
+            let lhs = self.parse_expr()?;
+            if self.eat_kw("leads_to").is_some() {
+                Temporal::LeadsTo(lhs, self.parse_expr()?)
+            } else {
+                let tok = self.cur().clone();
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0042",
+                        format!(
+                            "expected a temporal formula in `property {}`, found {}",
+                            name.name,
+                            tok.kind.describe()
+                        ),
+                        tok.span,
+                    )
+                    .help("write `always p`, `eventually p`, `always eventually p`, `eventually always p` or `p leads_to q`; a plain state predicate belongs in an `invariant`"),
+                );
+                return None;
+            }
+        };
+        let end = self.expect_punct(TokenKind::RBrace)?;
+        Some(PropertyDecl {
+            name,
+            title,
+            formula,
+            span: start.to(end),
+        })
+    }
+
     pub(super) fn parse_action_decl(&mut self) -> Option<ActionDecl> {
-        let start = self.expect_kw("action")?;
+        let first = self.cur().span;
+        let fairness = if self.eat_kw("fair").is_some() {
+            Fairness::Weak
+        } else if self.eat_kw("strong").is_some() {
+            self.expect_kw("fair")?;
+            Fairness::Strong
+        } else if self.eat_kw("fault").is_some() {
+            Fairness::Fault
+        } else {
+            Fairness::None
+        };
+        let kw = self.expect_kw("action")?;
+        let start = if fairness == Fairness::None {
+            kw
+        } else {
+            first
+        };
         let name = self.parse_ident("an action name")?;
         let params = if self.cur().kind == TokenKind::LParen {
             self.parse_params()?
@@ -650,7 +739,8 @@ impl Parser<'_> {
         };
         self.expect_punct(TokenKind::LBrace)?;
         let mut require: Option<Expr> = None;
-        let mut step = None;
+        let mut steps: Vec<StepBlock> = Vec::new();
+        let mut locals: Vec<LocalDecl> = Vec::new();
         let mut ensure: Option<Expr> = None;
 
         while !self.at_eof() && self.cur().kind != TokenKind::RBrace {
@@ -670,10 +760,43 @@ impl Parser<'_> {
                     }
                 });
             } else if self.at_kw("step") {
-                self.bump();
+                let kw = self.bump().span;
+                let label = if matches!(self.cur().kind, TokenKind::Ident(_)) {
+                    Some(self.parse_ident("a step label")?)
+                } else {
+                    None
+                };
                 self.expect_punct(TokenKind::LBrace)?;
-                step = Some(self.parse_field_assignments()?);
-                self.expect_punct(TokenKind::RBrace)?;
+                let await_ = if self.at_kw("await")
+                    && !matches!(self.nth(1).kind, TokenKind::Eq | TokenKind::Colon)
+                {
+                    self.bump();
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                let assigns = self.parse_field_assignments()?;
+                let end = self.expect_punct(TokenKind::RBrace)?;
+                steps.push(StepBlock {
+                    label,
+                    await_,
+                    assigns,
+                    span: kw.to(end),
+                });
+            } else if self.at_kw("var") {
+                let kw = self.bump().span;
+                let name = self.parse_ident("a local variable name")?;
+                self.expect_punct(TokenKind::Colon)?;
+                let ty = self.parse_type_expr()?;
+                self.expect_punct(TokenKind::Eq)?;
+                let init = self.parse_expr()?;
+                let span = kw.to(init.span());
+                locals.push(LocalDecl {
+                    name,
+                    ty,
+                    init,
+                    span,
+                });
             } else if self.at_kw("ensure") {
                 self.bump();
                 let e = self.parse_expr()?;
@@ -697,17 +820,19 @@ impl Parser<'_> {
                         format!("unexpected {} in `action` block", tok.kind.describe()),
                         tok.span,
                     )
-                    .help("actions contain `require <expr>`, `step { ... }` and `ensure <expr>`"),
+                    .help("actions contain `var x: T = e`, `require <expr>`, `step [label] { ... }` and `ensure <expr>`"),
                 );
-                self.recover_until_brace_or(&["require", "step", "ensure"]);
+                self.recover_until_brace_or(&["require", "step", "ensure", "var"]);
             }
         }
         let end = self.expect_punct(TokenKind::RBrace)?;
         Some(ActionDecl {
             name,
+            fairness,
             params,
+            locals,
             require,
-            step,
+            steps,
             ensure,
             span: start.to(end),
         })
@@ -720,6 +845,8 @@ impl Parser<'_> {
         let mut max_states = None;
         let mut deadlocks = None;
         let mut reachability = None;
+        let mut threads = None;
+        let mut crashes = None;
 
         while !self.at_eof() && self.cur().kind != TokenKind::RBrace {
             if self.at_kw("depth") {
@@ -738,6 +865,14 @@ impl Parser<'_> {
                 let kw = self.bump().span;
                 let (b, sp) = self.parse_bool_lit()?;
                 reachability = Some((b, kw.to(sp)));
+            } else if self.at_kw("threads") {
+                let kw = self.bump().span;
+                let (n, sp) = self.parse_signed_int("a thread count")?;
+                threads = Some((n.max(1) as usize, kw.to(sp)));
+            } else if self.at_kw("crashes") {
+                let kw = self.bump().span;
+                let (b, sp) = self.parse_bool_lit()?;
+                crashes = Some((b, kw.to(sp)));
             } else {
                 let tok = self.bump();
                 self.diags.push(
@@ -746,7 +881,7 @@ impl Parser<'_> {
                         format!("unexpected {} in `verify` block", tok.kind.describe()),
                         tok.span,
                     )
-                    .help("valid options: `depth N`, `max_states N`, `deadlocks true|false`, `reachability true|false`"),
+                    .help("valid options: `depth N`, `max_states N`, `deadlocks true|false`, `reachability true|false`, `threads N`, `crashes true|false`"),
                 );
             }
             if self.cur().kind == TokenKind::Comma {
@@ -759,6 +894,8 @@ impl Parser<'_> {
             max_states,
             deadlocks,
             reachability,
+            threads,
+            crashes,
             span: start.to(end),
         })
     }

@@ -273,7 +273,10 @@ impl Smt<'_> {
     }
 
     fn preservation(&mut self, mac: &MachineDecl, fields: &[(String, Ty)], act: &ActionDecl) -> Tr {
-        let Some(steps) = &act.step else {
+        if act.is_multi_step() {
+            return Err("multi-step actions (threads) are not encoded".into());
+        }
+        let Some(steps) = act.step() else {
             return Err("relational actions (no `step`) are not encoded".into());
         };
         let mut out = String::new();

@@ -701,6 +701,115 @@ spec order {
   <span class="note-title">「proved」と「checked」の違い</span>
   <p>この例は状態が6つしかないので、すべてを調べ切れました。そのとき出力は <code>proved over the full state space</code> になります。状態が多すぎて探索の上限（既定では深さ10）に達した場合は <code>checked (bounded: depth 10)</code> と表示され、証明ではないことが明記されます。<code>pay(amount: Int where self in [100, 500])</code> のように引数の範囲を絞っておくと、探索を網羅的にしやすくなります。</p>
 </div>
+
+<h3>「いつかは必ず」を書く（活性と公平性）</h3>
+
+<p>不変条件は「悪いことは決して起きない」を表します。「良いことはいつか必ず起きる」は <code>property</code> で書きます。支払われた注文は、いつか発送かキャンセルで終わってほしいはずです。</p>
+
+<div class="code"><div class="label">order.meta（追加）</div><pre data-lang="meta">    property PaidOrdersFinish {
+      status == Paid leads_to status in [Shipped, Cancelled]
+    }</pre></div>
+
+<p><code>p leads_to q</code> は「<code>p</code> が成り立ったら、そのときかその後に必ず <code>q</code> が成り立つ」という意味です。ところが、これはそのままでは通りません。</p>
+
+<div class="code out"><div class="label">meta verify order.meta</div><pre><span class="o-ng">error[E0540]</span>: liveness property `PaidOrdersFinish` of machine `Order` fails: in this behaviour the trigger holds but the response never follows
+   = note: counterexample (an infinite behaviour: 1 step(s), then nothing happens forever):
+             state 0 (init):    { paid: 0, status: Cart }
+             step  1:           pay(amount: 100)
+             <span class="o-ng">state 1 (trigger): { paid: 100, status: Paid }</span>
+             ...then it stays in state 1 forever: no fair action is enabled there
+   = help: `ship`, `cancel` could leave the loop but are not `fair`, so the scheduler may ignore them forever; write `fair action` if the system must eventually take one</pre></div>
+
+<p>支払い済みのまま、誰も何もしない。仕様の上ではこれも起こりうる振る舞いです。<code>ship</code> を実行できる状態がずっと続いても、実行しなければならないとはどこにも書いていないからです。</p>
+
+<p>「実行できる状態が続くなら、いつか必ず実行される」は <code>fair action</code> で表します。これを<strong>公平性</strong>と呼びます。</p>
+
+<div class="code"><div class="label">order.meta（ship を fair にする）</div><pre data-lang="meta">    fair action ship() {
+      require status == Paid
+      step {
+        status = Shipped
+      }
+    }</pre></div>
+
+<div class="code out"><div class="label">meta verify order.meta</div><pre>  <span class="o-ok">✓</span> machine Order  6 states, 7 transitions, 1 invariant, 1 liveness property + deadlock freedom proved over the full state space</pre></div>
+
+<div class="table-wrap"><table>
+  <thead><tr><th>書き方</th><th>意味</th></tr></thead>
+  <tbody>
+    <tr><td><code>eventually p</code></td><td>いつか <code>p</code> になる</td></tr>
+    <tr><td><code>always eventually p</code></td><td><code>p</code> に何度でも戻ってくる</td></tr>
+    <tr><td><code>eventually always p</code></td><td>ある時点から先はずっと <code>p</code></td></tr>
+    <tr><td><code>p leads_to q</code></td><td><code>p</code> になったら、いつか <code>q</code> になる</td></tr>
+    <tr><td><code>fair action</code></td><td>実行できる状態が続くなら、いつか実行される（弱公平性）</td></tr>
+    <tr><td><code>strong fair action</code></td><td>実行できる状態に何度も戻るなら、いつか実行される（強公平性）</td></tr>
+    <tr><td><code>fault action</code></td><td>起きることはあるが、有限回だけ（障害やタイムアウト）</td></tr>
+  </tbody>
+</table></div>
+
+<h3>同時に動く手順を書く（並行性）</h3>
+
+<p><code>step</code> を2つ以上持つアクションは、途中で他の操作に割り込まれます。読んでから書くまでの間に、別の誰かが同じ値を書き換えるかもしれません。次のカウンターを2つのスレッドが同時に増やします。</p>
+
+<div class="code"><div class="label">counter.meta</div><pre data-lang="meta">spec counter {
+  machine Counter {
+    state {
+      count: Int where self in 0..=2,
+      done: Int where self in 0..=2,
+    }
+
+    init {
+      count: 0,
+      done: 0,
+    }
+
+    invariant NoLostUpdate {
+      running(increment) == 0 implies count == done
+    }
+
+    action increment() {
+      var tmp: Int = 0
+      require done < 2
+      step read {
+        tmp = count
+      }
+      step write {
+        count = tmp + 1
+        done = done + 1
+      }
+    }
+
+    verify {
+      threads 2
+    }
+  }
+}</pre></div>
+
+<p><code>var</code> はスレッドごとのローカル変数、<code>running(increment)</code> は実行中の <code>increment</code> の数です。「実行中の処理がなければ、増やした回数と値が一致する」という不変条件を置きました。</p>
+
+<div class="code out"><div class="label">meta verify counter.meta</div><pre><span class="o-ng">error[E0534]</span>: invariant `NoLostUpdate` violated in machine `Counter` after 4 step(s)
+   = note: counterexample trace (shortest path, 4 transition(s)):
+             state 0 (init):   { count: 0, done: 0 }
+             step  1:          increment().read
+             state 1:          { count: 0, done: 0 } ‖ increment() at write [tmp: 0]
+             step  2:          increment().read
+             state 2:          { count: 0, done: 0 } ‖ 2× increment() at write [tmp: 0]
+             step  3:          increment().write
+             state 3:          { count: 1, done: 1 } ‖ increment() at write [tmp: 0]
+             step  4:          increment().write
+             <span class="o-ng">state 4 (broken): { count: 1, done: 2 }</span></pre></div>
+
+<p>2つのスレッドがどちらも <code>count = 0</code> を読み、どちらも <code>1</code> を書きました。2回増やしたのに値は1です。<code>‖</code> の右側が実行中のスレッドで、次に実行するステップとローカル変数が表示されます。</p>
+
+<p><code>await</code> を使うと、条件が成り立つまでステップを待たせられます。誰かが <code>write</code> の直前にいる間は読まないようにすると通ります。</p>
+
+<div class="code"><div class="label">counter.meta（read を修正）</div><pre data-lang="meta">      step read {
+        await at(increment.write) == 0
+        tmp = count
+      }</pre></div>
+
+<div class="code out"><div class="label">meta verify counter.meta</div><pre>  <span class="o-ok">✓</span> machine Counter  5 states, 4 transitions (2 threads), 1 invariant, no stuck threads proved over the full state space</pre></div>
+
+<p><code>verify { crashes true }</code> を足すと、スレッドがステップの間でクラッシュする場合も調べます。互いを待ってどのスレッドも進めなくなればデッドロックとして報告し、待っているステップを名指しします。もっと大きな例は <code>examples/concurrency/</code> にあります。</p>
 </section>
 
 <!-- ============================================================ -->
@@ -869,7 +978,7 @@ done</pre></div>
 <p><code>spec</code> の中に <code>tier prototype</code> / <code>standard</code>（既定）/ <code>critical</code> を書けます。<code>critical</code> にすると、すべての要件に ID と <code>trace</code>（テストがその ID に言及していること）が必要になり、コマンドには <code>timeout</code> が必須、<code>protect</code> と <code>meta.lock</code> も必須になります。認証や決済のように壊れたときの損失が大きいコードには <code>critical</code> を選びます。</p>
 
 <h3>TLA+ の代わりになるか</h3>
-<p>なりません。meta-lang には時相演算子、活性（liveness）、並行性がなく、モデルは有限か上限付きです。業務ルールのうち、表と逐次的な状態機械で書けるものを対象にしています。それ以上が必要なら、<code>meta compile --emit tla</code> や <code>--emit smt2</code> でモデルを書き出して TLC や z3 に渡せます。</p>
+<p>なりません。活性、公平性、スレッドの並行性は扱えますが、モデルは明示的な状態の有限グラフで、メッセージチャネルや分散したロール、上限のない証明はありません。業務ルールのうち、表と状態機械で書けるものを対象にしています。それ以上が必要なら、<code>meta compile --emit tla</code>（公平性と時相プロパティを含む）や <code>--emit smt2</code> でモデルを書き出して TLC や z3 に渡せます。</p>
 </section>
 
 <!-- ============================================================ -->
@@ -881,6 +990,9 @@ done</pre></div>
   <dt>デシジョンテーブル</dt><dd>入力の組み合わせごとに出力を決める表。網羅性と無矛盾性が証明される。</dd>
   <dt>状態機械（machine）</dt><dd>状態と、状態を変える操作の集まり。到達可能な状態がすべて探索される。</dd>
   <dt>不変条件（invariant）</dt><dd>状態機械のどの状態でも成り立つべき条件。</dd>
+  <dt>活性（liveness）</dt><dd>「良いことはいつか必ず起きる」という性質。<code>property</code> で書き、違反は永遠に繰り返すループ付きの反例で示される。</dd>
+  <dt>公平性（fairness）</dt><dd>実行できる操作をスケジューラがいつまでも無視しないという仮定。<code>fair action</code> などで指定する。</dd>
+  <dt>インタリーブ（interleaving）</dt><dd>同時に動く処理のステップが交互に入り混じる順序。複数の <code>step</code> を持つアクションは、あらゆる順序で検査される。</dd>
   <dt>篩型（refinement type）</dt><dd><code>Int where self &gt;= 0</code> のように条件で絞り込んだ型。</dd>
   <dt>反例（counterexample）</dt><dd>性質が成り立たないことを示す具体的な入力や手順。meta-lang は最短のものを出す。</dd>
   <dt>トレース</dt><dd>状態機械に対する操作の列。<code>bind</code> ではモデルから自動生成され、実装に流される。</dd>

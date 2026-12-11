@@ -60,6 +60,7 @@ error[E0534]: invariant `NoCarsOnWalk` violated in machine `Crossing` after 2 st
 | E0039 | Expected an expression |
 | E0040 | Unknown operator after a JSON selector |
 | E0041 | Expected a JSON literal (`true`, `false`, `null`, a number or a string) |
+| E0042 | A `property` body is not a temporal formula (`always p`, `eventually p`, `always eventually p`, `eventually always p` or `p leads_to q`) |
 
 ## Names and values (E01xx, E020x)
 
@@ -171,13 +172,20 @@ These come from `meta verify`, which `meta check` and `meta compile` also run be
 | E0520 | Missing `state` block or duplicate state field |
 | E0521 | `init` misses a field, sets one twice, or names an unknown one |
 | E0522 | No actions, or an action defined twice |
-| E0523 | Action has neither `step` nor `ensure`, or assigns an unknown field |
-| E0530 | `init` violates a field's type, or evaluating a `require` failed |
-| E0531 | An invariant is already false in the initial state |
+| E0523 | Action has neither `step` nor `ensure`, assigns an unknown field, or assigns a field twice in one step |
+| E0524 | Malformed multi-step action: `ensure` on an action with several steps, `var` locals in a single-step action, a duplicate step label, or a parameter or local that shadows a state field |
+| E0525 | Two invariants, properties, `reachable` goals or `transition` rules share a name |
+| E0526 | `running(...)` or `at(...)` outside a machine, or naming an unknown action or step label |
+| E0530 | `init` violates a field's type, or evaluating a `require` or `await` failed |
+| E0531 | An invariant or `always` property is already false in the initial state |
 | E0532 | An action can drive a field outside its type; the label points at the assignment |
 | E0533 | An action can violate its `ensure` |
-| E0534 | An invariant is violated in a reachable state |
-| E0535 | Deadlock: a reachable non-terminal state with no enabled action |
+| E0534 | An invariant or `always` property is violated in a reachable state (including the intermediate states of multi-step actions, and after a crash) |
+| E0535 | Deadlock: a reachable non-terminal state with no enabled action, or running threads that all wait on an `await` that can never become true |
 | E0536 | An action is never enabled within the search bound |
 | W0536 | The same, reported as a warning in `tier prototype` |
 | E0537 | A relational action (`ensure` without `step`) has too many candidate successor states to enumerate |
+| E0538 | A `transition` rule is false for some step; the note gives the trace ending in that step |
+| E0540 | A liveness `property` fails: the note gives an infinite fair behaviour as a lasso (a trace, then a loop that repeats forever, or a state the behaviour never leaves) and the help says which action's fairness would rule it out |
+| E0541 | A `reachable` goal is impossible: no state in the full state space satisfies it |
+| W0541 | A `reachable` goal was not reached within the search bound (or in `tier prototype`) |

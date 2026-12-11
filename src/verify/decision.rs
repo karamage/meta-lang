@@ -35,7 +35,7 @@ pub struct VerifiedDecision {
     pub policy: &'static str,
     pub vectors: Vec<DecisionVector>,
     #[serde(skip)]
-    pub decl: DecisionDecl,
+    pub decl: Box<DecisionDecl>,
 }
 
 impl VerifiedDecision {
@@ -242,7 +242,7 @@ pub fn verify_decision(
             DecisionPolicy::FirstMatch => "first_match",
         },
         vectors,
-        decl: dec.clone(),
+        decl: Box::new(dec.clone()),
     })
 }
 

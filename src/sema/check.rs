@@ -87,6 +87,7 @@ pub fn analyze(file: &File, base_dir: Option<&Path>) -> Analyzed {
     let mut checker = Checker {
         model: SemanticModel::default(),
         diags: Vec::new(),
+        machine_actions: None,
     };
 
     // 1. Expand `include` directives depth-first with cycle detection.
@@ -170,6 +171,9 @@ pub fn analyze(file: &File, base_dir: Option<&Path>) -> Analyzed {
 pub(super) struct Checker {
     pub(super) model: SemanticModel,
     pub(super) diags: Vec<Diagnostic>,
+    /// Inside a `machine`: each action with its step labels, so `running(a)`
+    /// and `at(a.label)` can be resolved. `None` outside machines.
+    pub(super) machine_actions: Option<BTreeMap<String, (bool, Vec<String>)>>,
 }
 
 const BUILTIN_TYPES: &[&str] = &["Int", "Bool", "Str", "List", "Set", "Option"];
@@ -188,6 +192,12 @@ pub(super) const BUILTIN_FNS: &[&str] = &[
     "is_some",
     "is_none",
     "unwrap_or",
+    "insert",
+    "remove",
+    "append",
+    "set_at",
+    "running",
+    "at",
 ];
 
 impl Checker {
@@ -878,19 +888,95 @@ impl Checker {
         // State fields are directly in scope.
         let state_env = state_fields.clone();
 
+        self.machine_actions = Some(
+            mac.actions
+                .iter()
+                .map(|a| {
+                    let labels = a
+                        .steps
+                        .iter()
+                        .filter_map(|st| st.label.as_ref().map(|l| l.name.clone()))
+                        .collect();
+                    (a.name.name.clone(), (a.is_multi_step(), labels))
+                })
+                .collect(),
+        );
+        self.check_machine_body(mac, &state_fields, &state_env, &state_record_ty);
+        self.machine_actions = None;
+    }
+
+    fn check_machine_body(
+        &mut self,
+        mac: &MachineDecl,
+        state_fields: &BTreeMap<String, Ty>,
+        state_env: &BTreeMap<String, Ty>,
+        state_record_ty: &Ty,
+    ) {
         if let Some(term) = &mac.terminal {
-            let ty = self.infer_expr(term, &state_env);
+            let ty = self.infer_expr(term, state_env);
             self.expect_ty(&Ty::Bool, &ty, term.span(), "`terminal` predicate");
         }
 
+        // Invariants, properties, reachability goals and transition rules share one namespace.
+        let mut seen_props: BTreeMap<String, &'static str> = BTreeMap::new();
+        let mut claim_name = |checker: &mut Self, name: &Ident, kind: &'static str| {
+            if let Some(prev) = seen_props.insert(name.name.clone(), kind) {
+                checker.diags.push(Diagnostic::error(
+                    "E0525",
+                    format!(
+                        "`{}` is already defined as {} `{prev}` in machine `{}`",
+                        name.name,
+                        if prev == "invariant" { "an" } else { "a" },
+                        mac.name.name
+                    ),
+                    name.span,
+                ));
+            }
+        };
+
         for inv in &mac.invariants {
-            let ty = self.infer_expr(&inv.expr, &state_env);
+            claim_name(self, &inv.name, "invariant");
+            let ty = self.infer_expr(&inv.expr, state_env);
             self.expect_ty(
                 &Ty::Bool,
                 &ty,
                 inv.expr.span(),
                 &format!("invariant `{}`", inv.name.name),
             );
+        }
+        for r in &mac.reachables {
+            claim_name(self, &r.name, "reachable");
+            let ty = self.infer_expr(&r.expr, state_env);
+            self.expect_ty(
+                &Ty::Bool,
+                &ty,
+                r.expr.span(),
+                &format!("reachability goal `{}`", r.name.name),
+            );
+        }
+        for t in &mac.transitions {
+            claim_name(self, &t.name, "transition");
+            let mut env = state_env.clone();
+            env.insert("old".into(), state_record_ty.clone());
+            let ty = self.infer_expr(&t.expr, &env);
+            self.expect_ty(
+                &Ty::Bool,
+                &ty,
+                t.expr.span(),
+                &format!("transition rule `{}`", t.name.name),
+            );
+        }
+        for prop in &mac.properties {
+            claim_name(self, &prop.name, "property");
+            for e in prop.formula.exprs() {
+                let ty = self.infer_expr(e, state_env);
+                self.expect_ty(
+                    &Ty::Bool,
+                    &ty,
+                    e.span(),
+                    &format!("property `{}`", prop.name.name),
+                );
+            }
         }
 
         if mac.actions.is_empty() {
@@ -917,6 +1003,16 @@ impl Checker {
             for p in &act.params {
                 self.check_type_expr_refinements(&p.ty);
                 let pty = self.resolve_type_expr(&p.ty);
+                if state_fields.contains_key(&p.name.name) {
+                    self.diags.push(Diagnostic::error(
+                        "E0524",
+                        format!(
+                            "parameter `{}` of action `{}` shadows a state field",
+                            p.name.name, act.name.name
+                        ),
+                        p.name.span,
+                    ));
+                }
                 act_env.insert(p.name.name.clone(), pty);
             }
             if let Some(req) = &act.require {
@@ -928,7 +1024,49 @@ impl Checker {
                     &format!("`require` guard of action `{}`", act.name.name),
                 );
             }
-            if act.step.is_none() && act.ensure.is_none() {
+
+            // Thread-local variables of a multi-step action.
+            let mut local_tys: BTreeMap<String, Ty> = BTreeMap::new();
+            for l in &act.locals {
+                self.check_type_expr_refinements(&l.ty);
+                let lty = self.resolve_type_expr(&l.ty);
+                if act_env.contains_key(&l.name.name) || local_tys.contains_key(&l.name.name) {
+                    self.diags.push(Diagnostic::error(
+                        "E0524",
+                        format!(
+                            "local `{}` of action `{}` shadows a state field, parameter or local",
+                            l.name.name, act.name.name
+                        ),
+                        l.name.span,
+                    ));
+                }
+                let got = self.infer_expr(&l.init, &act_env);
+                self.expect_ty(
+                    &lty,
+                    &got,
+                    l.init.span(),
+                    &format!("initial value of local `{}`", l.name.name),
+                );
+                local_tys.insert(l.name.name.clone(), lty);
+            }
+            if !act.locals.is_empty() && !act.is_multi_step() {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0524",
+                        format!(
+                            "action `{}` declares `var` locals but has only one step",
+                            act.name.name
+                        ),
+                        act.locals[0].span,
+                    )
+                    .help("locals carry values between steps; in a single step use `let x = e in ...`"),
+                );
+            }
+            for (k, v) in &local_tys {
+                act_env.insert(k.clone(), v.clone());
+            }
+
+            if act.steps.is_empty() && act.ensure.is_none() {
                 self.diags.push(
                     Diagnostic::error(
                         "E0523",
@@ -941,9 +1079,58 @@ impl Checker {
                     .help("add a `step { field = expr }` transition block or an `ensure` postcondition"),
                 );
             }
-            if let Some(steps) = &act.step {
-                for (fname, fexpr) in steps {
-                    if let Some(expected_ty) = state_fields.get(&fname.name) {
+            if act.is_multi_step() {
+                if let Some(ens) = &act.ensure {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0524",
+                            format!(
+                                "multi-step action `{}` cannot have an `ensure`",
+                                act.name.name
+                            ),
+                            ens.span(),
+                        )
+                        .help("other actions interleave between its steps, so there is no single pre-state; state the rule as a `transition` or an `invariant`"),
+                    );
+                }
+            }
+
+            let mut seen_labels = BTreeSet::new();
+            for st in &act.steps {
+                if let Some(l) = &st.label {
+                    if !seen_labels.insert(l.name.clone()) {
+                        self.diags.push(Diagnostic::error(
+                            "E0524",
+                            format!(
+                                "duplicate step label `{}` in action `{}`",
+                                l.name, act.name.name
+                            ),
+                            l.span,
+                        ));
+                    }
+                }
+                if let Some(aw) = &st.await_ {
+                    let ty = self.infer_expr(aw, &act_env);
+                    self.expect_ty(
+                        &Ty::Bool,
+                        &ty,
+                        aw.span(),
+                        &format!("`await` in action `{}`", act.name.name),
+                    );
+                }
+                let mut assigned = BTreeSet::new();
+                for (fname, fexpr) in &st.assigns {
+                    if !assigned.insert(fname.name.clone()) {
+                        self.diags.push(Diagnostic::error(
+                            "E0523",
+                            format!("`{}` is assigned twice in one step", fname.name),
+                            fname.span,
+                        ));
+                    }
+                    let target = state_fields
+                        .get(&fname.name)
+                        .or_else(|| local_tys.get(&fname.name));
+                    if let Some(expected_ty) = target {
                         let got = self.infer_expr(fexpr, &act_env);
                         self.expect_ty(
                             expected_ty,
@@ -957,9 +1144,13 @@ impl Checker {
                             format!("unknown state field `{}` in `step`", fname.name),
                             fname.span,
                         );
-                        if let Some(s) =
-                            suggest(&fname.name, state_fields.keys().map(String::as_str))
-                        {
+                        if let Some(s) = suggest(
+                            &fname.name,
+                            state_fields
+                                .keys()
+                                .chain(local_tys.keys())
+                                .map(String::as_str),
+                        ) {
                             d = d.help(format!("did you mean `{s}`?"));
                         }
                         self.diags.push(d);

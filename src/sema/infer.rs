@@ -402,6 +402,84 @@ impl Checker {
         }
     }
 
+    /// `running(action)` and `at(action.step)`: thread counts inside a machine.
+    fn check_thread_query(&mut self, func: &Ident, args: &[Expr], span: Span) {
+        let Some(actions) = self.machine_actions.clone() else {
+            self.diags.push(Diagnostic::error(
+                "E0526",
+                format!("`{}` can only be used inside a `machine`", func.name),
+                span,
+            ));
+            return;
+        };
+        let usage = if func.name == "running" {
+            "`running(action)`"
+        } else {
+            "`at(action.step)`"
+        };
+        let (act, label) = match (func.name.as_str(), args) {
+            ("running", [Expr::Var(a)]) => (a, None),
+            ("at", [Expr::Field { base, field, .. }]) => match base.as_ref() {
+                Expr::Var(a) => (a, Some(field)),
+                _ => {
+                    self.diags.push(Diagnostic::error(
+                        "E0526",
+                        format!("expected {usage}"),
+                        span,
+                    ));
+                    return;
+                }
+            },
+            _ => {
+                self.diags.push(Diagnostic::error(
+                    "E0526",
+                    format!("expected {usage}"),
+                    span,
+                ));
+                return;
+            }
+        };
+        let Some((multi, labels)) = actions.get(&act.name) else {
+            let mut d = Diagnostic::error(
+                "E0526",
+                format!("`{}` is not an action of this machine", act.name),
+                act.span,
+            );
+            if let Some(s) = suggest(&act.name, actions.keys().map(String::as_str)) {
+                d = d.help(format!("did you mean `{s}`?"));
+            }
+            self.diags.push(d);
+            return;
+        };
+        if !multi {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0526",
+                    format!(
+                        "`{}` has a single step, so it never runs as a thread and `{}` would always be 0",
+                        act.name, func.name
+                    ),
+                    act.span,
+                )
+                .help("thread queries count running multi-step actions; give the action two or more `step` blocks"),
+            );
+            return;
+        }
+        if let Some(l) = label {
+            if !labels.contains(&l.name) {
+                let mut d = Diagnostic::error(
+                    "E0526",
+                    format!("action `{}` has no step labelled `{}`", act.name, l.name),
+                    l.span,
+                );
+                if let Some(s) = suggest(&l.name, labels.iter().map(String::as_str)) {
+                    d = d.help(format!("did you mean `{s}`?"));
+                }
+                self.diags.push(d);
+            }
+        }
+    }
+
     pub(super) fn infer_call(
         &mut self,
         func: &Ident,
@@ -409,6 +487,12 @@ impl Checker {
         span: Span,
         env: &BTreeMap<String, Ty>,
     ) -> Ty {
+        if matches!(func.name.as_str(), "running" | "at")
+            && !self.model.fns.contains_key(&func.name)
+        {
+            self.check_thread_query(func, args, span);
+            return Ty::Int;
+        }
         let arg_tys: Vec<Ty> = args.iter().map(|a| self.infer_expr(a, env)).collect();
         let check_arity = |checker: &mut Self, want: usize| -> bool {
             if arg_tys.len() != want {
@@ -554,6 +638,54 @@ impl Checker {
                     ));
                 }
                 Ty::Bool
+            }
+            "insert" | "remove" | "append" => {
+                if check_arity(self, 2) {
+                    match arg_tys[0].base() {
+                        Ty::Set(inner) if func.name != "append" => {
+                            self.expect_ty(inner, &arg_tys[1], args[1].span(), &func.name);
+                            return Ty::Set(inner.clone());
+                        }
+                        Ty::List(inner) if func.name != "insert" => {
+                            self.expect_ty(inner, &arg_tys[1], args[1].span(), &func.name);
+                            return Ty::List(inner.clone());
+                        }
+                        Ty::Unknown => return Ty::Unknown,
+                        other => self.diags.push(Diagnostic::error(
+                            "E0230",
+                            format!(
+                                "`{}` expects {}, found `{}`",
+                                func.name,
+                                match func.name.as_str() {
+                                    "insert" => "a `Set`",
+                                    "append" => "a `List`",
+                                    _ => "a `Set` or `List`",
+                                },
+                                other.display()
+                            ),
+                            args[0].span(),
+                        )),
+                    }
+                }
+                Ty::Unknown
+            }
+            "set_at" => {
+                if check_arity(self, 3) {
+                    self.expect_ty(&Ty::Int, &arg_tys[1], args[1].span(), "`set_at` index");
+                    match arg_tys[0].base() {
+                        Ty::List(inner) => {
+                            self.expect_ty(inner, &arg_tys[2], args[2].span(), "`set_at` value");
+                            return Ty::List(inner.clone());
+                        }
+                        Ty::Unknown => return Ty::Unknown,
+                        other => self.diags.push(Diagnostic::error(
+                            "E0230",
+                            format!("`set_at` expects a `List`, found `{}`", other.display()),
+                            args[0].span(),
+                        )),
+                    }
+                }
+                Ty::Unknown
             }
             "unwrap_or" => {
                 if check_arity(self, 2) {
