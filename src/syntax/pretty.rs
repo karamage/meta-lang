@@ -51,6 +51,18 @@ pub fn expr(e: &Expr) -> String {
         Expr::Var(i) => i.name.clone(),
         Expr::List(xs, _) => format!("[{}]", xs.iter().map(expr).collect::<Vec<_>>().join(", ")),
         Expr::Set(xs, _) => format!("{{{}}}", xs.iter().map(expr).collect::<Vec<_>>().join(", ")),
+        Expr::Map(entries, _) => {
+            if entries.is_empty() {
+                "{=>}".into()
+            } else {
+                let inner = entries
+                    .iter()
+                    .map(|(k, v)| format!("{} => {}", expr(k), expr(v)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{{ {inner} }}")
+            }
+        }
         Expr::Record { ty, fields, .. } => {
             let inner = fields
                 .iter()
@@ -142,4 +154,123 @@ pub fn expr(e: &Expr) -> String {
             format!("match {} {{ {a} }}", expr(scrutinee))
         }
     }
+}
+
+/// Single-line rendering of a temporal formula.
+pub fn temporal(t: &Temporal) -> String {
+    fn child(t: &Temporal, needs_parens: bool) -> String {
+        let s = temporal(t);
+        if needs_parens {
+            format!("({s})")
+        } else {
+            s
+        }
+    }
+    let is_bin = |t: &Temporal| {
+        matches!(
+            t,
+            Temporal::And(..)
+                | Temporal::Or(..)
+                | Temporal::Implies(..)
+                | Temporal::Until(..)
+                | Temporal::Unless(..)
+                | Temporal::LeadsTo(..)
+        )
+    };
+    match t {
+        Temporal::Atom(e) => expr_top(e),
+        Temporal::Not(a) => format!("not {}", child(a, is_bin(a))),
+        Temporal::Always(a) => format!("always {}", child(a, is_bin(a))),
+        Temporal::Eventually(a) => format!("eventually {}", child(a, is_bin(a))),
+        Temporal::Possibly(a) => format!("possibly {}", child(a, is_bin(a))),
+        Temporal::And(a, b) => format!(
+            "{} and {}",
+            child(
+                a,
+                matches!(
+                    a.as_ref(),
+                    Temporal::Or(..)
+                        | Temporal::Implies(..)
+                        | Temporal::Until(..)
+                        | Temporal::Unless(..)
+                        | Temporal::LeadsTo(..)
+                )
+            ),
+            child(
+                b,
+                matches!(
+                    b.as_ref(),
+                    Temporal::Or(..)
+                        | Temporal::Implies(..)
+                        | Temporal::Until(..)
+                        | Temporal::Unless(..)
+                        | Temporal::LeadsTo(..)
+                )
+            )
+        ),
+        Temporal::Or(a, b) => format!(
+            "{} or {}",
+            child(
+                a,
+                matches!(
+                    a.as_ref(),
+                    Temporal::Implies(..)
+                        | Temporal::Until(..)
+                        | Temporal::Unless(..)
+                        | Temporal::LeadsTo(..)
+                )
+            ),
+            child(
+                b,
+                matches!(
+                    b.as_ref(),
+                    Temporal::Implies(..)
+                        | Temporal::Until(..)
+                        | Temporal::Unless(..)
+                        | Temporal::LeadsTo(..)
+                )
+            )
+        ),
+        Temporal::Implies(a, b) => format!(
+            "{} implies {}",
+            child(
+                a,
+                matches!(
+                    a.as_ref(),
+                    Temporal::Implies(..)
+                        | Temporal::Until(..)
+                        | Temporal::Unless(..)
+                        | Temporal::LeadsTo(..)
+                )
+            ),
+            child(
+                b,
+                matches!(
+                    b.as_ref(),
+                    Temporal::Until(..) | Temporal::Unless(..) | Temporal::LeadsTo(..)
+                )
+            )
+        ),
+        Temporal::Until(a, b) => format!("{} until {}", child(a, is_bin(a)), child(b, is_bin(b))),
+        Temporal::Unless(a, b) => format!("{} unless {}", child(a, is_bin(a)), child(b, is_bin(b))),
+        Temporal::LeadsTo(a, b) => {
+            format!("{} leads_to {}", child(a, is_bin(a)), child(b, is_bin(b)))
+        }
+    }
+}
+
+/// Single-line rendering of a quantitative Markov expectation (`prob(...) >= ...`).
+pub fn quant_expect(ex: &QuantExpectDecl) -> String {
+    let m = match &ex.metric {
+        QuantMetric::Prob(e) => format!("prob({})", expr_top(e)),
+        QuantMetric::Cost {
+            counter,
+            percentile: None,
+        } => format!("cost({})", counter.name),
+        QuantMetric::Cost {
+            counter,
+            percentile: Some(p),
+        } => format!("cost({}, p{p})", counter.name),
+    };
+    format!("{m} {} {}", ex.cmp.symbol(), ex.bound_text)
 }

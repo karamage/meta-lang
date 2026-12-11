@@ -13,15 +13,19 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::Serialize;
 
 use super::liveness::Hop;
+use super::markov::{self, MarkovSummary};
+use super::symmetry::SymmetrySpec;
 
 mod explore;
 mod live;
+pub mod sim;
 mod traces;
 
 use crate::diag::{Diagnostic, Span};
 use crate::sema::check::SemanticModel;
 use crate::sema::eval::{
-    collect_expr_ints, eval_expr, sample_type_domain, satisfies_type, EvalCtx, Val, THREADS_KEY,
+    collect_expr_ints, eval_expr, sample_type_domain, satisfies_type, EvalCtx, Val, ENABLED_KEY,
+    THREADS_KEY,
 };
 use crate::sema::types::Ty;
 use crate::syntax::ast::*;
@@ -56,10 +60,14 @@ pub struct ReachWitness {
     pub steps: usize,
 }
 
-/// The explored state graph, kept for `--emit dot` when it is small enough to draw.
+/// The explored state graph, kept for `--emit dot` and `--emit html` when it is small enough to draw.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct StateGraph {
     pub states: Vec<String>,
+    /// Structured field values per state (for interactive diffing in `--emit html`).
+    pub fields: Vec<BTreeMap<String, String>>,
+    /// Shortest BFS depth from `init` for each state (for layered graph layout).
+    pub depths: Vec<usize>,
     pub terminal: Vec<usize>,
     /// `(from, to, label)`
     pub edges: Vec<(usize, usize, String)>,
@@ -91,6 +99,8 @@ pub struct VerifiedMachine {
     /// Bound on concurrently running multi-step actions, when the machine has any.
     pub threads: Option<usize>,
     pub crashes: bool,
+    /// Nominal symmetry reduction was active during verification.
+    pub symmetry_reduced: bool,
     /// The whole state space was explored with every action input enumerated,
     /// so the properties are proved rather than checked up to a bound.
     pub exhaustive: bool,
@@ -100,6 +110,8 @@ pub struct VerifiedMachine {
     pub diagram_terminals: Vec<String>,
     pub diagram_edges: Vec<DiagramEdge>,
     pub traces: Vec<ConformanceTrace>,
+    /// Present when the machine declares Markov weights, costs, or quantitative `expect`s.
+    pub markov: Option<Box<MarkovSummary>>,
     /// Present when the graph has at most [`MAX_DRAWN_STATES`] states.
     #[serde(skip)]
     pub graph: Option<Box<StateGraph>>,
@@ -121,6 +133,11 @@ impl VerifiedMachine {
                 plural(t),
                 if self.crashes { ", crashes" } else { "" }
             ));
+        } else if self.crashes {
+            out.push_str(" (crashes)");
+        }
+        if self.symmetry_reduced {
+            out.push_str(" [symmetry reduced]");
         }
         let mut props = Vec::new();
         let invs = self.invariants_proved.len();
@@ -167,6 +184,12 @@ impl VerifiedMachine {
                 plural(goals)
             ));
         }
+        if let Some(m) = &self.markov {
+            let note = m.short_note();
+            if !note.is_empty() {
+                out.push_str(&format!("; {note}"));
+            }
+        }
         out
     }
 }
@@ -185,12 +208,21 @@ pub(crate) enum EdgeKind {
     Step(usize),
     /// A running thread crashes before step `n`.
     Crash(usize),
+    /// A node crash resets all `ephemeral` state fields to `init` and drops running threads.
+    NodeCrash,
+}
+
+impl EdgeKind {
+    pub fn is_crash(self) -> bool {
+        matches!(self, EdgeKind::Crash(_) | EdgeKind::NodeCrash)
+    }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Edge {
     pub act: usize,
     pub args: ArgList,
+    pub choices: ArgList,
     pub kind: EdgeKind,
     pub to: usize,
 }
@@ -230,6 +262,7 @@ struct StepErr {
 struct Succ {
     act: usize,
     args: ArgList,
+    choices: ArgList,
     kind: EdgeKind,
     next: StateMap,
 }
@@ -239,10 +272,13 @@ struct Mc<'a> {
     mac: &'a MachineDecl,
     model: &'a SemanticModel,
     fields: Vec<(String, Ty)>,
+    ephemeral_init: BTreeMap<String, Val>,
     arg_tuples: Vec<Vec<ArgList>>,
     thresholds: BTreeSet<i64>,
     max_threads: usize,
     crashes: bool,
+    uses_enabled: bool,
+    symmetry: SymmetrySpec,
     act_index: HashMap<String, usize>,
 }
 
@@ -268,6 +304,24 @@ pub fn verify_machine(
     mac: &MachineDecl,
     model: &SemanticModel,
     strict_reachability: bool,
+    diags: &mut Vec<Diagnostic>,
+) -> Option<VerifiedMachine> {
+    verify_machine_with_overrides(
+        req_id,
+        mac,
+        model,
+        strict_reachability,
+        &crate::verify::VerifyOverrides::default(),
+        diags,
+    )
+}
+
+pub fn verify_machine_with_overrides(
+    req_id: Option<String>,
+    mac: &MachineDecl,
+    model: &SemanticModel,
+    strict_reachability: bool,
+    overrides: &crate::verify::VerifyOverrides,
     diags: &mut Vec<Diagnostic>,
 ) -> Option<VerifiedMachine> {
     let mut fields: Vec<(String, Ty)> = Vec::new();
@@ -313,36 +367,24 @@ pub fn verify_machine(
         init_state.insert(THREADS_KEY.into(), Val::List(Vec::new()));
     }
 
-    for (name, expr, kind) in safety_props(mac) {
-        match eval_pred(expr, &init_state, model) {
-            Ok(true) => {}
-            Ok(false) => {
-                diags.push(
-                    Diagnostic::error(
-                        "E0531",
-                        format!(
-                            "{kind} `{name}` is violated in `init` state of machine `{}`",
-                            mac.name.name
-                        ),
-                        expr.span(),
-                    )
-                    .label("false in the initial state")
-                    .note(format!("state 0 (init): {}", fmt_state(&init_state))),
-                );
-                return None;
-            }
-            Err(e) => {
-                diags.push(Diagnostic::error("E0531", e, expr.span()));
-                return None;
-            }
-        }
-    }
-
     // 2. Integer thresholds across the machine partition the action input domains.
     let mut thresholds = BTreeSet::new();
-    for e in machine_exprs(mac) {
+    let all_exprs = machine_exprs(mac);
+    let uses_enabled = all_exprs.iter().any(|e| expr_uses_call(e, "enabled"));
+    let symmetry = SymmetrySpec::for_machine(mac, model, &all_exprs, diags);
+    for e in &all_exprs {
         collect_expr_ints(e, &mut thresholds);
     }
+    let ephemeral_init: BTreeMap<String, Val> = mac
+        .state
+        .iter()
+        .filter(|f| f.ephemeral)
+        .filter_map(|f| {
+            globals_init
+                .get(&f.name.name)
+                .map(|v| (f.name.name.clone(), v.clone()))
+        })
+        .collect();
 
     let mut inputs_complete = true;
     let mut arg_tuples: Vec<Vec<ArgList>> = Vec::with_capacity(mac.actions.len());
@@ -381,10 +423,19 @@ pub fn verify_machine(
         mac,
         model,
         fields: fields.clone(),
+        ephemeral_init,
         arg_tuples,
         thresholds,
-        max_threads: cfg.and_then(|c| c.threads.map(|(n, _)| n)).unwrap_or(2),
-        crashes: cfg.and_then(|c| c.crashes.map(|(b, _)| b)).unwrap_or(false),
+        max_threads: overrides
+            .threads
+            .or_else(|| cfg.and_then(|c| c.threads.map(|(n, _)| n)))
+            .unwrap_or(2),
+        crashes: overrides
+            .crashes
+            .or_else(|| cfg.and_then(|c| c.crashes.map(|(b, _)| b)))
+            .unwrap_or(false),
+        uses_enabled,
+        symmetry,
         act_index: mac
             .actions
             .iter()
@@ -392,9 +443,41 @@ pub fn verify_machine(
             .map(|(i, a)| (a.name.name.clone(), i))
             .collect(),
     };
-    let max_depth = cfg.and_then(|c| c.depth.map(|(d, _)| d)).unwrap_or(10);
-    let max_states = cfg
-        .and_then(|c| c.max_states.map(|(m, _)| m))
+    if mc.symmetry.is_active() {
+        init_state = mc.symmetry.canonicalize(&init_state);
+    }
+
+    for (name, expr, kind) in safety_props(mac) {
+        match mc.eval_pred_in(expr, &init_state) {
+            Ok(true) => {}
+            Ok(false) => {
+                diags.push(
+                    Diagnostic::error(
+                        "E0531",
+                        format!(
+                            "{kind} `{name}` is violated in `init` state of machine `{}`",
+                            mac.name.name
+                        ),
+                        expr.span(),
+                    )
+                    .label("false in the initial state")
+                    .note(format!("state 0 (init): {}", fmt_state(&init_state))),
+                );
+                return None;
+            }
+            Err(e) => {
+                diags.push(Diagnostic::error("E0531", e, expr.span()));
+                return None;
+            }
+        }
+    }
+    let max_depth = overrides
+        .depth
+        .or_else(|| cfg.and_then(|c| c.depth.map(|(d, _)| d)))
+        .unwrap_or(10);
+    let max_states = overrides
+        .max_states
+        .or_else(|| cfg.and_then(|c| c.max_states.map(|(m, _)| m)))
         .unwrap_or(5_000);
     let check_deadlocks = cfg
         .and_then(|c| c.deadlocks.map(|(b, _)| b))
@@ -460,7 +543,7 @@ pub fn verify_machine(
     for goal in &mac.reachables {
         let mut hit = None;
         for (sid, st) in ex.states.iter().enumerate() {
-            match eval_pred(&goal.expr, st, model) {
+            match mc.eval_pred_in(&goal.expr, st) {
                 Ok(true) => {
                     hit = Some(sid);
                     break;
@@ -519,21 +602,59 @@ pub fn verify_machine(
         liveness_proved.push(prop.name.name.clone());
     }
 
+    // 6b. Exact Discrete-Time Markov Chain analysis & quantitative `expect` checks.
+    let markov = if markov::has_markov_model(mac) {
+        Some(Box::new(markov::analyze_markov(
+            mac,
+            &ex.states,
+            &ex.adj,
+            &ex.terminal,
+            |e, st| mc.eval_pred_in(e, st),
+            diags,
+        )?))
+    } else {
+        None
+    };
+
     // 7. Mermaid projection and (small) full state graph.
     let (diagram_initial, diagram_terminals, diagram_edges) =
         project_state_diagram(&fields, &ex.states, &ex.adj, &ex.terminal, mac);
     let mcr = &mc;
     let graph = (ex.states.len() <= MAX_DRAWN_STATES).then(|| {
+        let fields = ex
+            .states
+            .iter()
+            .map(|st| {
+                let mut m: BTreeMap<String, String> = st
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != THREADS_KEY)
+                    .map(|(k, v)| (k.clone(), v.display()))
+                    .collect();
+                let ts = threads_of(st);
+                if !ts.is_empty() {
+                    let tstr = ts.iter().map(fmt_thread).collect::<Vec<_>>().join(", ");
+                    m.insert("‖ threads".into(), tstr);
+                }
+                m
+            })
+            .collect();
         Box::new(StateGraph {
             states: ex.states.iter().map(fmt_state).collect(),
+            fields,
+            depths: ex.depths.clone(),
             terminal: ex.terminal.iter().copied().collect(),
             edges: ex
                 .adj
                 .iter()
                 .enumerate()
                 .flat_map(|(from, out)| {
-                    out.iter()
-                        .map(move |e| (from, e.to, mcr.edge_label(e.act, &e.args, e.kind)))
+                    out.iter().map(move |e| {
+                        (
+                            from,
+                            e.to,
+                            mcr.edge_label(e.act, &e.args, &e.choices, e.kind),
+                        )
+                    })
                 })
                 .collect(),
         })
@@ -609,17 +730,19 @@ pub fn verify_machine(
         deadlocks_checked: check_deadlocks,
         threads_checked: check_blocked,
         threads: concurrent.then_some(mc.max_threads),
-        crashes: concurrent && mc.crashes,
+        crashes: mc.crashes && (concurrent || !mc.ephemeral_init.is_empty()),
+        symmetry_reduced: mc.symmetry.is_active(),
         diagram_initial,
         diagram_terminals,
         diagram_edges,
         traces,
+        markov,
         graph,
         decl: Box::new(mac.clone()),
     })
 }
 
-/// Invariants and `always` properties: predicates checked in every state.
+/// Invariants and plain `always <atom>` properties: predicates checked in every state.
 fn safety_props(mac: &MachineDecl) -> Vec<(&str, &Expr, &'static str)> {
     let mut out: Vec<(&str, &Expr, &'static str)> = mac
         .invariants
@@ -627,21 +750,79 @@ fn safety_props(mac: &MachineDecl) -> Vec<(&str, &Expr, &'static str)> {
         .map(|i| (i.name.name.as_str(), &i.expr, "invariant"))
         .collect();
     for p in &mac.properties {
-        if let Temporal::Always(e) = &p.formula {
+        if let Some(e) = p.formula.as_safety_invariant() {
             out.push((p.name.name.as_str(), e, "property"));
         }
     }
     out
 }
 
-/// Every expression of a machine, for collecting partition thresholds.
+fn expr_uses_call(e: &Expr, target: &str) -> bool {
+    match e {
+        Expr::Call { func, args, .. } => {
+            func.name == target || args.iter().any(|a| expr_uses_call(a, target))
+        }
+        Expr::Unary { expr, .. } | Expr::Field { base: expr, .. } => expr_uses_call(expr, target),
+        Expr::Binary { lhs, rhs, .. }
+        | Expr::Index {
+            base: lhs,
+            index: rhs,
+            ..
+        }
+        | Expr::Range {
+            lo: lhs, hi: rhs, ..
+        } => expr_uses_call(lhs, target) || expr_uses_call(rhs, target),
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            expr_uses_call(cond, target)
+                || expr_uses_call(then_branch, target)
+                || expr_uses_call(else_branch, target)
+        }
+        Expr::LetIn { value, body, .. } => {
+            expr_uses_call(value, target) || expr_uses_call(body, target)
+        }
+        Expr::List(xs, _) | Expr::Set(xs, _) => xs.iter().any(|x| expr_uses_call(x, target)),
+        Expr::Map(entries, _) => entries
+            .iter()
+            .any(|(k, v)| expr_uses_call(k, target) || expr_uses_call(v, target)),
+        Expr::Record { fields, .. } => fields.iter().any(|(_, v)| expr_uses_call(v, target)),
+        Expr::With { base, updates, .. } => {
+            expr_uses_call(base, target) || updates.iter().any(|(_, v)| expr_uses_call(v, target))
+        }
+        Expr::Quantifier { bindings, body, .. } => {
+            bindings.iter().any(|b| match &b.domain {
+                QuantDomain::Expr(d) => expr_uses_call(d, target),
+                QuantDomain::Type(_) => false,
+            }) || expr_uses_call(body, target)
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_uses_call(scrutinee, target)
+                || arms.iter().any(|a| expr_uses_call(&a.body, target))
+        }
+        Expr::Int(..) | Expr::Bool(..) | Expr::Str(_) | Expr::Var(_) => false,
+    }
+}
+
+/// Every expression of a machine, for collecting partition thresholds and checking symmetry.
 fn machine_exprs(mac: &MachineDecl) -> Vec<&Expr> {
     let mut out: Vec<&Expr> = Vec::new();
+    out.extend(mac.init.iter().map(|(_, e)| e));
     out.extend(mac.invariants.iter().map(|i| &i.expr));
     out.extend(mac.reachables.iter().map(|i| &i.expr));
     out.extend(mac.transitions.iter().map(|i| &i.expr));
     for p in &mac.properties {
         out.extend(p.formula.exprs());
+    }
+    for ex in &mac.expects {
+        if let QuantMetric::Prob(e) = &ex.metric {
+            out.push(e);
+        }
     }
     out.extend(mac.terminal.iter());
     for act in &mac.actions {
@@ -649,6 +830,7 @@ fn machine_exprs(mac: &MachineDecl) -> Vec<&Expr> {
         out.extend(act.ensure.iter());
         out.extend(act.locals.iter().map(|l| &l.init));
         for st in &act.steps {
+            out.extend(st.choices.iter().map(|(_, e)| e));
             out.extend(st.await_.iter());
             out.extend(st.assigns.iter().map(|(_, e)| e));
         }
@@ -706,50 +888,94 @@ fn threads_of(state: &StateMap) -> Vec<Val> {
     }
 }
 
-/// The post-state of firing `act` as one atomic step from `state`, running
-/// every step of a multi-step action back to back. `Ok(None)` when the action
-/// is not enabled (its `require`, or a later `await`, is false).
-pub fn atomic_successor(
+/// All post-states of firing `act` as one atomic step from `state`, running
+/// every step of a multi-step action back to back (and branching on `choose`).
+/// Empty when the action is not enabled (`require` or a later `await` is false,
+/// or a `choose` domain is empty).
+pub fn atomic_successors(
     act: &ActionDecl,
     state: &StateMap,
     args: &[(String, Val)],
     model: &SemanticModel,
-) -> Result<Option<StateMap>, String> {
+) -> Result<Vec<StateMap>, String> {
     if let Some(req) = &act.require {
         if eval_action_expr(req, state, args, None, model)? != Val::Bool(true) {
-            return Ok(None);
+            return Ok(Vec::new());
         }
     }
-    let mut cur = state.clone();
-    let mut locals = BTreeMap::new();
+    let mut init_locals = BTreeMap::new();
     for l in &act.locals {
         let v = eval_action_expr(&l.init, state, args, None, model)?;
-        locals.insert(l.name.name.clone(), v);
+        init_locals.insert(l.name.name.clone(), v);
     }
+    let mut states = vec![(state.clone(), init_locals)];
     for st in &act.steps {
-        let mut vars = cur.clone();
-        vars.extend(args.iter().cloned());
-        vars.extend(locals.clone());
-        let ctx = EvalCtx::with_vars(model, vars);
-        if let Some(aw) = &st.await_ {
-            if eval_expr(aw, &ctx).map_err(|e| e.message)? != Val::Bool(true) {
-                return Ok(None);
-            }
-        }
-        let mut writes = Vec::new();
-        for (f, e) in &st.assigns {
-            writes.push((f.name.clone(), eval_expr(e, &ctx).map_err(|e| e.message)?));
-        }
-        for (f, v) in writes {
-            match locals.get_mut(&f) {
-                Some(slot) => *slot = v,
-                None => {
-                    cur.insert(f, v);
+        let mut next_states = Vec::new();
+        for (cur, locals) in states {
+            let mut base_vars = cur.clone();
+            base_vars.extend(args.iter().cloned());
+            base_vars.extend(locals.clone());
+            let mut envs = vec![base_vars];
+            for (cvar, cexpr) in &st.choices {
+                let mut next_envs = Vec::new();
+                for vars in envs {
+                    let ctx = EvalCtx::with_vars(model, vars.clone());
+                    let items: Vec<Val> = match eval_expr(cexpr, &ctx).map_err(|e| e.message)? {
+                        Val::List(xs) => xs,
+                        Val::Set(xs) => xs.into_iter().collect(),
+                        Val::Map(entries) => entries.into_keys().collect(),
+                        Val::Range { lo, hi } if hi >= lo => {
+                            (lo..=hi).take(64).map(Val::Int).collect()
+                        }
+                        Val::Range { .. } => Vec::new(),
+                        other => {
+                            return Err(format!(
+                                "`choose` expected a collection or range, got `{}`",
+                                other.display()
+                            ))
+                        }
+                    };
+                    for item in items {
+                        let mut v2 = vars.clone();
+                        v2.insert(cvar.name.clone(), item);
+                        next_envs.push(v2);
+                    }
+                }
+                envs = next_envs;
+                if envs.is_empty() {
+                    break;
                 }
             }
+            for vars in envs {
+                let ctx = EvalCtx::with_vars(model, vars);
+                if let Some(aw) = &st.await_ {
+                    if eval_expr(aw, &ctx).map_err(|e| e.message)? != Val::Bool(true) {
+                        continue;
+                    }
+                }
+                let mut writes = Vec::with_capacity(st.assigns.len());
+                for (f, e) in &st.assigns {
+                    writes.push((f.name.clone(), eval_expr(e, &ctx).map_err(|e| e.message)?));
+                }
+                let mut next = cur.clone();
+                let mut next_locals = locals.clone();
+                for (f, v) in writes {
+                    match next_locals.get_mut(&f) {
+                        Some(slot) => *slot = v,
+                        None => {
+                            next.insert(f, v);
+                        }
+                    }
+                }
+                next_states.push((next, next_locals));
+            }
+        }
+        states = next_states;
+        if states.is_empty() {
+            break;
         }
     }
-    Ok(Some(cur))
+    Ok(states.into_iter().map(|(s, _)| s).collect())
 }
 
 fn path_to(sid: usize, parents: &[Option<Hop>]) -> Vec<Hop> {

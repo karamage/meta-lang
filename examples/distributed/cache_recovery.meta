@@ -1,0 +1,84 @@
+// Distributed write-ahead log (WAL) + ephemeral cache crash recovery,
+// with 3 interchangeable nodes reduced by nominal symmetry (3! = 6x).
+//
+//   meta verify examples/distributed/cache_recovery.meta
+//   meta sim    examples/distributed/cache_recovery.meta --runs 200
+//   meta compile examples/distributed/cache_recovery.meta --emit html -o cache.html
+//
+// Try breaking it:
+//   1. Remove `ephemeral` recovery (`recover`), or remove `fair` from `recover`,
+//      and `CacheCatchesUp` fails with a crash + stutter lasso.
+//   2. Swap the order of `wal` and `cache` in `commit`: writing the cache before
+//      the WAL allows a crash to leave `cache > wal`, breaking `NeverAheadOfWal`.
+
+symmetric type Node = N1 | N2 | N3
+
+type Ver = Int where self in 0..=2
+
+spec cache-recovery {
+  tier standard
+
+  req REC-001 "Durable WAL never loses committed writes and ephemeral caches always recover after crashes" {
+    machine ReplicatedCache {
+      state {
+        // Durable write-ahead log per node (survives node crashes).
+        wal: Map<Node, Ver>,
+        // Volatile in-memory cache per node (wiped back to empty on a node crash).
+        ephemeral cache: Map<Node, Ver>,
+      }
+
+      init {
+        wal: {=>},
+        cache: {=>},
+      }
+
+      // A node's cache never reflects an uncommitted version ahead of its WAL.
+      invariant NeverAheadOfWal {
+        forall n in Node: get_or(cache, n, 0) <= get_or(wal, n, 0)
+      }
+
+      // Whenever any node's cache lags behind its WAL, recovery must be enabled right now.
+      invariant RecoveryAlwaysAvailable {
+        (exists n in Node: get_or(cache, n, 0) < get_or(wal, n, 0)) implies enabled(recover)
+      }
+
+      // From every reachable state, the system can always reach full cache/WAL sync.
+      property AlwaysSyncable {
+        always possibly forall n in Node: (get_or(cache, n, 0) == get_or(wal, n, 0))
+      }
+
+      // Once writes stop, every node's cache eventually catches up to its WAL.
+      property CacheCatchesUp assume { fault commit } {
+        eventually always forall n in Node: (get_or(cache, n, 0) == get_or(wal, n, 0))
+      }
+
+      reachable AllNodesCommitted {
+        forall n in Node: get_or(wal, n, 0) >= 1
+      }
+
+      fair action commit(n: Node) {
+        require get_or(wal, n, 0) < 2
+        step journal {
+          wal = put(wal, n, get_or(wal, n, 0) + 1)
+        }
+        step populate {
+          cache = put(cache, n, get_or(wal, n, 0))
+        }
+      }
+
+      fair action recover(n: Node) {
+        require get_or(cache, n, 0) < get_or(wal, n, 0)
+        step {
+          cache = put(cache, n, get_or(wal, n, 0))
+        }
+      }
+
+      verify {
+        depth 12
+        max_states 5000
+        threads 2
+        crashes true
+      }
+    }
+  }
+}

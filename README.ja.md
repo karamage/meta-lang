@@ -3,7 +3,7 @@
 <p align="center">
   <b>まず仕様を検査し、次にコードを仕様に従わせる仕様記述言語。</b><br>
   ルールを型、デシジョンテーブル、状態機械で書くと、<code>meta verify</code> が数ミリ秒でモデル検査して最短の反例を出します。<br>
-  競合状態、デッドロック、公平性のもとでの活性（liveness）も検査します。<br>
+  競合状態、デッドロック、クラッシュ復旧、完全な LTL + <code>possibly</code>、対称性縮約、マルコフ連鎖による確率・レイテンシ SLA まで単一バイナリで検査します。<br>
   <code>meta check</code> は同じモデルに対して実装（言語は問いません）を実際に動かして照合し、<br>
   ファイル全体を CI と AI コーディングエージェントのための Quality Gate にします。
 </p>
@@ -155,16 +155,69 @@ error[E0535]: deadlock in machine `Bank` after 2 step(s): 2 running threads can 
 
 同じファイルは [`inventory.py`](examples/concurrency/inventory.py) にも `bind` されています。`meta check` は各アクションを逐次的に実行したときの振る舞いとして実装を検査します。
 
+## 分散クラッシュ復旧、対称性縮約、時相の抜け道、確率・SLA 検証
+
+現実のシステムはノード障害、時間経過、確率的な失敗でも壊れます。`meta-lang` は単一の Rust バイナリでこれらをすべて検証します。
+
+**永続 vs `ephemeral` なクラッシュ復旧 + `N!` 対称性縮約**（[`examples/distributed/cache_recovery.meta`](examples/distributed/cache_recovery.meta)）:
+
+```meta
+symmetric type Node = N1 | N2 | N3            // 厳密な 3! = 6倍の対称性縮約
+
+machine ReplicatedCache {
+  state {
+    wal: Map<Node, Ver>,                      // クラッシュ後も残る永続ログ
+    ephemeral cache: Map<Node, Ver>,          // ノードクラッシュで初期状態に戻る揮発キャッシュ
+  }
+  invariant RecoveryAlwaysAvailable {
+    (exists n in Node: get_or(cache, n, 0) < get_or(wal, n, 0)) implies enabled(recover)
+  }
+  property AlwaysSyncable {
+    always possibly (forall n in Node: get_or(cache, n, 0) == get_or(wal, n, 0))
+  }
+  property CacheCatchesUp assume { fault commit } {
+    eventually always (forall n in Node: get_or(cache, n, 0) == get_or(wal, n, 0))
+  }
+  verify { threads 2  crashes true }
+}
+```
+
+**状態不変条件では見抜けない時相の抜け道**（[`examples/distributed/ticket_loophole.meta`](examples/distributed/ticket_loophole.meta)）:
+Basic チケットは後から Flex にアップグレードしても返金不可というルールでは、不変条件 `not (tier == Basic and refunded)` は「購入 → アップグレード → 返金」を見逃します。完全な LTL なら即座に捕まえます。
+
+```meta
+property BasicNeverRefunded { always (tier == Basic implies always not refunded) }
+property RefundOnlyAfterBooking { (not refunded) unless booked }
+property FlexCanRefund { always (booked and not non_refundable and not refunded implies possibly refunded) }
+```
+
+**離散時間マルコフ連鎖による確率・テールレイテンシ SLA の厳密検証**（[`examples/performance/payment_sla.meta`](examples/performance/payment_sla.meta)）:
+
+```meta
+fair action succeed() weight 80 cost latency = 20 { ... }
+fault action retry()  weight 20 cost latency = 150, retries = 1 { ... }
+
+expect prob(status == Succeeded) >= 99%
+expect cost(latency) <= 60
+expect cost(latency, p95) <= 200
+expect cost(latency, p99) <= 350
+```
+
+```text
+  ✓ machine PaymentRetry  7 states, 6 transitions, 1 invariant, 1 liveness property + deadlock freedom proved over the full state space; latency: mean 57.04 (p50 20, p95 170, p99 320); retries: mean 0.24 (p50 0, p95 1, p99 2); 6 quantitative bounds proved
+```
+
 ## 何を検査するか
 
-**コードを動かす前に、モデルを検査します**（`meta verify`）。
+**コードを動かす前に、モデルを検査します**（`meta verify`、`meta sim`、`meta trace`）。
 
-- **デシジョンテーブル**が*網羅的*（どの入力もいずれかの行に当たる）で、*矛盾がなく*（重なる行は同じ結果を返す）、*死んだ行*がなく、*型が正しい*ことを証明します。漏れがあれば `role: Admin, mfa: false` のように、どの行にも当たらない入力そのものを返します。
-- **状態機械**を幅優先で探索し、不変条件、事後条件（`ensure`。`old.x` で遷移前の値を参照）、`transition` ルール、各ステップ後の篩型、デッドロック、到達しないアクション、`reachable` で書いた到達目標を検査します。違反はすべて `init` からの最短トレースで報告します。
-- **並行性**: `step` を複数持つアクションはスレッドとして動き、ステップの合間に他のアクションが割り込みます。`await` でロックや条件待ちを表し、`verify { threads N, crashes true }` でスレッド数の上限とステップ間でのクラッシュを指定します。`running(a)` と `at(a.step)` を使えば、処理中の作業について不変条件を書けます。競合状態、更新の消失、デッドロックはインタリーブされたトレースとして返ります。
-- **活性**: `eventually`、`always eventually`、`eventually always`、`leads_to` を使う `property` を、`fair`、`strong fair`、`fault` アクションのもとで検査します（TLA+ と同じ意味論）。違反は「投げ縄」として報告します。最初のトレースと、そのあと永遠に繰り返すループです。
-- `forall p in Plan, a in Cents: fee(p, a) <= a` のような**法則**を定義域全体で検査します。デシジョンテーブルは関数として呼べます。
-- **篩型**（`Int where self >= 0`）が空でないことを証明します。矛盾した型のせいで他の検査が空振りすることはありません。
+- **デシジョンテーブル**が*網羅的*、*無矛盾*、*死んだ行なし*、*型安全*であることを証明します。漏れがあれば `role: Admin, mfa: false` のように反例となる入力そのものを返します。
+- **状態機械**を幅優先で探索し、不変条件、事後条件（`ensure`）、`transition` ルール、各ステップ後の篩型、`enabled(action)` の1ステップ先読み、デッドロック、到達しないアクション、`reachable` 目標を検査します。違反はすべて最短トレースで報告します。
+- **並行性とクラッシュ復旧**: 複数 `step` を持つアクションはスレッドとしてインタリーブします。`await` でロックや条件待ち、`choose x in xs` で状態依存の非決定選択、`ephemeral` でノードクラッシュ時に初期化する揮発状態、`running(a)` / `at(a.step)` で実行中スレッドを表現できます。
+- **完全な LTL + `possibly` + `assume`**: `always`、`eventually`、`until`、`unless`、`leads_to` の任意ネストと CTL の `possibly`（クラッシュなしで到達可能）を Vardi–Wolper Büchi オートマトンと Emerson–Lei 法で検査します。プロパティごとに `assume { fault a, fair b }` で公平性の仮定を上書きできます。
+- **対称性縮約**: `symmetric type Node = N1 | N2 | N3` で状態を正規化し最大 `N!` 倍の状態空間を削減します。リテラル参照で対称性が崩れている場合は `W0545` で警告し安全に通常探索へ戻します。
+- **確率・パフォーマンス解析**: `weight` と `cost` から厳密な離散時間マルコフ連鎖を解き、`expect prob(...)` と `expect cost(..., p50|p90|p95|p99)` をミリ秒単位で検証します。
+- **シミュレーションとガイド付きトレース**: 大規模モデル向けのモンテカルロ実行（`meta sim`）と、差分（`Δ`）表示・`--extend N` 先読み付きシナリオ再生（`meta trace`）を備えます。
 
 結果には強さが明記されます。探索が網羅的だった場合は `proved over the full state space`、上限に達した場合は `checked (bounded: depth 10)` と表示します。証明でないものを証明とは呼びません。詳しくは [`meta verify` が証明すること](docs/language.md#what-meta-verify-proves) を参照してください。
 
@@ -183,17 +236,17 @@ error[E0535]: deadlock in machine `Bank` after 2 step(s): 2 running threads can 
 
 ## 他の手段との比較
 
-| | TLA+ / Alloy | プロパティベーステスト | リンター・ゲート用スクリプト | LLM レビュー | **meta-lang** |
+| | TLA+ / Alloy | FizzBee | プロパティベーステスト | リンター・スクリプト | **meta-lang** |
 |---|:-:|:-:|:-:|:-:|:-:|
-| 仕様そのもののバグを反例付きで見つける | ✓ | | | | ✓ |
-| 競合状態、デッドロック、公平性のもとでの活性 | ✓ | | | | ✓ |
-| 実装をモデルと照合する | | ✓（モデルは手書き） | | | ✓（モデルから生成） |
-| 同じ入力なら同じ判定 | ✓ | ✓（シード固定時） | ✓ | | ✓ |
-| 検査対象のコードがテストを書き換えられない | | | 自前で作れば | | ✓ `protect` + `meta.lock` |
-| コードベースのルール（import、レイヤー、禁止パターン） | | | ✓ | 場合による | ✓ |
-| エージェントがそのまま動ける出力（`file:line`、ルール、修正方法） | | 一部 | 一部 | ✓ | ✓ |
+| 単一の静的バイナリ（JVM / Python / Bazel 不要） | | | | ✓ | ✓ |
+| デシジョンテーブルの網羅性・無矛盾性の証明 | | | | | ✓ |
+| 競合・デッドロック・クラッシュ・完全 LTL + `possibly` + `assume` | ✓ | ✓ | | | ✓ |
+| 対称性縮約とマルコフ連鎖による確率・レイテンシ SLA | 一部 | ✓ | | | ✓ |
+| モデルから生成した実装照合テスト（自動縮小 + アダプタ生成） | | ✓ (MBT) | ✓（モデル手書き） | | ✓ (`bind` + scaffold) |
+| 物差し保護（`protect` + `meta.lock`）とコードベース検査 | | | | 一部 | ✓ |
+| エージェント向けレポート、フック、Agent Skills | | ✓ (skills) | | 一部 | ✓ |
 
-meta-lang は TLA+ の代わりではありません。モデルは明示的な状態の有限グラフです（上限付きで探索した場合は出力にそう書きます）。並行性は共有状態の上のスレッドで、メッセージチャネルや分散したロールは扱いません。リファインメント写像や上限のない証明もありません。対象は、テーブルと状態機械（並行なものを含む）で書ける大量の業務ルールで、それをコードのゲートと同じツールで検査します。それ以上が必要なときは、`meta compile --emit tla`（公平性と時相プロパティを含む）と `--emit smt2` でモデルを書き出し、TLC、Apalache、z3、cvc5 に渡せます。活性の検査結果は、公平性とプロパティの 144 通りの組み合わせすべてで TLC と一致します（[`scripts/tlc-crosscheck.py`](scripts/tlc-crosscheck.py)）。並行性と公平性のモデルは [FizzBee](https://github.com/fizzbee-io/fizzbee) と TLA+ を参考にしています。
+meta-lang は [FizzBee](https://github.com/fizzbee-io/fizzbee) と TLA+ が切り拓いたモデル検査の実用性を、静的型付きの単一 Rust バイナリかつ実行可能な Quality Gate に統合しています。上限のない証明や外部ソルバーが必要なときは、`meta compile --emit tla`（公平性と時相プロパティを含む）と `--emit smt2` でモデルを書き出し、TLC、Apalache、z3、cvc5 に渡せます。活性の検査結果は、公平性とプロパティの 144 通りの組み合わせすべてで TLC と一致します（[`scripts/tlc-crosscheck.py`](scripts/tlc-crosscheck.py)）。
 
 ## インストール
 
@@ -218,6 +271,11 @@ meta lock                            # 仕様と保護ファイルをピン留�
 git add gate.meta meta.lock && git commit -m "Add quality gate"
 meta check                           # 以降、エージェントと CI はこれを実行する
 meta init --claude                   # 任意: Claude Code のフックにゲートを組み込む
+meta init --skills                   # 任意: AI エージェント用 Skills（Claude Code / Cursor / Gemini CLI）を導入
+meta sim examples/escrow/escrow.meta # モンテカルロシミュレーション（カバレッジ付き）
+meta trace examples/escrow/escrow.meta --steps "deposit(amount: 100), dispute()" --extend 1
+meta compile examples/escrow/escrow.meta --emit html -o explorer.html  # オフライン対話型状態エクスプローラ
+meta compile examples/escrow/escrow.meta --emit scaffold-py -o adapter.py  # MBT アダプタ雛形生成
 ```
 
 仕様は物差しの一部なので、`meta check` は仕様の未コミットの変更を改ざんとして扱います。ゲートを変えたら `meta lock` し直してコミットすれば、また通るようになります。
@@ -278,7 +336,9 @@ spec checkout {
 
 コーディングエージェントは人がレビューしきれない速さでコードを書きます。「テストを通して」と頼まれたエージェントは、そのほうが楽ならテストのほうを書き換えます。meta-lang はエージェントの作業の*進め方*は縛りません。固定するのは**出口**です。エージェントが編集できず、ループを終える前に必ず通らなければならない、決定的なゴールの検査です。
 
-**Claude Code。** `meta init --claude` で2つのフックが入ります。
+**AI コーディングエージェント向け Skills。** `meta init --skills` は [Agent Skills](https://agentskills.io) 準拠の4つのスキル（`meta-spec`、`meta-verify`、`meta-debug`、`meta-bind`）を `.claude/skills/` に配置します。Claude Code、Cursor、Gemini CLI、Codex からそのまま使えます。
+
+**Claude Code フック。** `meta init --claude` で2つのフックが入ります。
 
 - `PreToolUse` → `meta hook claude-guard` は、保護ファイルへの編集と、保護ファイルを書き換えるシェルコマンドを、実行前に拒否します。
 - `Stop` → `meta hook claude-stop` は、エージェントが作業を終えようとしたときにゲートを実行します。不合格ならエージェント向けレポートを返し、エージェントは作業を続けます。`--max-blocks N` を付けると、N 回失敗したところで人間に制御を戻します。
@@ -334,9 +394,11 @@ done
 
 ## ツール
 
+- `meta sim` は大規模状態空間でのモンテカルロ実行とカバレッジ計測、`meta trace --steps "..." --extend N` は差分（`Δ`）表示と `N` ステップ先読み付きのガイド実行を行います。
 - `meta fmt` は仕様を正規の形に整形します（テーブルは揃え、コメントは残します）。
 - `meta lsp` は組み込みの言語サーバーです。入力中の診断（反例付き）、ホバー、ドキュメントシンボル、整形に対応しています。
-- `meta compile --emit` は `markdown`（Mermaid の状態遷移図と真理値表を含む生きたドキュメント）、`tla`、`smt2`、`dot`（Graphviz 用の探索済み状態グラフ全体）、`agent-prompt`、`json`、`plan`、`github-actions` を出力します。
+- `meta compile --emit` は `html`（依存ゼロ・オフライン動作の対話型状態空間エクスプローラ）、`scaffold-py|ts|go|rust`（型付き MBT アダプタ雛形）、`markdown`（Mermaid 図と真理値表を含む生きたドキュメント）、`tla`、`smt2`、`dot`、`agent-prompt`、`json`、`plan`、`github-actions` を出力します。
+- `meta init --skills` で AI コーディングエージェント向け Skills を導入できます。
 - [editors/vscode](editors/vscode) にシンタックスハイライトがあります。
 
 ## リスクに合わせてゲートを選ぶ

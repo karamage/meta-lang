@@ -17,6 +17,7 @@ pub enum Ty {
     AnonRecord(BTreeMap<String, Ty>),
     List(Box<Ty>),
     Set(Box<Ty>),
+    Map(Box<Ty>, Box<Ty>),
     Option(Box<Ty>),
     Range,
     Refined {
@@ -55,6 +56,7 @@ impl Ty {
             }
             Ty::List(t) => format!("List<{}>", t.display()),
             Ty::Set(t) => format!("Set<{}>", t.display()),
+            Ty::Map(k, v) => format!("Map<{}, {}>", k.display(), v.display()),
             Ty::Option(t) => format!("Option<{}>", t.display()),
             Ty::Range => "Range".into(),
             Ty::Refined {
@@ -88,6 +90,7 @@ impl Ty {
             (Ty::List(x), Ty::List(y))
             | (Ty::Set(x), Ty::Set(y))
             | (Ty::Option(x), Ty::Option(y)) => x.compatible(y),
+            (Ty::Map(kx, vx), Ty::Map(ky, vy)) => kx.compatible(ky) && vx.compatible(vy),
             _ => false,
         }
     }
@@ -97,6 +100,7 @@ impl Ty {
 pub struct EnumDef {
     pub name: String,
     pub variants: Vec<String>,
+    pub symmetric: bool,
     #[serde(skip)]
     pub span: Span,
 }

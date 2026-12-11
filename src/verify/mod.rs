@@ -5,7 +5,10 @@
 pub mod decision;
 pub mod law;
 pub(crate) mod liveness;
+pub(crate) mod ltl;
 pub mod machine;
+pub mod markov;
+pub(crate) mod symmetry;
 
 use std::time::Instant;
 
@@ -19,6 +22,7 @@ pub use law::VerifiedLaw;
 pub use machine::{
     ConformanceTrace, DiagramEdge, ReachWitness, StateGraph, TraceStep, VerifiedMachine,
 };
+pub use markov::{CostStats, MarkovSummary};
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ProofCertificate {
@@ -79,12 +83,29 @@ impl ProofCertificate {
     }
 }
 
+/// CLI overrides for `verify { ... }` bounds on `meta verify`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VerifyOverrides {
+    pub depth: Option<usize>,
+    pub max_states: Option<usize>,
+    pub threads: Option<usize>,
+    pub crashes: Option<bool>,
+}
+
 pub struct Verified {
     pub proof: ProofCertificate,
     pub diagnostics: Vec<Diagnostic>,
 }
 
 pub fn verify_model(model: &SemanticModel, strict_reachability: bool) -> Verified {
+    verify_model_with_overrides(model, strict_reachability, &VerifyOverrides::default())
+}
+
+pub fn verify_model_with_overrides(
+    model: &SemanticModel,
+    strict_reachability: bool,
+    overrides: &VerifyOverrides,
+) -> Verified {
     let start = Instant::now();
     let mut diags = Vec::new();
 
@@ -106,9 +127,14 @@ pub fn verify_model(model: &SemanticModel, strict_reachability: bool) -> Verifie
 
     let mut verified_machines = Vec::new();
     for (req_id, m) in &model.machines {
-        if let Some(vm) =
-            machine::verify_machine(req_id.clone(), m, model, strict_reachability, &mut diags)
-        {
+        if let Some(vm) = machine::verify_machine_with_overrides(
+            req_id.clone(),
+            m,
+            model,
+            strict_reachability,
+            overrides,
+            &mut diags,
+        ) {
             verified_machines.push(vm);
         }
     }

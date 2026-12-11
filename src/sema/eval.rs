@@ -18,12 +18,44 @@ pub enum Val {
     Int(i64),
     Bool(bool),
     Str(String),
-    Enum { ty: String, variant: String },
+    Enum {
+        ty: String,
+        variant: String,
+    },
     Record(BTreeMap<String, Val>),
     List(Vec<Val>),
     Set(BTreeSet<Val>),
+    #[serde(serialize_with = "serialize_val_map")]
+    Map(BTreeMap<Val, Val>),
     Option(Option<Box<Val>>),
-    Range { lo: i64, hi: i64 },
+    Range {
+        lo: i64,
+        hi: i64,
+    },
+}
+
+fn serialize_val_map<S>(map: &BTreeMap<Val, Val>, s: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let str_keys = map
+        .keys()
+        .all(|k| matches!(k, Val::Str(_) | Val::Enum { .. }));
+    if str_keys {
+        use serde::ser::SerializeMap;
+        let mut m = s.serialize_map(Some(map.len()))?;
+        for (k, v) in map {
+            let ks = match k {
+                Val::Str(x) | Val::Enum { variant: x, .. } => x.as_str(),
+                _ => unreachable!(),
+            };
+            m.serialize_entry(ks, v)?;
+        }
+        m.end()
+    } else {
+        let pairs: Vec<(&Val, &Val)> = map.iter().collect();
+        pairs.serialize(s)
+    }
 }
 
 impl Val {
@@ -48,6 +80,18 @@ impl Val {
             Val::Set(xs) => {
                 let inner = xs.iter().map(Val::display).collect::<Vec<_>>().join(", ");
                 format!("{{{inner}}}")
+            }
+            Val::Map(entries) => {
+                if entries.is_empty() {
+                    "{=>}".into()
+                } else {
+                    let inner = entries
+                        .iter()
+                        .map(|(k, v)| format!("{} => {}", k.display(), v.display()))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("{{ {inner} }}")
+                }
             }
             Val::Option(None) => "None".into(),
             Val::Option(Some(v)) => format!("Some({})", v.display()),
@@ -83,6 +127,29 @@ impl Val {
             }
             Val::List(xs) => serde_json::Value::Array(xs.iter().map(Val::to_json).collect()),
             Val::Set(xs) => serde_json::Value::Array(xs.iter().map(Val::to_json).collect()),
+            Val::Map(entries) => {
+                let str_keys = entries
+                    .keys()
+                    .all(|k| matches!(k, Val::Str(_) | Val::Enum { .. }));
+                if str_keys {
+                    let mut map = serde_json::Map::new();
+                    for (k, v) in entries {
+                        let ks = match k {
+                            Val::Str(x) | Val::Enum { variant: x, .. } => x.clone(),
+                            _ => unreachable!(),
+                        };
+                        map.insert(ks, v.to_json());
+                    }
+                    serde_json::Value::Object(map)
+                } else {
+                    serde_json::Value::Array(
+                        entries
+                            .iter()
+                            .map(|(k, v)| serde_json::Value::Array(vec![k.to_json(), v.to_json()]))
+                            .collect(),
+                    )
+                }
+            }
             Val::Option(None) => serde_json::Value::Null,
             Val::Option(Some(v)) => v.to_json(),
             Val::Range { lo, hi } => serde_json::json!({ "lo": lo, "hi": hi }),
@@ -170,6 +237,35 @@ impl Val {
                     out.insert(Val::from_json(item, inner, model)?);
                 }
                 Ok(Val::Set(out))
+            }
+            Ty::Map(kty, vty) => {
+                let mut out = BTreeMap::new();
+                if let Some(obj) = json.as_object() {
+                    for (ks, v) in obj {
+                        let kv =
+                            Val::from_json(&serde_json::Value::String(ks.clone()), kty, model)?;
+                        let vv = Val::from_json(v, vty, model)?;
+                        out.insert(kv, vv);
+                    }
+                    Ok(Val::Map(out))
+                } else if let Some(arr) = json.as_array() {
+                    for pair in arr {
+                        let pair = pair.as_array().ok_or_else(|| {
+                            format!("expected [key, value] pair in map JSON, got {pair}")
+                        })?;
+                        if pair.len() != 2 {
+                            return Err("expected 2-element [key, value] pair in map JSON".into());
+                        }
+                        let kv = Val::from_json(&pair[0], kty, model)?;
+                        let vv = Val::from_json(&pair[1], vty, model)?;
+                        out.insert(kv, vv);
+                    }
+                    Ok(Val::Map(out))
+                } else {
+                    Err(format!(
+                        "expected JSON object or pair array for map, got {json}"
+                    ))
+                }
             }
             Ty::Option(inner) => {
                 if json.is_null() {
@@ -262,6 +358,13 @@ pub fn eval_expr(expr: &Expr, ctx: &EvalCtx) -> Result<Val, EvalError> {
             }
             Ok(Val::Set(out))
         }
+        Expr::Map(entries, _) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in entries {
+                out.insert(eval_expr(k, ctx)?, eval_expr(v, ctx)?);
+            }
+            Ok(Val::Map(out))
+        }
         Expr::Record { fields, .. } => {
             let mut map = BTreeMap::new();
             for (k, v) in fields {
@@ -312,8 +415,12 @@ pub fn eval_expr(expr: &Expr, ctx: &EvalCtx) -> Result<Val, EvalError> {
                         Ok(xs[i as usize].clone())
                     }
                 }
+                (Val::Map(entries), key) => entries.get(&key).cloned().ok_or_else(|| EvalError {
+                    message: format!("map does not contain key `{}`", key.display()),
+                    span: *span,
+                }),
                 _ => Err(EvalError {
-                    message: "indexing requires a `List` and an `Int` index".into(),
+                    message: "indexing requires a `List` (with `Int`) or a `Map`".into(),
                     span: *span,
                 }),
             }
@@ -487,6 +594,7 @@ fn eval_binary(
                 (Val::Int(x), Val::Range { lo, hi }) => x >= lo && x <= hi,
                 (x, Val::List(xs)) => xs.iter().any(|item| vals_eq(x, item)),
                 (x, Val::Set(xs)) => xs.iter().any(|item| vals_eq(x, item)),
+                (x, Val::Map(entries)) => entries.contains_key(x),
                 (Val::Str(sub), Val::Str(hay)) => hay.contains(sub.as_str()),
                 _ => {
                     return Err(EvalError {
@@ -565,6 +673,22 @@ fn vals_eq(a: &Val, b: &Val) -> bool {
 /// The state key under which a machine's running threads are stored.
 pub const THREADS_KEY: &str = "__threads";
 
+/// Context-only key holding the set of action names enabled in the current state
+/// (populated lazily when a machine uses `enabled(action)`).
+pub const ENABLED_KEY: &str = "__enabled";
+
+/// `enabled(action)`: true when `action` is enabled in the current state.
+fn eval_enabled_query(args: &[Expr], ctx: &EvalCtx) -> Option<Val> {
+    let [Expr::Var(act)] = args else {
+        return None;
+    };
+    let ok = match ctx.vars.get(ENABLED_KEY) {
+        Some(Val::Set(set)) => set.contains(&Val::Str(act.name.clone())),
+        _ => false,
+    };
+    Some(Val::Bool(ok))
+}
+
 /// `running(action)` / `at(action.step)`: count running threads of an action,
 /// optionally only those about to execute the given step.
 fn eval_thread_query(func: &Ident, args: &[Expr], ctx: &EvalCtx) -> Option<Val> {
@@ -591,6 +715,11 @@ fn eval_thread_query(func: &Ident, args: &[Expr], ctx: &EvalCtx) -> Option<Val> 
 }
 
 fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<Val, EvalError> {
+    if func.name == "enabled" && !ctx.model.fns.contains_key(&func.name) {
+        if let Some(v) = eval_enabled_query(args, ctx) {
+            return Ok(v);
+        }
+    }
     if matches!(func.name.as_str(), "running" | "at") && !ctx.model.fns.contains_key(&func.name) {
         if let Some(v) = eval_thread_query(func, args, ctx) {
             return Ok(v);
@@ -634,18 +763,20 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
         "len" if vals.len() == 1 => match &vals[0] {
             Val::List(xs) => Ok(Val::Int(xs.len() as i64)),
             Val::Set(xs) => Ok(Val::Int(xs.len() as i64)),
+            Val::Map(entries) => Ok(Val::Int(entries.len() as i64)),
             Val::Str(s) => Ok(Val::Int(s.chars().count() as i64)),
             _ => Err(EvalError {
-                message: "`len` expects `List`, `Set` or `Str`".into(),
+                message: "`len` expects `List`, `Set`, `Map` or `Str`".into(),
                 span,
             }),
         },
         "is_empty" if vals.len() == 1 => match &vals[0] {
             Val::List(xs) => Ok(Val::Bool(xs.is_empty())),
             Val::Set(xs) => Ok(Val::Bool(xs.is_empty())),
+            Val::Map(entries) => Ok(Val::Bool(entries.is_empty())),
             Val::Str(s) => Ok(Val::Bool(s.is_empty())),
             _ => Err(EvalError {
-                message: "`is_empty` expects `List`, `Set` or `Str`".into(),
+                message: "`is_empty` expects `List`, `Set`, `Map` or `Str`".into(),
                 span,
             }),
         },
@@ -685,6 +816,7 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
             (Val::Str(hay), Val::Str(sub)) => Ok(Val::Bool(hay.contains(sub.as_str()))),
             (Val::List(xs), item) => Ok(Val::Bool(xs.iter().any(|x| vals_eq(x, item)))),
             (Val::Set(xs), item) => Ok(Val::Bool(xs.iter().any(|x| vals_eq(x, item)))),
+            (Val::Map(entries), key) => Ok(Val::Bool(entries.contains_key(key))),
             _ => Err(EvalError {
                 message: "`contains` expects `(Str, Str)` or `(List|Set, T)`".into(),
                 span,
@@ -711,8 +843,13 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
                 }
                 Ok(Val::List(xs))
             }
+            Val::Map(mut entries) => {
+                entries.remove(&vals[0]);
+                Ok(Val::Map(entries))
+            }
             _ => Err(EvalError {
-                message: "`remove` expects `(Set<T>, T)` or `(List<T>, T)`".into(),
+                message: "`remove` expects `(Set<T>, T)`, `(List<T>, T)` or `(Map<K, V>, K)`"
+                    .into(),
                 span,
             }),
         },
@@ -739,6 +876,50 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
             }
             _ => Err(EvalError {
                 message: "`set_at` expects `(List<T>, Int, T)`".into(),
+                span,
+            }),
+        },
+        "map" if vals.is_empty() => Ok(Val::Map(BTreeMap::new())),
+        "put" if vals.len() == 3 => match vals.remove(0) {
+            Val::Map(mut entries) => {
+                let k = vals.remove(0);
+                let v = vals.remove(0);
+                entries.insert(k, v);
+                Ok(Val::Map(entries))
+            }
+            _ => Err(EvalError {
+                message: "`put` expects `(Map<K, V>, K, V)`".into(),
+                span,
+            }),
+        },
+        "get" if vals.len() == 2 => match &vals[0] {
+            Val::Map(entries) => Ok(Val::Option(entries.get(&vals[1]).cloned().map(Box::new))),
+            _ => Err(EvalError {
+                message: "`get` expects `(Map<K, V>, K)`".into(),
+                span,
+            }),
+        },
+        "get_or" if vals.len() == 3 => match &vals[0] {
+            Val::Map(entries) => Ok(entries
+                .get(&vals[1])
+                .cloned()
+                .unwrap_or_else(|| vals[2].clone())),
+            _ => Err(EvalError {
+                message: "`get_or` expects `(Map<K, V>, K, V)`".into(),
+                span,
+            }),
+        },
+        "keys" if vals.len() == 1 => match &vals[0] {
+            Val::Map(entries) => Ok(Val::Set(entries.keys().cloned().collect())),
+            _ => Err(EvalError {
+                message: "`keys` expects `Map<K, V>`".into(),
+                span,
+            }),
+        },
+        "values" if vals.len() == 1 => match &vals[0] {
+            Val::Map(entries) => Ok(Val::List(entries.values().cloned().collect())),
+            _ => Err(EvalError {
+                message: "`values` expects `Map<K, V>`".into(),
                 span,
             }),
         },
@@ -921,6 +1102,7 @@ fn enumerate_quant_domain(
         QuantDomain::Expr(e) => match eval_expr(e, ctx)? {
             Val::List(xs) => Ok(xs),
             Val::Set(xs) => Ok(xs.into_iter().collect()),
+            Val::Map(entries) => Ok(entries.into_keys().collect()),
             Val::Range { lo, hi } => {
                 if hi < lo {
                     return Ok(Vec::new());
@@ -1056,6 +1238,17 @@ pub fn satisfies_type(val: &Val, ty: &Ty, model: &SemanticModel) -> Result<bool,
             }
             _ => Ok(false),
         },
+        Ty::Map(kty, vty) => match val {
+            Val::Map(entries) => {
+                for (k, v) in entries {
+                    if !satisfies_type(k, kty, model)? || !satisfies_type(v, vty, model)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        },
         Ty::Option(inner) => match val {
             Val::Option(None) => Ok(true),
             Val::Option(Some(v)) => satisfies_type(v, inner, model),
@@ -1169,6 +1362,17 @@ pub fn sample_type_domain(
                 let mut s = BTreeSet::new();
                 s.insert(first.clone());
                 out.push(Val::Set(s));
+            }
+            out
+        }
+        Ty::Map(kty, vty) => {
+            let ks = sample_type_domain(kty, model, extra_int_thresholds);
+            let vs = sample_type_domain(vty, model, extra_int_thresholds);
+            let mut out = vec![Val::Map(BTreeMap::new())];
+            if let (Some(k), Some(v)) = (ks.first(), vs.first()) {
+                let mut m = BTreeMap::new();
+                m.insert(k.clone(), v.clone());
+                out.push(Val::Map(m));
             }
             out
         }

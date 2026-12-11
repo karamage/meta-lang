@@ -100,8 +100,8 @@ type Account {                                           // record
 | `Int` | 64-bit signed integers. Overflow is an error, never a wrap. |
 | `Bool` | `true`, `false` |
 | `Str` | Strings; `len` counts characters |
-| `List<T>`, `Set<T>`, `Option<T>` | `[1, 2]`, `{1, 2}`, `Some(x)` / `None` |
-| Enum | `type T = A \| B \| C`. Variant names are global and must be unique across enums. |
+| `List<T>`, `Set<T>`, `Map<K, V>`, `Option<T>` | `[1, 2]`, `{1, 2}`, `{=>}` / `{ k => v }`, `Some(x)` / `None` |
+| Enum | `type T = A \| B \| C`, or `symmetric type Node = N1 \| N2 \| N3` for exact `N!` nominal symmetry reduction. Variant names are global and must be unique across enums. |
 | Record | `type R { field: T, ... }`, literal `R { field: v }` |
 | Refinement | `T where predicate`. `self` (or the binder named before `:`) is the value. |
 
@@ -138,7 +138,7 @@ Quantifiers range over a type, a range (`lo..=hi`, `lo..hi`), a `List` or a `Set
 
 Built-in functions: `abs(x)`, `min(a, b)`, `max(a, b)`, `clamp(x, lo, hi)`, `len(xs)`, `is_empty(xs)`, `sum(xs)`, `contains(xs, x)`, `starts_with(s, p)`, `ends_with(s, p)`, `is_some(o)`, `is_none(o)`, `unwrap_or(o, default)`, `Some(x)`.
 
-Collections are values, so updates return a new collection: `insert(set, x)`, `remove(set_or_list, x)` (a list loses its first `x`), `append(list, x)` and `set_at(list, i, x)`. Inside a machine, `running(action)` and `at(action.step)` count running threads (see [Concurrency](#concurrency-multi-step-actions)).
+Collections are values, so updates return a new collection: `insert(set, x)`, `remove(set_or_list_or_map, x)` (a list loses its first `x`), `append(list, x)`, `set_at(list, i, x)`, and map operations `map()`, `put(m, k, v)`, `get(m, k)` (`Option<V>`), `get_or(m, k, default)`, `keys(m)`, `values(m)`, `m[k]`. Inside a machine, `running(action)` and `at(action.step)` count running threads (see [Concurrency](#concurrency-multi-step-actions)), and `enabled(action)` checks whether `action` is enabled right now (ignoring search bounds and excluding crashes).
 
 ## Functions and laws
 
@@ -248,16 +248,17 @@ machine Escrow {
 
 | Item | Meaning |
 |---|---|
-| `state { f: T, ... }` | The state variables and their (refinement) types |
+| `state { [ephemeral] f: T, ... }` | The state variables and their (refinement) types. `ephemeral` fields reset to their `init` value on a node crash when `crashes true` is set. |
 | `init { f: v, ... }` | The initial state; every field exactly once |
-| `terminal { p }` | States where stopping is fine (excluded from deadlock checking) |
+| `terminal { p }` | States where stopping is fine (excluded from deadlock checking; absorbing in Markov analysis) |
 | `invariant Name { p }` | Must hold in every reachable state |
-| `property Name { ... }` | A temporal property: `always p`, `eventually p`, `always eventually p`, `eventually always p` or `p leads_to q` (see [Liveness and fairness](#liveness-and-fairness)) |
+| `property Name [assume { ... }] { ... }` | A temporal formula: `always`, `eventually`, `until`, `unless`, `leads_to`, `possibly` (CTL `EF`), and boolean connectives, with optional per-property fairness overrides (`assume { fault a, fair b }`) |
 | `transition Name { p }` | Must hold for every step; bare names are the post-state, `old.f` the pre-state. Steps that change no field are exempt. |
 | `reachable Name { p }` | Some reachable state satisfies `p`. Guards against a model that is safe only because it cannot do anything. |
-| `action a(params) { ... }` | A transition. Parameters may be refined to bound the inputs. Prefix `fair`, `strong fair` or `fault` to state how the scheduler treats it. |
+| `expect prob(p) >= 0.99` / `expect cost(c[, p95]) <= 200` | Quantitative Markov chain SLA bounds verified over exact absorption/steady-state probabilities and cost percentiles |
+| `action a(params) [weight N] [cost c = N] { ... }` | A transition. Parameters may be refined to bound inputs. Prefix `fair`, `strong fair` or `fault` for fairness; add `weight` and `cost` for Markov analysis. |
 | `require p` | Guard: the action is enabled only when `p` holds. Bare names are the current state. |
-| `step { f = e ... }` | Simultaneous assignment. Right-hand sides read the current state; unassigned fields keep their value. |
+| `step [label] { [choose x in xs] [await p] f = e ... }` | Simultaneous assignment. `choose x in xs` nondeterministically branches over a dynamic collection/range (disabling the step when empty). Several `step`s make the action non-atomic (a thread). |
 | `ensure p` | Postcondition. **Bare names are the post-state; `old.f` is the pre-state.** Without `step`, `ensure` alone defines the transition relationally. |
 | `step label { await p  f = e ... }` | Several `step`s make the action non-atomic: it runs as a thread (see [Concurrency](#concurrency-multi-step-actions)). |
 | `var x: T = e` | A thread-local variable of a multi-step action |
@@ -296,7 +297,35 @@ property Stable { eventually always leader_elected }
 | `always eventually p` | passes through `p`-states again and again, forever |
 | `eventually always p` | reaches a point after which `p` holds forever |
 | `p leads_to q` | follows every `p`-state with a `q`-state (then or later) |
-| `always p` | keeps `p` in every state (the same as an `invariant`) |
+| `p until q` | reaches a `q`-state, with `p` holding in every state before it (strong until) |
+| `p unless q` | keeps `p` holding before the first `q`-state, or forever if `q` never holds (weak until) |
+| `possibly p` | (CTL `EF`) from that state, some crash-free path reaches a `p`-state |
+| `always p` | keeps `p` in every state (nested: `always (tier == Basic implies always not refunded)`) |
+
+Per-property fairness assumptions let one machine verify properties under different environment assumptions without duplicating the spec:
+
+```meta
+property CacheCatchesUp assume { fault commit, fair recover } {
+  eventually always (forall n in Node: get_or(cache, n, 0) == get_or(wal, n, 0))
+}
+```
+
+General temporal formulas are checked via a Vardi–Wolper generalized Büchi automaton product with Emerson–Lei fair SCC refinement (and reverse BFS for `possibly`).
+
+### Symmetry reduction, ephemeral state, and Markov SLA analysis
+
+- **Nominal symmetry (`symmetric type Node = N1 | N2 | N3`)**: every state is canonicalized to the lexicographically smallest member of its symmetry orbit, giving up to an `N!` state-space reduction. If the machine or a helper function references a literal variant (e.g. `N1`), `meta verify` emits `W0545` and falls back to unreduced search so results stay sound.
+- **Ephemeral state (`ephemeral cache: Map<Node, Ver>`)**: when `verify { crashes true }` is set, a node crash resets all `ephemeral` fields to their `init` values and drops running threads while preserving durable fields.
+- **Markov chains & performance (`weight`, `cost`, `expect`)**: declaring `weight N` or `cost name = N` on actions turns the explored graph into an exact Discrete-Time Markov Chain. `meta verify` computes absorption / steady-state probabilities, expected mean costs, and exact absorption percentiles (`p50`, `p90`, `p95`, `p99`), and verifies quantitative bounds (`expect prob(status == Succeeded) >= 99%`, `expect cost(latency, p95) <= 200`, failing with `E0542`).
+
+### Simulation, guided traces, HTML explorer, and MBT scaffolds
+
+- `meta verify --depth N --max-states N --threads N --crashes true|false`: override search bounds from the CLI without editing the spec.
+- `meta sim spec.meta --runs 200 --steps 50 --seed 2026`: Monte Carlo simulation for large models, checking safety & deadlocks and reporting action coverage histograms and empirical costs.
+- `meta trace spec.meta --steps "deposit(amount: 100), dispute()" --extend 1`: replay a concrete scenario with field diffs (`Δ`) and fan out `N` steps ahead to see every enabled continuation.
+- `meta compile spec.meta --emit html -o explorer.html`: zero-dependency offline interactive HTML State-Space & Trace Explorer.
+- `meta compile spec.meta --emit scaffold-py|scaffold-ts|scaffold-go|scaffold-rust`: generate typed `meta-machine/v1` and `meta-decision/v1` conformance adapter scaffolds.
+- `meta init --skills`: install standard AI Coding Assistant Agent Skills (`meta-spec`, `meta-verify`, `meta-debug`, `meta-bind`) into `.claude/skills/`.
 
 A behaviour may *stutter*: nothing obliges the system to take an action, so a property that needs progress fails until you say which actions must eventually happen. That is what fairness is for, and it is the same model as TLA+:
 

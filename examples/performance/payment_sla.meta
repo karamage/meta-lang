@@ -1,0 +1,83 @@
+// Probabilistic & performance verification with exact Markov chains.
+//
+//   meta verify examples/performance/payment_sla.meta
+//   meta sim    examples/performance/payment_sla.meta --runs 1000
+//   meta compile examples/performance/payment_sla.meta --emit html -o sla.html
+//
+// Each payment attempt succeeds with 80% probability (weight 80, 20ms latency)
+// or fails transiently with 20% probability (weight 20, 150ms latency), up to
+// 2 retries (3 total attempts).
+//
+// `meta verify` solves the exact Discrete-Time Markov Chain in milliseconds:
+//   - P(Succeeded) = 1 - 0.2^3 = 0.992 (99.2% >= 99%)
+//   - Expected latency = 0.8*20 + 0.16*170 + 0.032*320 + 0.008*450 = 57.04ms (<= 60ms)
+//   - p95 latency = 170ms (<= 200ms), p99 latency = 320ms (<= 350ms)
+//   - Expected retries = 0.24 (<= 0.30)
+//
+// Try lowering max retries to 1 (`attempts < 1`): P(Succeeded) drops to 96%,
+// failing `expect prob(status == Succeeded) >= 99%` with E0542.
+
+type Status = Pending | Succeeded | Failed
+
+spec payment-sla {
+  tier standard
+
+  req SLA-001 "Payment gateway meets 99% success SLA with bounded mean and tail latency" {
+    machine PaymentRetry {
+      state {
+        status: Status,
+        attempts: Int where self in 0..=2,
+      }
+
+      init {
+        status: Pending,
+        attempts: 0,
+      }
+
+      terminal {
+        status in [Succeeded, Failed]
+      }
+
+      invariant FailedOnlyAfterExhaustingRetries {
+        status == Failed implies attempts == 2
+      }
+
+      property AlwaysSettles {
+        eventually status in [Succeeded, Failed]
+      }
+
+      fair action succeed() weight 80 cost latency = 20 {
+        require status == Pending
+        step {
+          status = Succeeded
+        }
+      }
+
+      fault action retry() weight 20 cost latency = 150, retries = 1 {
+        require status == Pending and attempts < 2
+        step {
+          attempts = attempts + 1
+        }
+      }
+
+      fault action give_up() weight 20 cost latency = 150 {
+        require status == Pending and attempts == 2
+        step {
+          status = Failed
+        }
+      }
+
+      expect prob(status == Succeeded) >= 99%
+
+      expect prob(status == Failed) <= 1%
+
+      expect cost(latency) <= 60
+
+      expect cost(latency, p95) <= 200
+
+      expect cost(latency, p99) <= 350
+
+      expect cost(retries) <= 0.30
+    }
+  }
+}

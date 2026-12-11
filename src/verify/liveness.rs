@@ -26,7 +26,7 @@
 
 use std::collections::VecDeque;
 
-use super::machine::{Edge, EdgeKind};
+use super::machine::Edge;
 use crate::syntax::ast::Fairness;
 
 /// One transition of a lasso: the source state and the index of the edge in
@@ -55,14 +55,14 @@ pub(crate) struct Graph<'a> {
 
 impl Graph<'_> {
     fn is_fault(&self, e: &Edge) -> bool {
-        matches!(e.kind, EdgeKind::Crash(_)) || self.fairness[e.act] == Fairness::Fault
+        e.kind.is_crash() || self.fairness[e.act] == Fairness::Fault
     }
 
     /// Some transition of action `act` can fire in state `n`.
     pub fn enabled(&self, n: usize, act: usize) -> bool {
         self.adj[n]
             .iter()
-            .any(|e| e.act == act && !matches!(e.kind, EdgeKind::Crash(_)))
+            .any(|e| e.act == act && !e.kind.is_crash())
     }
 
     pub fn find(&self, region: &[bool], starts: &[usize], accept: &[bool]) -> Option<Lasso> {

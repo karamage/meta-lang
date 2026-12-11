@@ -2,9 +2,9 @@
 
 <p align="center">
   <b>A specification language that checks the spec first, then holds your code to it.</b><br>
-  Write the rules as types, decision tables and state machines. <code>meta verify</code> model-checks them in milliseconds,<br>
-  including races, deadlocks and liveness under fairness, and prints the shortest counterexample. <code>meta check</code> runs the real implementation, in any language, against the same model,<br>
-  and turns the whole file into a Quality Gate for CI and AI coding agents.
+  Write rules as types, decision tables, and state machines. <code>meta verify</code> model-checks them in milliseconds —<br>
+  races, deadlocks, crash recovery, full LTL + <code>possibly</code> under fairness, symmetry reduction, and exact Markov chain latency/SLA bounds —<br>
+  then <code>meta check</code> runs your real implementation (in any language) against the same model as a Quality Gate for CI and AI coding agents.
 </p>
 
 <p align="center">
@@ -154,16 +154,70 @@ error[E0535]: deadlock in machine `Bank` after 2 step(s): 2 running threads can 
 
 The same file still binds to [`inventory.py`](examples/concurrency/inventory.py), and `meta check` tests it in the sequential view of each action.
 
+## Distributed crashes, symmetry, temporal loopholes, and SLAs
+
+Real systems fail across nodes, across time, and probabilistically. `meta-lang` verifies all three in the same single binary:
+
+**Durable vs `ephemeral` crash recovery + `N!` symmetry reduction** ([`examples/distributed/cache_recovery.meta`](examples/distributed/cache_recovery.meta)):
+
+```meta
+symmetric type Node = N1 | N2 | N3            // exact 3! = 6x symmetry reduction
+
+machine ReplicatedCache {
+  state {
+    wal: Map<Node, Ver>,                      // survives node crashes
+    ephemeral cache: Map<Node, Ver>,          // wiped to init on node crash
+  }
+  invariant RecoveryAlwaysAvailable {
+    (exists n in Node: get_or(cache, n, 0) < get_or(wal, n, 0)) implies enabled(recover)
+  }
+  property AlwaysSyncable {
+    always possibly (forall n in Node: get_or(cache, n, 0) == get_or(wal, n, 0))
+  }
+  property CacheCatchesUp assume { fault commit } {
+    eventually always (forall n in Node: get_or(cache, n, 0) == get_or(wal, n, 0))
+  }
+  verify { threads 2  crashes true }
+}
+```
+
+**Temporal loopholes that state invariants miss** ([`examples/distributed/ticket_loophole.meta`](examples/distributed/ticket_loophole.meta)):
+A Basic ticket must never be refunded, even if upgraded to Flex later. A state invariant `not (tier == Basic and refunded)` misses `buy_basic() -> upgrade() -> refund()`. Full LTL catches it immediately:
+
+```meta
+property BasicNeverRefunded { always (tier == Basic implies always not refunded) }
+property RefundOnlyAfterBooking { (not refunded) unless booked }
+property FlexCanRefund { always (booked and not non_refundable and not refunded implies possibly refunded) }
+```
+
+**Exact Markov chain probabilistic & tail-latency SLA verification** ([`examples/performance/payment_sla.meta`](examples/performance/payment_sla.meta)):
+
+```meta
+fair action succeed() weight 80 cost latency = 20 { ... }
+fault action retry()  weight 20 cost latency = 150, retries = 1 { ... }
+
+expect prob(status == Succeeded) >= 99%
+expect cost(latency) <= 60
+expect cost(latency, p95) <= 200
+expect cost(latency, p99) <= 350
+```
+
+```text
+  ✓ machine PaymentRetry  7 states, 6 transitions, 1 invariant, 1 liveness property + deadlock freedom proved over the full state space; latency: mean 57.04 (p50 20, p95 170, p99 320); retries: mean 0.24 (p50 0, p95 1, p99 2); 6 quantitative bounds proved
+```
+
 ## What it checks
 
-**The model, before any code runs** (`meta verify`):
+**The model, before any code runs** (`meta verify`, `meta sim`, `meta trace`):
 
 - **Decision tables** are proved *complete* (every input matches a row), *consistent* (overlapping rows agree), free of *dead rows*, and *well-typed*. A gap comes back as the exact missing input: `role: Admin, mfa: false`.
-- **State machines** are explored breadth-first: invariants, postconditions (`ensure`, with `old.x` for the pre-state), `transition` rules, refinement types after every step, deadlocks, unreachable actions and `reachable` goals. Every violation is a shortest trace from `init`.
-- **Concurrency**: an action with several `step`s runs as a thread, so other actions interleave between its steps. `await` models locks and conditions, `verify { threads N, crashes true }` bounds the threads and lets them crash between steps, and `running(a)` / `at(a.step)` let invariants talk about work in progress. Races, lost updates and deadlocks come back as interleaved traces.
-- **Liveness**: `property` with `eventually`, `always eventually`, `eventually always` and `leads_to`, under `fair`, `strong fair` and `fault` actions (TLA+ semantics). A violation is a lasso: a trace and the loop that repeats forever.
-- **Laws** such as `forall p in Plan, a in Cents: fee(p, a) <= a` are checked over the domain, and decision tables can be called like functions.
-- **Refinement types** (`Int where self >= 0`) are proved inhabited, so a contradictory type cannot make the other checks vacuous.
+- **State machines** are explored breadth-first: invariants, postconditions (`ensure`, with `old.x` for the pre-state), `transition` rules, refinement types after every step, `enabled(action)` lookahead, deadlocks, unreachable actions and `reachable` goals. Every violation is a shortest trace from `init`.
+- **Concurrency & crash recovery**: an action with several `step`s runs as a thread, so other actions interleave between its steps. `await` models locks and conditions, `choose x in xs` branches over dynamic state collections, `ephemeral` fields reset on node crashes when `crashes true` is set, and `running(a)` / `at(a.step)` inspect work in progress.
+- **Full LTL + `possibly` + `assume`**: `property` supports arbitrary nested LTL (`always`, `eventually`, `until`, `unless`, `leads_to`) plus CTL `possibly` (crash-free reachability), checked by a Vardi–Wolper Büchi automaton with Emerson–Lei fair SCC refinement under `fair`, `strong fair`, `fault`, and per-property `assume { ... }` overrides.
+- **Symmetry reduction**: `symmetric type Node = N1 | N2 | N3` canonicalizes states for exact `N!` reduction, with an automatic soundness check (`W0545`) when a literal variant breaks symmetry.
+- **Probabilistic & performance modeling**: `weight` and `cost` on actions build an exact Discrete-Time Markov Chain, verifying `expect prob(...)` and `expect cost(..., p50|p90|p95|p99)` SLA bounds in milliseconds.
+- **Laws & refinement types**: `forall p in Plan, a in Cents: fee(p, a) <= a`, first-class `Map<K, V>`, and inhabited refinement types (`Int where self >= 0`).
+- **Simulation & guided traces**: `meta sim` runs seeded Monte Carlo walks with coverage histograms on models too large for exhaustive BFS; `meta trace --steps "..." --extend 1` replays concrete scenarios with live field diffs (`Δ`) and fans out to show every enabled continuation.
 
 The output says how strong each result is: `proved over the full state space` when the search was exhaustive, `checked (bounded: depth 10)` when it hit a limit. Nothing is called a proof that isn't one. See [what `meta verify` proves](docs/language.md#what-meta-verify-proves).
 
@@ -182,17 +236,17 @@ The output says how strong each result is: `proved over the full state space` wh
 
 ## How it compares
 
-| | TLA+ / Alloy | Property-based tests | Linters and gate scripts | LLM reviewer | **meta-lang** |
+| | TLA+ / Alloy | FizzBee | Property-based tests | Linters & scripts | **meta-lang** |
 |---|:-:|:-:|:-:|:-:|:-:|
-| Finds bugs in the spec itself, with a counterexample | ✓ | | | | ✓ |
-| Races, deadlocks and liveness under fairness | ✓ | | | | ✓ |
-| Tests the real implementation against the model | | ✓ (model written by hand) | | | ✓ (generated from the model) |
-| Same input, same verdict | ✓ | ✓ (seeded) | ✓ | | ✓ |
-| The code under test cannot rewrite the tests | | | only if you build it | | ✓ `protect` + `meta.lock` |
-| Codebase rules: imports, layers, banned patterns | | | ✓ | sometimes | ✓ |
-| Output an agent can act on (`file:line`, rule, fix) | | partly | partly | ✓ | ✓ |
+| Single static binary, zero runtime (no JVM / Python / Bazel) | | | | ✓ | ✓ |
+| Decision tables proved complete & conflict-free | | | | | ✓ |
+| Races, deadlocks, crashes, full LTL + `possibly` + `assume` | ✓ | ✓ | | | ✓ |
+| Symmetry reduction & Markov probabilistic / latency SLAs | partly | ✓ | | | ✓ |
+| Tests real code against the model (with auto-shrinking + scaffolds) | | ✓ (MBT) | ✓ (manual model) | | ✓ (`bind` + scaffolds) |
+| Tamper-proof ruler (`protect` + `meta.lock`) & codebase gate rules | | | | partly | ✓ |
+| Agent-ready output, hooks & Agent Skills | | ✓ (skills) | | partly | ✓ |
 
-meta-lang is not a TLA+ replacement. Its models are explicit-state and finite (or bounded, and it says so), concurrency is threads over shared state rather than message channels or distributed roles, and there are no refinement mappings or unbounded proofs. It covers the large class of business rules that fit in tables and state machines, including the concurrent ones, and checks them in the same tool that gates the code. When you need more, `meta compile --emit tla` (fairness and temporal properties included) and `--emit smt2` export the models for TLC, Apalache, z3 or cvc5; the liveness checker agrees with TLC on all 144 fairness and property combinations in [`scripts/tlc-crosscheck.py`](scripts/tlc-crosscheck.py). The concurrency and fairness model borrows from [FizzBee](https://github.com/fizzbee-io/fizzbee) and TLA+.
+meta-lang combines the accessibility and model-checking power pioneered by [FizzBee](https://github.com/fizzbee-io/fizzbee) and TLA+ with a statically-typed single Rust binary that also compiles to an executable Quality Gate. When you need unbounded proofs or external solvers, `meta compile --emit tla` (fairness and temporal properties included) and `--emit smt2` export the models for TLC, Apalache, z3 or cvc5; the liveness checker agrees with TLC on all 144 fairness and property combinations in [`scripts/tlc-crosscheck.py`](scripts/tlc-crosscheck.py).
 
 ## Install
 
@@ -217,6 +271,11 @@ meta lock                            # pin the spec and protected files (a human
 git add gate.meta meta.lock && git commit -m "Add quality gate"
 meta check                           # from now on, this is what agents and CI run
 meta init --claude                   # optional: wire the gate into Claude Code hooks
+meta init --skills                   # optional: install Agent Skills (Claude Code, Cursor, Gemini CLI)
+meta sim examples/escrow/escrow.meta # Monte Carlo simulation with coverage histogram
+meta trace examples/escrow/escrow.meta --steps "deposit(amount: 100), dispute()" --extend 1
+meta compile examples/escrow/escrow.meta --emit html -o explorer.html  # offline interactive explorer
+meta compile examples/escrow/escrow.meta --emit scaffold-py -o adapter.py  # MBT adapter scaffold
 ```
 
 The spec belongs to the ruler, so `meta check` treats uncommitted edits to it as tampering. Commit gate changes with a fresh `meta lock` and the gate is green again.
@@ -277,7 +336,9 @@ and ends with the rules of the game: fix the implementation, not the gate; do no
 
 Coding agents write code faster than anyone can review it, and an agent told to "make the tests pass" will rewrite the tests when that is easier. meta-lang does not try to constrain *how* the agent works. It fixes the **exit**: a deterministic check of the goal that the agent cannot edit and must pass before the loop ends.
 
-**Claude Code.** `meta init --claude` installs two hooks:
+**AI Coding Assistant Skills.** `meta init --skills` installs four [Agent Skills](https://agentskills.io) (`meta-spec`, `meta-verify`, `meta-debug`, `meta-bind`) into `.claude/skills/`, compatible with Claude Code, Cursor, Gemini CLI, and Codex, so your AI assistant can write, verify, simulate, debug, and bind `.meta` specs out of the box.
+
+**Claude Code hooks.** `meta init --claude` installs two hooks:
 
 - `PreToolUse` → `meta hook claude-guard` refuses edits to protected files, and shell commands that would rewrite them, before they run.
 - `Stop` → `meta hook claude-stop` runs the gate when the agent tries to finish. If it fails, the agent report goes back to the agent and it keeps working. `--max-blocks N` hands control back to a human after N failed attempts.
@@ -309,14 +370,15 @@ or run `meta check --format github --base origin/main` anywhere (`--format sarif
 
 | Construct | Meaning |
 |---|---|
-| `type T = A \| B`, `type R { f: T }`, `Int where self >= 0` | Enums, records, refinement types |
+| `type T = A \| B`, `symmetric type N = N1 \| N2`, `Map<K, V>`, `Int where self >= 0` | Enums, nominal symmetry reduction, maps, records, refinement types |
 | `fn f(x: Int) -> Int = ...` | Pure, total function |
 | `law Name { forall x in T: p }` | Property that must hold |
 | `decision d(a: A, b: B) -> R { \| a \| b \| -> \| r \| ... }` | Decision table, proved complete and consistent |
-| `machine M { state, init, terminal, invariant, action { require, step, ensure } }` | State machine, model-checked |
-| `property P { a leads_to b }`, `eventually`, `always eventually`, `eventually always` | Liveness, checked under fairness |
-| `fair action`, `strong fair action`, `fault action` | What the scheduler must (or may only finitely often) do |
-| `action a() { var x: T = e  step s1 { ... }  step s2 { await p ... } }` | A non-atomic action: runs as a thread, interleaves, may crash |
+| `machine M { state { [ephemeral] f: T }, init, terminal, invariant, action }` | State machine, model-checked (with crash-reset `ephemeral` fields) |
+| `property P [assume { ... }] { always, eventually, until, unless, leads_to, possibly }` | Full LTL + CTL `possibly`, checked under global or per-property fairness |
+| `fair action`, `strong fair action`, `fault action`, `enabled(a)` | Scheduler fairness and one-step enabledness lookahead |
+| `action a() [weight N] [cost c = N] { ... }`, `expect prob(p) >= 99%`, `expect cost(c, p95) <= 200` | Exact Discrete-Time Markov Chain probabilities & latency/cost SLAs |
+| `action a() { var x: T = e  step s1 { choose v in xs  await p ... } }` | Multi-step threads, dynamic nondeterminism, interleavings and crashes |
 | `transition R { x >= old.x }`, `reachable G { p }` | Rules on every step; states that must be reachable |
 | `bind json "cmd"` / `bind cli "cmd {arg}"` | Hold an implementation to a table or machine |
 | `include "shared.meta"` | Share types, functions and laws |
@@ -333,9 +395,11 @@ Reference: [docs/language.md](docs/language.md). Diagnostics: [docs/diagnostics.
 
 ## Tooling
 
+- `meta sim` runs randomized Monte Carlo simulations with coverage histograms on large state spaces; `meta trace --steps "..." --extend N` replays concrete scenarios with field diffs (`Δ`) and fans out `N` steps ahead.
 - `meta fmt` formats specs canonically (tables aligned, comments kept).
 - `meta lsp` is a built-in language server: diagnostics with counterexamples as you type, hover, document symbols, formatting.
-- `meta compile --emit` produces `markdown` (living docs with Mermaid state diagrams and truth tables), `tla`, `smt2`, `dot` (the full explored state graph for Graphviz), `agent-prompt`, `json`, `plan` and `github-actions`.
+- `meta compile --emit` produces `html` (zero-dependency offline interactive State-Space & Trace Explorer), `scaffold-py|ts|go|rust` (typed MBT conformance adapters), `markdown` (living docs with Mermaid state diagrams and truth tables), `tla`, `smt2`, `dot` (Graphviz state graph), `agent-prompt`, `json`, `plan` and `github-actions`.
+- `meta init --skills` installs standard AI Agent Skills (`meta-spec`, `meta-verify`, `meta-debug`, `meta-bind`).
 - [editors/vscode](editors/vscode) has syntax highlighting.
 
 ## Match the gate to the stakes

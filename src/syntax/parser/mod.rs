@@ -22,6 +22,7 @@ pub fn parse(src: &str) -> Parsed {
         pos: 0,
         diags: lexed.diagnostics,
         no_in: false,
+        no_fat_arrow: false,
     };
     let items = p.parse_file();
     Parsed {
@@ -41,6 +42,7 @@ struct Parser<'a> {
     /// Set while parsing the value of `let x = value in body`, where `in`
     /// ends the value instead of being the membership operator.
     no_in: bool,
+    no_fat_arrow: bool,
 }
 
 const TOP_ITEMS: &[&str] = &["include", "let", "type", "fn", "law", "spec"];
@@ -61,6 +63,7 @@ const MACHINE_ITEMS: &[&str] = &[
     "property",
     "reachable",
     "transition",
+    "expect",
     "action",
     "fair",
     "strong",
@@ -271,7 +274,9 @@ impl<'a> Parser<'a> {
                 if let Some(l) = self.parse_let() {
                     items.push(Item::Let(l));
                 }
-            } else if self.at_kw("type") {
+            } else if self.at_kw("type")
+                || (self.at_kw("symmetric") && self.nth(1).kind == TokenKind::Ident("type".into()))
+            {
                 if let Some(t) = self.parse_type_decl() {
                     items.push(Item::Type(t));
                 }
@@ -429,7 +434,9 @@ impl<'a> Parser<'a> {
                 if let Some(l) = self.parse_let() {
                     items.push(SpecItem::Let(l));
                 }
-            } else if self.at_kw("type") {
+            } else if self.at_kw("type")
+                || (self.at_kw("symmetric") && self.nth(1).kind == TokenKind::Ident("type".into()))
+            {
                 if let Some(t) = self.parse_type_decl() {
                     items.push(SpecItem::Type(t));
                 }

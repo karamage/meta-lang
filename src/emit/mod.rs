@@ -14,9 +14,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::*;
 use crate::sema::{SemanticModel, Ty};
-use crate::syntax::ast::{Expr, QuantDomain, Temporal};
+use crate::syntax::ast::{Expr, QuantDomain};
 use crate::syntax::pretty;
 
+mod html;
+mod scaffold;
 mod smt;
 mod tla;
 
@@ -30,18 +32,28 @@ pub enum Emit {
     Tla,
     Smt2,
     Dot,
+    Html,
+    ScaffoldPy,
+    ScaffoldTs,
+    ScaffoldGo,
+    ScaffoldRust,
     AgentPrompt,
     GithubActions,
 }
 
 impl Emit {
-    pub const NAMES: [&'static str; 8] = [
+    pub const NAMES: [&'static str; 13] = [
         "plan",
         "json",
         "markdown",
         "tla",
         "smt2",
         "dot",
+        "html",
+        "scaffold-py",
+        "scaffold-ts",
+        "scaffold-go",
+        "scaffold-rust",
         "agent-prompt",
         "github-actions",
     ];
@@ -54,6 +66,11 @@ impl Emit {
             "tla" | "tlaplus" => Emit::Tla,
             "smt2" | "smt" | "smtlib2" => Emit::Smt2,
             "dot" | "graphviz" => Emit::Dot,
+            "html" | "explorer" => Emit::Html,
+            "scaffold-py" | "scaffold-python" => Emit::ScaffoldPy,
+            "scaffold-ts" | "scaffold-typescript" => Emit::ScaffoldTs,
+            "scaffold-go" => Emit::ScaffoldGo,
+            "scaffold-rust" | "scaffold-rs" => Emit::ScaffoldRust,
             "agent-prompt" | "prompt" | "agent" => Emit::AgentPrompt,
             "github-actions" | "gha" => Emit::GithubActions,
             _ => return None,
@@ -71,6 +88,11 @@ pub fn emit(gate: &Gate, spec_rel: &str, what: Emit) -> String {
         Emit::Markdown => markdown(gate, spec_rel),
         Emit::Tla => tla::tla(gate, spec_rel),
         Emit::Dot => dot(gate, spec_rel),
+        Emit::Html => html::html(gate, spec_rel),
+        Emit::ScaffoldPy => scaffold::scaffold(gate, spec_rel, scaffold::ScaffoldLang::Python),
+        Emit::ScaffoldTs => scaffold::scaffold(gate, spec_rel, scaffold::ScaffoldLang::TypeScript),
+        Emit::ScaffoldGo => scaffold::scaffold(gate, spec_rel, scaffold::ScaffoldLang::Go),
+        Emit::ScaffoldRust => scaffold::scaffold(gate, spec_rel, scaffold::ScaffoldLang::Rust),
         Emit::Smt2 => smt::smt2(gate, spec_rel),
         Emit::AgentPrompt => agent_prompt(gate, spec_rel),
         Emit::GithubActions => github_actions(gate, spec_rel),
@@ -286,6 +308,23 @@ fn markdown(gate: &Gate, spec_rel: &str) -> String {
                     w.name, w.steps
                 ));
             }
+            if let Some(mk) = &m.markov {
+                for c in &mk.costs {
+                    match (c.p50, c.p95, c.p99) {
+                        (Some(p50), Some(p95), Some(p99)) => out.push_str(&format!(
+                            "- **Cost `{}`**: mean `{:.2}` (p50 `{:.0}`, p95 `{:.0}`, p99 `{:.0}`)\n",
+                            c.name, c.mean, p50, p95, p99
+                        )),
+                        _ => out.push_str(&format!(
+                            "- **Cost `{}`**: mean `{:.2}`\n",
+                            c.name, c.mean
+                        )),
+                    }
+                }
+                for ex in &mk.expects_proved {
+                    out.push_str(&format!("- **Verified SLA**: `{ex}`\n"));
+                }
+            }
             out.push('\n');
 
             // Mermaid stateDiagram-v2!
@@ -438,19 +477,7 @@ fn agent_prompt(gate: &Gate, spec_rel: &str) -> String {
                 ));
             }
             for prop in &m.decl.properties {
-                let f = match &prop.formula {
-                    Temporal::Always(e) => format!("always {}", pretty::expr(e)),
-                    Temporal::Eventually(e) => format!("eventually {}", pretty::expr(e)),
-                    Temporal::AlwaysEventually(e) => {
-                        format!("always eventually {}", pretty::expr(e))
-                    }
-                    Temporal::EventuallyAlways(e) => {
-                        format!("eventually always {}", pretty::expr(e))
-                    }
-                    Temporal::LeadsTo(a, b) => {
-                        format!("{} leads_to {}", pretty::expr(a), pretty::expr(b))
-                    }
-                };
+                let f = pretty::temporal(&prop.formula);
                 out.push_str(&format!("- Property `{}`: `{f}`\n", prop.name.name));
             }
             for act in &m.decl.actions {
@@ -659,6 +686,10 @@ pub(super) fn collect_calls(e: &Expr, out: &mut BTreeSet<String>) {
             go(hi);
         }
         Expr::List(xs, _) | Expr::Set(xs, _) => xs.iter().for_each(go),
+        Expr::Map(entries, _) => entries.iter().for_each(|(k, v)| {
+            go(k);
+            go(v);
+        }),
         Expr::Record { fields, .. } => fields.iter().for_each(|(_, v)| go(v)),
         Expr::With { base, updates, .. } => {
             go(base);
@@ -712,7 +743,7 @@ fn dot(gate: &Gate, spec_rel: &str) -> String {
             ));
         }
         for (from, to, label) in &g.edges {
-            let style = if label.contains(" crashes before ") {
+            let style = if label.contains(" crashes ") {
                 ", style=dashed, color=firebrick"
             } else {
                 ""

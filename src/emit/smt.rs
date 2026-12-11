@@ -552,6 +552,7 @@ impl Smt<'_> {
             }
             Expr::List(..)
             | Expr::Set(..)
+            | Expr::Map(..)
             | Expr::Record { .. }
             | Expr::With { .. }
             | Expr::Index { .. }

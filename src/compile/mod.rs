@@ -39,6 +39,15 @@ pub fn compile(src: &Source) -> Compiled {
 /// Parse, resolve `include`s relative to `base_dir`, formally verify, and
 /// compile a spec into an executable [`Gate`].
 pub fn compile_with_dir(src: &Source, base_dir: Option<&Path>) -> Compiled {
+    compile_with_overrides(src, base_dir, &verify::VerifyOverrides::default())
+}
+
+/// Like [`compile_with_dir`], overriding machine search bounds from CLI flags.
+pub fn compile_with_overrides(
+    src: &Source,
+    base_dir: Option<&Path>,
+    overrides: &verify::VerifyOverrides,
+) -> Compiled {
     let parsed = parse(&src.text);
     if parsed.diagnostics.iter().any(Diagnostic::is_error) {
         return Compiled {
@@ -56,7 +65,11 @@ pub fn compile_with_dir(src: &Source, base_dir: Option<&Path>) -> Compiled {
     let sema_failed = diags.iter().any(Diagnostic::is_error);
 
     let proof = if !sema_failed {
-        let verified = verify::verify_model(&analyzed.model, early_tier != Tier::Prototype);
+        let verified = verify::verify_model_with_overrides(
+            &analyzed.model,
+            early_tier != Tier::Prototype,
+            overrides,
+        );
         diags.extend(verified.diagnostics);
         verified.proof
     } else {

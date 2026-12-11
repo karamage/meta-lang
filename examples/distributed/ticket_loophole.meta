@@ -1,0 +1,98 @@
+// Temporal business-rule verification: why state invariants aren't enough.
+//
+//   meta verify examples/distributed/ticket_loophole.meta
+//
+// Rule: a Basic ticket can never be refunded, even if the customer later
+// upgrades it to Flex. A plain invariant `not (tier == Basic and refunded)`
+// misses the upgrade-then-refund loophole because the ticket is Flex by the
+// time `refund()` runs. Full LTL checks every Basic ticket's entire future:
+//
+//   always (tier == Basic implies always not refunded)
+//
+// Try introducing the loophole: remove `require tier != Basic` (or allow
+// `upgrade` to set `tier = Flex` without recording `non_refundable = true`
+// and checking it in `refund`), and `meta verify` immediately catches the
+// 3-step loophole: buy(Basic) -> upgrade() -> refund().
+
+type Tier = Unbooked | Basic | Flex
+
+spec ticket-rules {
+  tier standard
+
+  req TKT-001 "Basic tickets are never refundable, even after an upgrade, while Flex tickets stay refundable" {
+    machine Ticket {
+      state {
+        tier: Tier,
+        booked: Bool,
+        non_refundable: Bool,
+        refunded: Bool,
+      }
+
+      init {
+        tier: Unbooked,
+        booked: false,
+        non_refundable: false,
+        refunded: false,
+      }
+
+      terminal {
+        refunded
+      }
+
+      // No refund before a ticket is booked (weak until / precedence).
+      property RefundOnlyAfterBooking {
+        not refunded unless booked
+      }
+
+      // Once a ticket was ever Basic, it can never be refunded in any future state.
+      property BasicNeverRefunded {
+        always (tier == Basic implies always not refunded)
+      }
+
+      // Every un-refunded Flex ticket that started as Flex can still be refunded.
+      property FlexCanRefund {
+        always ((booked and not non_refundable) and not refunded implies possibly refunded)
+      }
+
+      reachable UpgradedAndKept {
+        tier == Flex and non_refundable and not refunded
+      }
+
+      action buy_basic() {
+        require not booked
+        step {
+          tier = Basic
+          booked = true
+          non_refundable = true
+        }
+      }
+
+      action buy_flex() {
+        require not booked
+        step {
+          tier = Flex
+          booked = true
+          non_refundable = false
+        }
+      }
+
+      action upgrade() {
+        require booked and tier == Basic and not refunded
+        step {
+          tier = Flex
+        }
+      }
+
+      action refund() {
+        require booked and not non_refundable and not refunded
+        step {
+          refunded = true
+        }
+      }
+
+      verify {
+        deadlocks false
+      }
+    }
+  }
+}

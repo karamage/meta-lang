@@ -98,7 +98,7 @@
       "patterns": [
         {
           "name": "keyword.control.meta-lang",
-          "match": "\\b(tier|base|protect|doc|trace|file|files|added|lines|each|requires|run|cases|forall|runs|seed|expect|hint|advisory|layers|json|state|init|terminal|require|step|ensure|verify|bind|policy|traces|steps|depth|max_states|deadlocks|reachability|threads|crashes|var|await|fair|strong|fault|always|eventually|leads_to|if|then|else|match|with)\\b"
+          "match": "\\b(tier|base|protect|doc|trace|file|files|added|lines|each|requires|run|cases|forall|runs|seed|expect|hint|advisory|layers|json|state|init|terminal|require|step|ensure|verify|bind|policy|traces|steps|depth|max_states|deadlocks|reachability|threads|crashes|var|await|choose|fair|strong|fault|unfair|assume|always|eventually|leads_to|until|unless|possibly|symmetric|ephemeral|weight|cost|prob|if|then|else|match|with)\\b"
         },
         {
           "name": "keyword.operator.meta-lang",
@@ -114,11 +114,11 @@
         },
         {
           "name": "support.type.meta-lang",
-          "match": "\\b(Int|Bool|Str|List|Set|Option)\\b"
+          "match": "\\b(Int|Bool|Str|List|Set|Map|Option)\\b"
         },
         {
           "name": "support.function.meta-lang",
-          "match": "\\b(int|string|one_of|bool|Some|abs|min|max|clamp|len|is_empty|sum|starts_with|ends_with|is_some|is_none|unwrap_or|insert|remove|append|set_at|running|at)(?=\\s*\\()"
+          "match": "\\b(int|string|one_of|bool|Some|abs|min|max|clamp|len|is_empty|sum|starts_with|ends_with|is_some|is_none|unwrap_or|insert|remove|append|set_at|map|put|get|get_or|keys|values|running|at|enabled)(?=\\s*\\()"
         }
       ]
     },

@@ -406,6 +406,93 @@ fn examples_compile_and_are_formatted() {
     }
 }
 
+#[test]
+fn sim_trace_html_scaffold_and_skills_cli_commands() {
+    let r = Repo::new();
+    let escrow = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/escrow/escrow.meta"),
+    )
+    .unwrap();
+    r.write("escrow.meta", &escrow);
+
+    // 1. `meta sim`
+    let sim = r.meta(&["sim", "escrow.meta", "--runs", "50", "--seed", "7"]);
+    assert_eq!(sim.code(), 0, "{}", sim.all());
+    assert!(
+        sim.stdout().contains("PASS machine `Escrow`"),
+        "{}",
+        sim.stdout()
+    );
+    assert!(sim.stdout().contains("coverage:"), "{}", sim.stdout());
+
+    // 2. `meta trace` with `--extend 1`
+    let tr = r.meta(&[
+        "trace",
+        "escrow.meta",
+        "--steps",
+        "deposit(amount: 100), dispute()",
+        "--extend",
+        "1",
+    ]);
+    assert_eq!(tr.code(), 0, "{}", tr.all());
+    assert!(tr.stdout().contains("refund()"), "{}", tr.stdout());
+
+    // Blocked trace step exits 1 and lists available transitions.
+    let blocked = r.meta(&["trace", "escrow.meta", "--steps", "release()"]);
+    assert_eq!(blocked.code(), 1, "{}", blocked.all());
+    assert!(blocked.stdout().contains("BLOCKED"), "{}", blocked.stdout());
+
+    // 3. `meta verify` CLI override (`--depth 1` makes search bounded).
+    let bounded = r.meta(&["verify", "escrow.meta", "--depth", "1"]);
+    assert!(
+        bounded.all().contains("depth 1") || bounded.all().contains("E0536"),
+        "{}",
+        bounded.all()
+    );
+
+    // 4. `--emit html` produces self-contained offline explorer.
+    let html = r.meta(&["compile", "escrow.meta", "--emit", "html"]);
+    assert_eq!(html.code(), 0, "{}", html.all());
+    assert!(
+        html.stdout().contains("<!DOCTYPE html>"),
+        "{}",
+        html.stdout()
+    );
+    assert!(
+        html.stdout().contains("meta-lang State Explorer"),
+        "{}",
+        html.stdout()
+    );
+    assert!(
+        !html.stdout().contains("https://cdn."),
+        "should have zero CDN dependencies"
+    );
+
+    // 5. `--emit scaffold-py|ts|go|rust` all succeed.
+    for (emit, needle) in [
+        ("scaffold-py", "class EscrowAdapter:"),
+        ("scaffold-ts", "export class EscrowAdapter"),
+        ("scaffold-go", "type EscrowAdapter struct"),
+        ("scaffold-rust", "pub struct EscrowAdapter"),
+    ] {
+        let sc = r.meta(&["compile", "escrow.meta", "--emit", emit]);
+        assert_eq!(sc.code(), 0, "{emit}: {}", sc.all());
+        assert!(sc.stdout().contains(needle), "{emit}:\n{}", sc.stdout());
+    }
+
+    // 6. `meta init --skills` installs all 4 standard Agent Skills.
+    let sk = r.meta(&["init", "--skills"]);
+    assert_eq!(sk.code(), 0, "{}", sk.all());
+    for name in ["meta-spec", "meta-verify", "meta-debug", "meta-bind"] {
+        assert!(
+            r.path()
+                .join(format!(".claude/skills/{name}/SKILL.md"))
+                .exists(),
+            "missing skill {name}"
+        );
+    }
+}
+
 fn walk(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(rd) = std::fs::read_dir(dir) {

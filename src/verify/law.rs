@@ -100,6 +100,7 @@ pub fn verify_law(
                 QuantDomain::Expr(e) => match eval_expr(e, &empty_ctx) {
                     Ok(Val::List(xs)) => xs,
                     Ok(Val::Set(xs)) => xs.into_iter().collect(),
+                    Ok(Val::Map(entries)) => entries.into_keys().collect(),
                     Ok(Val::Range { lo, hi }) => partition_interval(lo, hi, &thresholds)
                         .into_iter()
                         .map(Val::Int)

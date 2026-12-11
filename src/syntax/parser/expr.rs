@@ -4,9 +4,11 @@ use super::*;
 
 impl Parser<'_> {
     pub(crate) fn parse_expr(&mut self) -> Option<Expr> {
-        let saved = std::mem::replace(&mut self.no_in, false);
+        let saved_in = std::mem::replace(&mut self.no_in, false);
+        let saved_fa = std::mem::replace(&mut self.no_fat_arrow, false);
         let e = self.parse_expr_bp(0);
-        self.no_in = saved;
+        self.no_in = saved_in;
+        self.no_fat_arrow = saved_fa;
         e
     }
 
@@ -108,7 +110,7 @@ impl Parser<'_> {
             TokenKind::IffArrow => Some((BinOp::Iff, 10, 11, 1)),
             TokenKind::Ident(s) if s == "iff" => Some((BinOp::Iff, 10, 11, 1)),
             // Right-associative logical implication: `A implies B implies C` == `A => (B => C)`
-            TokenKind::FatArrow => Some((BinOp::Implies, 20, 20, 1)),
+            TokenKind::FatArrow if !self.no_fat_arrow => Some((BinOp::Implies, 20, 20, 1)),
             TokenKind::Ident(s) if s == "implies" => Some((BinOp::Implies, 20, 20, 1)),
             TokenKind::PipePipe => Some((BinOp::Or, 30, 31, 1)),
             TokenKind::Ident(s) if s == "or" => Some((BinOp::Or, 30, 31, 1)),
@@ -292,8 +294,15 @@ impl Parser<'_> {
                 Some(Expr::List(items, start.to(end)))
             }
             TokenKind::LBrace => {
-                // Distinguish anonymous record `{ field: expr, ... }` vs set `{ e1, e2 }`.
-                if matches!(self.nth(1).kind, TokenKind::Ident(_))
+                // Distinguish empty map `{=>}`, anonymous record `{ field: expr }`,
+                // map `{ k => v, ... }`, and set `{ e1, e2 }`.
+                if self.nth(1).kind == TokenKind::FatArrow && self.nth(2).kind == TokenKind::RBrace
+                {
+                    let start = self.bump().span;
+                    self.bump(); // `=>`
+                    let end = self.bump().span; // `}`
+                    Some(Expr::Map(Vec::new(), start.to(end)))
+                } else if matches!(self.nth(1).kind, TokenKind::Ident(_))
                     && self.nth(2).kind == TokenKind::Colon
                 {
                     let start = self.bump().span;
@@ -306,17 +315,45 @@ impl Parser<'_> {
                     })
                 } else {
                     let start = self.bump().span;
-                    let mut items = Vec::new();
-                    while !self.at_eof() && self.cur().kind != TokenKind::RBrace {
-                        items.push(self.parse_expr()?);
-                        if self.cur().kind == TokenKind::Comma {
-                            self.bump();
-                        } else {
-                            break;
-                        }
+                    if self.cur().kind == TokenKind::RBrace {
+                        let end = self.bump().span;
+                        return Some(Expr::Set(Vec::new(), start.to(end)));
                     }
-                    let end = self.expect_punct(TokenKind::RBrace)?;
-                    Some(Expr::Set(items, start.to(end)))
+                    let saved_fa = std::mem::replace(&mut self.no_fat_arrow, true);
+                    let first = self.parse_expr_bp(0);
+                    self.no_fat_arrow = saved_fa;
+                    let first = first?;
+                    if self.cur().kind == TokenKind::FatArrow {
+                        self.bump();
+                        let first_v = self.parse_expr()?;
+                        let mut entries = vec![(first, first_v)];
+                        while self.cur().kind == TokenKind::Comma {
+                            self.bump();
+                            if self.cur().kind == TokenKind::RBrace {
+                                break;
+                            }
+                            let saved_fa = std::mem::replace(&mut self.no_fat_arrow, true);
+                            let k = self.parse_expr_bp(0);
+                            self.no_fat_arrow = saved_fa;
+                            let k = k?;
+                            self.expect_punct(TokenKind::FatArrow)?;
+                            let v = self.parse_expr()?;
+                            entries.push((k, v));
+                        }
+                        let end = self.expect_punct(TokenKind::RBrace)?;
+                        Some(Expr::Map(entries, start.to(end)))
+                    } else {
+                        let mut items = vec![first];
+                        while self.cur().kind == TokenKind::Comma {
+                            self.bump();
+                            if self.cur().kind == TokenKind::RBrace {
+                                break;
+                            }
+                            items.push(self.parse_expr()?);
+                        }
+                        let end = self.expect_punct(TokenKind::RBrace)?;
+                        Some(Expr::Set(items, start.to(end)))
+                    }
                 }
             }
             TokenKind::Ident(s) if s == "true" => Some(Expr::Bool(true, self.bump().span)),

@@ -250,14 +250,10 @@ impl Tla<'_> {
             format!("{p}FaultsStop => ")
         };
         for prop in &mac.properties {
-            let body = match &prop.formula {
-                Temporal::Always(e) => self.expr(e),
-                Temporal::Eventually(e) => self.expr(e).map(|e| format!("{guard}<>({e})")),
-                Temporal::AlwaysEventually(e) => self.expr(e).map(|e| format!("{guard}[]<>({e})")),
-                Temporal::EventuallyAlways(e) => self.expr(e).map(|e| format!("{guard}<>[]({e})")),
-                Temporal::LeadsTo(a, b) => self
-                    .expr(a)
-                    .and_then(|a| self.expr(b).map(|b| format!("{guard}(({a}) ~> ({b}))"))),
+            let body = if !prop.assumes.is_empty() {
+                Err("per-property `assume` overrides are not translated to TLA+".into())
+            } else {
+                self.temporal(&prop.formula, &guard)
             };
             match body {
                 Ok(b) => out.push_str(&format!("{p}{} == {b}\n", prop.name.name)),
@@ -289,6 +285,60 @@ impl Tla<'_> {
             }
         }
         out
+    }
+
+    fn temporal(&self, t: &Temporal, guard: &str) -> Tr {
+        if let Some(e) = t.as_safety_invariant() {
+            return self.expr(e);
+        }
+        fn inner(tla: &Tla<'_>, t: &Temporal) -> Tr {
+            match t {
+                Temporal::Atom(e) => tla.expr(e),
+                Temporal::Not(a) => Ok(format!("~({})", inner(tla, a)?)),
+                Temporal::And(a, b) => {
+                    Ok(format!("(({}) /\\ ({}))", inner(tla, a)?, inner(tla, b)?))
+                }
+                Temporal::Or(a, b) => {
+                    Ok(format!("(({}) \\/ ({}))", inner(tla, a)?, inner(tla, b)?))
+                }
+                Temporal::Implies(a, b) => {
+                    Ok(format!("(({}) => ({}))", inner(tla, a)?, inner(tla, b)?))
+                }
+                Temporal::Always(a) => Ok(format!("[]({})", inner(tla, a)?)),
+                Temporal::Eventually(a) => Ok(format!("<>({})", inner(tla, a)?)),
+                Temporal::LeadsTo(a, b) => {
+                    Ok(format!("(({}) ~> ({}))", inner(tla, a)?, inner(tla, b)?))
+                }
+                Temporal::Until(..) => Err("`until` is not supported by TLC".into()),
+                Temporal::Unless(..) => Err("`unless` is not supported by TLC".into()),
+                Temporal::Possibly(_) => {
+                    Err("`possibly` (CTL EF) cannot be expressed in TLA+".into())
+                }
+            }
+        }
+        match t {
+            Temporal::Always(a) if matches!(a.as_ref(), Temporal::Eventually(p) if matches!(p.as_ref(), Temporal::Atom(_))) =>
+            {
+                let Temporal::Eventually(p) = a.as_ref() else {
+                    unreachable!()
+                };
+                let Temporal::Atom(e) = p.as_ref() else {
+                    unreachable!()
+                };
+                self.expr(e).map(|e| format!("{guard}[]<>({e})"))
+            }
+            Temporal::Eventually(a) if matches!(a.as_ref(), Temporal::Always(p) if matches!(p.as_ref(), Temporal::Atom(_))) =>
+            {
+                let Temporal::Always(p) = a.as_ref() else {
+                    unreachable!()
+                };
+                let Temporal::Atom(e) = p.as_ref() else {
+                    unreachable!()
+                };
+                self.expr(e).map(|e| format!("{guard}<>[]({e})"))
+            }
+            _ => inner(self, t).map(|s| format!("{guard}{s}")),
+        }
     }
 
     fn action(&self, act: &ActionDecl) -> Tr {
@@ -495,6 +545,7 @@ impl Tla<'_> {
             },
             Expr::List(xs, _) => format!("<<{}>>", self.list(xs)?),
             Expr::Set(xs, _) => format!("{{{}}}", self.list(xs)?),
+            Expr::Map(..) => return Err("`Map` literals are not translated to TLA+".into()),
             Expr::Record { fields, .. } => {
                 let fs: Vec<String> = fields
                     .iter()

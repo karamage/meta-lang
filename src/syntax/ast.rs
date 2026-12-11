@@ -89,6 +89,7 @@ pub struct Let {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypeDecl {
     pub name: Ident,
+    pub symmetric: bool,
     pub def: TypeDef,
     pub span: Span,
 }
@@ -107,6 +108,8 @@ pub enum TypeDef {
 pub struct FieldDecl {
     pub name: Ident,
     pub ty: TypeExpr,
+    /// `ephemeral` state field: resets to its `init` value on a node crash.
+    pub ephemeral: bool,
     pub span: Span,
 }
 
@@ -228,6 +231,7 @@ pub enum Expr {
     Var(Ident),
     List(Vec<Expr>, Span),
     Set(Vec<Expr>, Span),
+    Map(Vec<(Expr, Expr)>, Span),
     Record {
         ty: Option<Ident>,
         fields: Vec<(Ident, Expr)>,
@@ -302,6 +306,7 @@ impl Expr {
             | Expr::Bool(_, s)
             | Expr::List(_, s)
             | Expr::Set(_, s)
+            | Expr::Map(_, s)
             | Expr::Record { span: s, .. }
             | Expr::With { span: s, .. }
             | Expr::Field { span: s, .. }
@@ -487,10 +492,11 @@ pub struct LocalDecl {
     pub span: Span,
 }
 
-/// One atomic `step [label] { await p  field = e ... }` of an action.
+/// One atomic `step [label] { [choose x in e ...] [await p] field = e ... }` of an action.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StepBlock {
     pub label: Option<Ident>,
+    pub choices: Vec<(Ident, Expr)>,
     pub await_: Option<Expr>,
     pub assigns: Vec<(Ident, Expr)>,
     pub span: Span,
@@ -501,6 +507,10 @@ pub struct ActionDecl {
     pub name: Ident,
     pub fairness: Fairness,
     pub params: Vec<Param>,
+    /// Optional Markov transition weight (`weight N`, default 1).
+    pub weight: Option<(u64, Span)>,
+    /// Optional performance / reward counters (`cost latency = 20, retries = 1`).
+    pub costs: Vec<(Ident, i64, Span)>,
     pub locals: Vec<LocalDecl>,
     pub require: Option<Expr>,
     /// Zero steps: relational (`ensure` only). One: atomic. More: the action
@@ -536,38 +546,117 @@ impl ActionDecl {
 /// A temporal formula over states, checked on infinite behaviours.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Temporal {
-    /// `always p`: p holds in every reachable state.
-    Always(Expr),
-    /// `eventually p`: every fair behaviour reaches a p-state.
-    Eventually(Expr),
-    /// `always eventually p`: p holds infinitely often.
-    AlwaysEventually(Expr),
-    /// `eventually always p`: from some point on, p holds forever.
-    EventuallyAlways(Expr),
-    /// `p leads_to q`: whenever p holds, q holds then or later.
-    LeadsTo(Expr, Expr),
+    /// A state predicate evaluated in the current state.
+    Atom(Expr),
+    /// `not F`
+    Not(Box<Temporal>),
+    /// `F and G`
+    And(Box<Temporal>, Box<Temporal>),
+    /// `F or G`
+    Or(Box<Temporal>, Box<Temporal>),
+    /// `F implies G`
+    Implies(Box<Temporal>, Box<Temporal>),
+    /// `always F` (□F): F holds in every state of the run.
+    Always(Box<Temporal>),
+    /// `eventually F` (◇F): F holds in some state, now or later.
+    Eventually(Box<Temporal>),
+    /// `F until G` (strong until: G eventually holds, and F holds before it).
+    Until(Box<Temporal>, Box<Temporal>),
+    /// `F unless G` (weak until: F holds before G, or forever if G never holds).
+    Unless(Box<Temporal>, Box<Temporal>),
+    /// `F leads_to G` (□(F → ◇G)): whenever F holds, G holds then or later.
+    LeadsTo(Box<Temporal>, Box<Temporal>),
+    /// `possibly P` (CTL EF P): some crash-free path from the state reaches P.
+    Possibly(Box<Temporal>),
 }
 
 impl Temporal {
+    /// Collect every state-predicate expression in this temporal formula.
     pub fn exprs(&self) -> Vec<&Expr> {
+        let mut out = Vec::new();
+        self.collect_exprs(&mut out);
+        out
+    }
+
+    fn collect_exprs<'a>(&'a self, out: &mut Vec<&'a Expr>) {
         match self {
-            Temporal::Always(e)
-            | Temporal::Eventually(e)
-            | Temporal::AlwaysEventually(e)
-            | Temporal::EventuallyAlways(e) => vec![e],
-            Temporal::LeadsTo(a, b) => vec![a, b],
+            Temporal::Atom(e) => out.push(e),
+            Temporal::Not(a)
+            | Temporal::Always(a)
+            | Temporal::Eventually(a)
+            | Temporal::Possibly(a) => a.collect_exprs(out),
+            Temporal::And(a, b)
+            | Temporal::Or(a, b)
+            | Temporal::Implies(a, b)
+            | Temporal::Until(a, b)
+            | Temporal::Unless(a, b)
+            | Temporal::LeadsTo(a, b) => {
+                a.collect_exprs(out);
+                b.collect_exprs(out);
+            }
+        }
+    }
+
+    /// Plain `always <state predicate>`: checked as a state invariant during BFS.
+    pub fn as_safety_invariant(&self) -> Option<&Expr> {
+        match self {
+            Temporal::Always(inner) => match inner.as_ref() {
+                Temporal::Atom(e) => Some(e),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
     pub fn is_liveness(&self) -> bool {
-        !matches!(self, Temporal::Always(_))
+        self.as_safety_invariant().is_none()
     }
+
+    pub fn has_temporal_op(&self) -> bool {
+        match self {
+            Temporal::Atom(_) => false,
+            Temporal::Not(a) => a.has_temporal_op(),
+            Temporal::And(a, b) | Temporal::Or(a, b) | Temporal::Implies(a, b) => {
+                a.has_temporal_op() || b.has_temporal_op()
+            }
+            Temporal::Always(_)
+            | Temporal::Eventually(_)
+            | Temporal::Until(..)
+            | Temporal::Unless(..)
+            | Temporal::LeadsTo(..)
+            | Temporal::Possibly(_) => true,
+        }
+    }
+
+    pub fn has_linear_temporal_op(&self) -> bool {
+        match self {
+            Temporal::Atom(_) => false,
+            Temporal::Not(a) | Temporal::Possibly(a) => a.has_linear_temporal_op(),
+            Temporal::And(a, b) | Temporal::Or(a, b) | Temporal::Implies(a, b) => {
+                a.has_linear_temporal_op() || b.has_linear_temporal_op()
+            }
+            Temporal::Always(_)
+            | Temporal::Eventually(_)
+            | Temporal::Until(..)
+            | Temporal::Unless(..)
+            | Temporal::LeadsTo(..) => true,
+        }
+    }
+}
+
+/// Per-property fairness override (`assume { fault delete, fair restore }`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FairnessOverride {
+    pub action: Ident,
+    pub fairness: Fairness,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PropertyDecl {
     pub name: Ident,
     pub title: Option<StrLit>,
+    pub assumes: Vec<FairnessOverride>,
     pub formula: Temporal,
     pub span: Span,
 }
@@ -582,6 +671,61 @@ pub struct VerifyCfg {
     pub threads: Option<(usize, Span)>,
     /// A running multi-step action may crash between any two of its steps.
     pub crashes: Option<(bool, Span)>,
+    pub span: Span,
+}
+
+/// Comparison operator for quantitative Markov expectations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuantCmp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+}
+
+impl QuantCmp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            QuantCmp::Lt => "<",
+            QuantCmp::Le => "<=",
+            QuantCmp::Gt => ">",
+            QuantCmp::Ge => ">=",
+            QuantCmp::Eq => "==",
+        }
+    }
+
+    pub fn holds(self, actual: f64, bound: f64) -> bool {
+        const EPS: f64 = 1e-9;
+        match self {
+            QuantCmp::Lt => actual < bound - EPS,
+            QuantCmp::Le => actual <= bound + EPS,
+            QuantCmp::Gt => actual > bound + EPS,
+            QuantCmp::Ge => actual >= bound - EPS,
+            QuantCmp::Eq => (actual - bound).abs() <= 1e-6,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum QuantMetric {
+    /// `prob(<predicate>)`: stationary or absorption probability that `<predicate>` holds.
+    Prob(Expr),
+    /// `cost(<counter>)` or `cost(<counter>, p50|p90|p95|p99)`: expected or percentile cost.
+    Cost {
+        counter: Ident,
+        percentile: Option<u8>,
+    },
+}
+
+/// Quantitative SLA / Markov assertion inside a `machine`:
+/// `expect prob(status == Succeeded) >= 0.99` or `expect cost(latency, p95) <= 300`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuantExpectDecl {
+    pub metric: QuantMetric,
+    pub cmp: QuantCmp,
+    pub bound: f64,
+    pub bound_text: String,
     pub span: Span,
 }
 
@@ -600,6 +744,8 @@ pub struct MachineDecl {
     pub reachables: Vec<InvariantDecl>,
     /// `transition Name { p }`: p (with `old.f` for the pre-state) holds on every step.
     pub transitions: Vec<InvariantDecl>,
+    /// `expect prob(...) >= 0.99` / `expect cost(latency) <= 50`
+    pub expects: Vec<QuantExpectDecl>,
     pub actions: Vec<ActionDecl>,
     pub verify_cfg: Option<Box<VerifyCfg>>,
     pub bind: Option<BindDecl>,

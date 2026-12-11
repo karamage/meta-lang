@@ -6,6 +6,74 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use super::*;
 
 impl Mc<'_> {
+    /// Compute the set of action names enabled in `state` (ignoring depth,
+    /// max_states and thread caps; excluding crashes).
+    pub(super) fn enabled_set(&self, state: &StateMap) -> BTreeSet<Val> {
+        let mut enabled = BTreeSet::new();
+        let mut guard_ctx = EvalCtx::with_vars(self.model, state.clone());
+        for (ai, act) in self.mac.actions.iter().enumerate() {
+            let mut is_enabled = false;
+            for args in &self.arg_tuples[ai] {
+                if let Some(req) = &act.require {
+                    for (k, v) in args {
+                        guard_ctx.vars.insert(k.clone(), v.clone());
+                    }
+                    let ok = matches!(eval_expr(req, &guard_ctx), Ok(Val::Bool(true)));
+                    for (k, _) in args {
+                        guard_ctx.vars.remove(k);
+                    }
+                    if !ok {
+                        continue;
+                    }
+                }
+                if act.steps.is_empty() {
+                    is_enabled = true;
+                    break;
+                }
+                let Ok(locals) = self.init_locals(ai, state, args) else {
+                    continue;
+                };
+                if act.is_multi_step() {
+                    if matches!(
+                        self.run_step_branches(ai, 0, state, args, &locals),
+                        Ok(v) if !v.is_empty()
+                    ) {
+                        is_enabled = true;
+                        break;
+                    }
+                } else {
+                    if let Ok(branches) = self.run_atomic_branches(ai, state, args, &locals) {
+                        if !branches.is_empty() {
+                            is_enabled = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if is_enabled {
+                enabled.insert(Val::Str(act.name.name.clone()));
+            }
+        }
+        enabled
+    }
+
+    pub(super) fn pred_ctx(&self, state: &StateMap) -> EvalCtx<'_> {
+        let mut vars = state.clone();
+        if self.uses_enabled {
+            vars.insert(ENABLED_KEY.into(), Val::Set(self.enabled_set(state)));
+        }
+        EvalCtx::with_vars(self.model, vars)
+    }
+
+    pub(super) fn eval_pred_in(&self, expr: &Expr, state: &StateMap) -> Result<bool, String> {
+        let ctx = self.pred_ctx(state);
+        match eval_expr(expr, &ctx) {
+            Ok(Val::Bool(b)) => Ok(b),
+            Ok(other) => Err(format!("expected `Bool`, got `{}`", other.display())),
+            Err(e) => Err(e.message),
+        }
+    }
+
     pub(super) fn thread_record(
         &self,
         act: usize,
@@ -55,53 +123,133 @@ impl Mc<'_> {
         Some((act, args, pc, locals))
     }
 
-    /// Run step `idx` of `act`. `Ok(None)` when its `await` is false.
-    pub(super) fn run_step(
+    /// Evaluate one step across all `choose` combinations. Returns `(next_state,
+    /// next_locals, chosen_bindings)` for every branch where `await` holds.
+    pub(super) fn run_step_branches(
         &self,
         act: usize,
         idx: usize,
         state: &StateMap,
         args: &ArgList,
-        locals: &mut StateMap,
-    ) -> Result<Option<StateMap>, StepErr> {
+        locals: &StateMap,
+    ) -> Result<Vec<(StateMap, StateMap, ArgList)>, StepErr> {
         let decl = &self.mac.actions[act];
         let st = &decl.steps[idx];
-        let mut vars = state.clone();
-        vars.extend(args.iter().cloned());
-        vars.extend(locals.clone());
-        let ctx = EvalCtx::with_vars(self.model, vars);
-        if let Some(aw) = &st.await_ {
-            match eval_expr(aw, &ctx) {
-                Ok(Val::Bool(true)) => {}
-                Ok(_) => return Ok(None),
-                Err(e) => {
-                    return Err(StepErr {
-                        code: "E0530",
-                        msg: e.message,
-                        span: aw.span(),
-                    })
+        let mut base_vars = state.clone();
+        base_vars.extend(args.iter().cloned());
+        base_vars.extend(locals.clone());
+
+        let mut envs: Vec<(BTreeMap<String, Val>, ArgList)> = vec![(base_vars, Vec::new())];
+        for (cvar, cexpr) in &st.choices {
+            let mut next_envs = Vec::new();
+            for (vars, chosen) in envs {
+                let ctx = EvalCtx::with_vars(self.model, vars.clone());
+                let coll = eval_expr(cexpr, &ctx).map_err(|e| StepErr {
+                    code: "E0530",
+                    msg: e.message,
+                    span: cexpr.span(),
+                })?;
+                let items: Vec<Val> = match coll {
+                    Val::List(xs) => xs,
+                    Val::Set(xs) => xs.into_iter().collect(),
+                    Val::Map(entries) => entries.into_keys().collect(),
+                    Val::Range { lo, hi } => {
+                        if hi < lo {
+                            Vec::new()
+                        } else {
+                            (lo..=hi).take(64).map(Val::Int).collect()
+                        }
+                    }
+                    other => {
+                        return Err(StepErr {
+                            code: "E0530",
+                            msg: format!(
+                                "`choose` expected a collection or range, got `{}`",
+                                other.display()
+                            ),
+                            span: cexpr.span(),
+                        })
+                    }
+                };
+                for item in items {
+                    let mut v2 = vars.clone();
+                    v2.insert(cvar.name.clone(), item.clone());
+                    let mut c2 = chosen.clone();
+                    c2.push((cvar.name.clone(), item));
+                    next_envs.push((v2, c2));
                 }
             }
-        }
-        let mut writes = Vec::with_capacity(st.assigns.len());
-        for (f, e) in &st.assigns {
-            let v = eval_expr(e, &ctx).map_err(|err| StepErr {
-                code: "E0532",
-                msg: err.message,
-                span: e.span(),
-            })?;
-            writes.push((f.name.clone(), v));
-        }
-        let mut next = state.clone();
-        for (f, v) in writes {
-            match locals.get_mut(&f) {
-                Some(slot) => *slot = v,
-                None => {
-                    next.insert(f, v);
-                }
+            envs = next_envs;
+            if envs.is_empty() {
+                return Ok(Vec::new());
             }
         }
-        Ok(Some(next))
+
+        let mut results = Vec::new();
+        for (vars, chosen) in envs {
+            let ctx = EvalCtx::with_vars(self.model, vars);
+            if let Some(aw) = &st.await_ {
+                match eval_expr(aw, &ctx) {
+                    Ok(Val::Bool(true)) => {}
+                    Ok(_) => continue,
+                    Err(e) => {
+                        return Err(StepErr {
+                            code: "E0530",
+                            msg: e.message,
+                            span: aw.span(),
+                        })
+                    }
+                }
+            }
+            let mut writes = Vec::with_capacity(st.assigns.len());
+            for (f, e) in &st.assigns {
+                let v = eval_expr(e, &ctx).map_err(|err| StepErr {
+                    code: "E0532",
+                    msg: err.message,
+                    span: e.span(),
+                })?;
+                writes.push((f.name.clone(), v));
+            }
+            let mut next = state.clone();
+            let mut next_locals = locals.clone();
+            for (f, v) in writes {
+                match next_locals.get_mut(&f) {
+                    Some(slot) => *slot = v,
+                    None => {
+                        next.insert(f, v);
+                    }
+                }
+            }
+            results.push((next, next_locals, chosen));
+        }
+        Ok(results)
+    }
+
+    /// Run all steps of `act` sequentially (atomic view), branching on any `choose`.
+    pub(super) fn run_atomic_branches(
+        &self,
+        act: usize,
+        state: &StateMap,
+        args: &ArgList,
+        init_locals: &StateMap,
+    ) -> Result<Vec<(StateMap, ArgList)>, StepErr> {
+        let mut states: Vec<(StateMap, StateMap, ArgList)> =
+            vec![(state.clone(), init_locals.clone(), Vec::new())];
+        for idx in 0..self.mac.actions[act].steps.len() {
+            let mut next_states = Vec::new();
+            for (cur, locs, chosen) in states {
+                for (ns, nl, ch) in self.run_step_branches(act, idx, &cur, args, &locs)? {
+                    let mut all_ch = chosen.clone();
+                    all_ch.extend(ch);
+                    next_states.push((ns, nl, all_ch));
+                }
+            }
+            states = next_states;
+            if states.is_empty() {
+                break;
+            }
+        }
+        Ok(states.into_iter().map(|(s, _, ch)| (s, ch)).collect())
     }
 
     pub(super) fn init_locals(
@@ -167,56 +315,47 @@ impl Mc<'_> {
                         out.push(Succ {
                             act: ai,
                             args: args.clone(),
+                            choices: Vec::new(),
                             kind,
                             next,
                         });
                     }
                     continue;
                 }
-                let mut locals = self.init_locals(ai, state, args).map_err(fail)?;
+                let locals = self.init_locals(ai, state, args).map_err(fail)?;
                 if kind == EdgeKind::Start {
                     if threads.len() >= self.max_threads {
                         continue;
                     }
-                    let Some(mut next) = self
-                        .run_step(ai, 0, state, args, &mut locals)
+                    for (mut next, next_locals, choices) in self
+                        .run_step_branches(ai, 0, state, args, &locals)
                         .map_err(fail)?
-                    else {
-                        continue;
-                    };
-                    let mut ts = threads.clone();
-                    ts.push(self.thread_record(ai, args, 1, locals));
-                    ts.sort();
-                    next.insert(THREADS_KEY.into(), Val::List(ts));
-                    out.push(Succ {
-                        act: ai,
-                        args: args.clone(),
-                        kind,
-                        next,
-                    });
+                    {
+                        let mut ts = threads.clone();
+                        ts.push(self.thread_record(ai, args, 1, next_locals));
+                        ts.sort();
+                        next.insert(THREADS_KEY.into(), Val::List(ts));
+                        out.push(Succ {
+                            act: ai,
+                            args: args.clone(),
+                            choices,
+                            kind,
+                            next,
+                        });
+                    }
                     continue;
                 }
                 // Atomic: run every step back to back.
-                let mut cur = state.clone();
-                let mut blocked = false;
-                for idx in 0..act.steps.len() {
-                    match self
-                        .run_step(ai, idx, &cur, args, &mut locals)
-                        .map_err(fail)?
-                    {
-                        Some(n) => cur = n,
-                        None => {
-                            blocked = true;
-                            break;
-                        }
-                    }
-                }
-                if !blocked {
+                for (next, choices) in self
+                    .run_atomic_branches(ai, state, args, &locals)
+                    .map_err(fail)?
+                {
                     out.push(Succ {
                         act: ai,
                         args: args.clone(),
+                        choices,
                         kind,
-                        next: cur,
+                        next,
                     });
                 }
             }
@@ -228,7 +367,7 @@ impl Mc<'_> {
             if !seen.insert(t.clone()) {
                 continue;
             }
-            let Some((ai, args, pc, mut locals)) = self.decode_thread(t) else {
+            let Some((ai, args, pc, locals)) = self.decode_thread(t) else {
                 continue;
             };
             let mut rest = threads.clone();
@@ -241,24 +380,52 @@ impl Mc<'_> {
                 out.push(Succ {
                     act: ai,
                     args: args.clone(),
+                    choices: Vec::new(),
                     kind: EdgeKind::Crash(pc),
                     next,
                 });
             }
             let kind = EdgeKind::Step(pc);
-            let stepped = self
-                .run_step(ai, pc, state, &args, &mut locals)
+            let branches = self
+                .run_step_branches(ai, pc, state, &args, &locals)
                 .map_err(|e| (e, ai, args.clone(), kind))?;
-            if let Some(mut next) = stepped {
+            for (mut next, next_locals, choices) in branches {
+                let mut next_ts = rest.clone();
                 if pc + 1 < self.mac.actions[ai].steps.len() {
-                    rest.push(self.thread_record(ai, &args, pc + 1, locals));
-                    rest.sort();
+                    next_ts.push(self.thread_record(ai, &args, pc + 1, next_locals));
+                    next_ts.sort();
                 }
-                next.insert(THREADS_KEY.into(), Val::List(rest));
+                next.insert(THREADS_KEY.into(), Val::List(next_ts));
                 out.push(Succ {
                     act: ai,
-                    args,
+                    args: args.clone(),
+                    choices,
                     kind,
+                    next,
+                });
+            }
+        }
+
+        // Node crash when `crashes true` and `ephemeral` fields exist: resets every
+        // ephemeral field back to its `init` value and drops all running threads.
+        if self.crashes && mode == Mode::Interleaved && !self.ephemeral_init.is_empty() {
+            let ephemeral_dirty = self
+                .ephemeral_init
+                .iter()
+                .any(|(k, init_v)| state.get(k) != Some(init_v));
+            if ephemeral_dirty || !threads.is_empty() {
+                let mut next = state.clone();
+                for (k, init_v) in &self.ephemeral_init {
+                    next.insert(k.clone(), init_v.clone());
+                }
+                if state.contains_key(THREADS_KEY) {
+                    next.insert(THREADS_KEY.into(), Val::List(Vec::new()));
+                }
+                out.push(Succ {
+                    act: 0,
+                    args: Vec::new(),
+                    choices: Vec::new(),
+                    kind: EdgeKind::NodeCrash,
                     next,
                 });
             }
@@ -370,7 +537,7 @@ impl Mc<'_> {
             let (succs, disabled) = match self.successors(&cur, mode) {
                 Ok(r) => r,
                 Err((e, act, args, kind)) => {
-                    let label = self.edge_label(act, &args, kind);
+                    let label = self.edge_label(act, &args, &[], kind);
                     diags.push(
                         Diagnostic::error(e.code, e.msg, e.span).note(self.trace_note(
                             &ex,
@@ -391,19 +558,20 @@ impl Mc<'_> {
             for Succ {
                 act,
                 args,
+                choices,
                 kind,
                 next,
             } in succs
             {
                 let decl = &mac.actions[act];
-                if !matches!(kind, EdgeKind::Crash(_)) {
+                if !kind.is_crash() {
                     progress = true;
                 }
                 if matches!(kind, EdgeKind::Atomic | EdgeKind::Start) {
                     ex.action_hits[act] += 1;
                 }
                 ex.transitions += 1;
-                let label = || self.edge_label(act, &args, kind);
+                let label = || self.edge_label(act, &args, &choices, kind);
 
                 // Field types.
                 for (fname, fty) in &self.fields {
@@ -460,7 +628,7 @@ impl Mc<'_> {
                 }
 
                 // Invariants and `always` properties, all evaluated in one context.
-                let next_ctx = EvalCtx::with_vars(self.model, next.clone());
+                let next_ctx = self.pred_ctx(&next);
                 for (name, expr, what) in &safety {
                     let verdict = match eval_expr(expr, &next_ctx) {
                         Ok(Val::Bool(b)) => Ok(b),
@@ -487,8 +655,8 @@ impl Mc<'_> {
                                         "strengthen `{}`'s `require` guard or fix its `step` transition",
                                         decl.name.name
                                     ),
-                                    EdgeKind::Crash(_) => format!(
-                                        "`{}` crashed part-way; make the steps before the crash leave a consistent state, or merge them into one step",
+                                    EdgeKind::Crash(_) | EdgeKind::NodeCrash => format!(
+                                        "`{}` crashed part-way; make the steps before the crash leave a consistent state (or persist ephemeral state), or merge them into one step",
                                         decl.name.name
                                     ),
                                     _ => format!(
@@ -546,18 +714,25 @@ impl Mc<'_> {
                     }
                 }
 
+                // Canonicalize successor state under nominal symmetry when active.
+                let canonical_next = if self.symmetry.is_active() && mode == Mode::Interleaved {
+                    self.symmetry.canonicalize(&next)
+                } else {
+                    next
+                };
+
                 // Record the edge (and the state, when it is new and within bounds).
-                let next_sid = if let Some(&existing) = visited.get(&next) {
+                let next_sid = if let Some(&existing) = visited.get(&canonical_next) {
                     existing
                 } else if depth < max_depth && ex.states.len() < max_states {
                     let id = ex.states.len();
-                    ex.states.push(next.clone());
+                    ex.states.push(canonical_next.clone());
                     ex.depths.push(depth + 1);
                     ex.parents.push(Some((sid, ex.adj[sid].len())));
                     ex.adj.push(Vec::new());
                     ex.complete.push(true);
                     ex.disabled.push(Vec::new());
-                    visited.insert(next, id);
+                    visited.insert(canonical_next, id);
                     queue.push_back(id);
                     id
                 } else {
@@ -573,6 +748,7 @@ impl Mc<'_> {
                 ex.adj[sid].push(Edge {
                     act,
                     args,
+                    choices,
                     kind,
                     to: next_sid,
                 });
@@ -640,15 +816,33 @@ impl Mc<'_> {
         Some(ex)
     }
 
-    pub(super) fn edge_label(&self, act: usize, args: &[(String, Val)], kind: EdgeKind) -> String {
+    pub(super) fn edge_label(
+        &self,
+        act: usize,
+        args: &[(String, Val)],
+        choices: &[(String, Val)],
+        kind: EdgeKind,
+    ) -> String {
+        if kind == EdgeKind::NodeCrash {
+            return "node crashes (ephemeral state reset)".into();
+        }
         let decl = &self.mac.actions[act];
         let call = fmt_call(&decl.name.name, args);
-        match kind {
+        let mut s = match kind {
             EdgeKind::Atomic => call,
             EdgeKind::Start => format!("{call}.{}", decl.step_label(0)),
             EdgeKind::Step(i) => format!("{call}.{}", decl.step_label(i)),
             EdgeKind::Crash(i) => format!("{call} crashes before `{}`", decl.step_label(i)),
+            EdgeKind::NodeCrash => unreachable!(),
+        };
+        if !choices.is_empty() {
+            let cs: Vec<String> = choices
+                .iter()
+                .map(|(k, v)| format!("{k}={}", v.display()))
+                .collect();
+            s.push_str(&format!(" [{}]", cs.join(", ")));
         }
+        s
     }
 
     /// The shortest trace to `sid`, optionally followed by one more step and
@@ -674,7 +868,7 @@ impl Mc<'_> {
             let n = i + 1;
             out.push_str(&format!(
                 "  step  {n}:          {}\n  state {n}:          {}\n",
-                self.edge_label(e.act, &e.args, e.kind),
+                self.edge_label(e.act, &e.args, &e.choices, e.kind),
                 fmt_state(&ex.states[e.to])
             ));
         }

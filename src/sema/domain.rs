@@ -55,6 +55,12 @@ pub fn collect_expr_ints(expr: &Expr, out: &mut BTreeSet<i64>) {
                 collect_expr_ints(a, out);
             }
         }
+        Expr::Map(entries, _) => {
+            for (k, v) in entries {
+                collect_expr_ints(k, out);
+                collect_expr_ints(v, out);
+            }
+        }
         Expr::Record { fields, .. } => {
             for (_, v) in fields {
                 collect_expr_ints(v, out);
@@ -153,6 +159,12 @@ pub fn collect_expr_strs(expr: &Expr, out: &mut BTreeSet<String>) {
         Expr::Call { args, .. } | Expr::List(args, _) | Expr::Set(args, _) => {
             for a in args {
                 collect_expr_strs(a, out);
+            }
+        }
+        Expr::Map(entries, _) => {
+            for (k, v) in entries {
+                collect_expr_strs(k, out);
+                collect_expr_strs(v, out);
             }
         }
         Expr::Record { fields, .. } => {

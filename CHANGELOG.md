@@ -8,6 +8,14 @@ Concurrency and liveness, after a study of [FizzBee](https://github.com/fizzbee-
 
 ### Formal models
 
+- Full LTL temporal logic + branching `possibly`: `property` now accepts arbitrary nested formulas with `until`, `unless` (weak until), `implies`, `and`, `or`, `not`, `always`, `eventually`, `leads_to`, and CTL `possibly` (crash-free reachability), checked via a Vardi–Wolper generalized Büchi automaton with Emerson–Lei fair SCC refinement.
+- Per-property fairness assumptions: `property Name assume { fault a, fair b, strong fair c, unfair d } { ... }` checks a property under different scheduler assumptions without duplicating the machine (E0527).
+- `enabled(action)` state predicate for one-step lookahead (`ENABLED`-style safety and liveness properties, ignoring search bounds and excluding crashes).
+- `Map<K, V>` first-class immutable map type with `{=>}` / `{ k => v }` literals, indexing (`m[k]`), `k in m`, `forall k in m`, and builtins `map`, `put`, `get`, `get_or`, `remove`, `keys`, `values`, `contains`, `len`, `is_empty`.
+- Nominal symmetry reduction: `symmetric type Node = N1 | N2 | N3` canonicalizes states during exploration for up to `N!` state-space reduction, with an automatic soundness guard (`W0545`) when a literal variant is referenced.
+- Durable vs volatile state: `ephemeral` fields in `machine state { ... }` reset to their `init` values on node crashes when `crashes true` is enabled.
+- Nondeterministic `choose x in collection` inside `step` blocks for state-dependent branching (disables the step when empty).
+- Probabilistic & performance modeling: `weight N` and `cost counter = N` on actions plus quantitative SLA assertions `expect prob(p) >= 99%`, `expect cost(latency) <= 60`, `expect cost(latency, p95) <= 200` (E0542), solved directly via exact Discrete-Time Markov Chain analysis (absorption / steady-state distribution, mean cost, and `p50`/`p90`/`p95`/`p99` absorption percentiles).
 - Liveness: `property` with `eventually p`, `always eventually p`, `eventually always p`, `p leads_to q` (and `always p`). Checked on the explored graph by searching for fair strongly connected components (Emerson–Lei); a violation (E0540) is reported as a lasso, a trace followed by the loop that repeats forever, with a hint that names the action whose fairness would rule it out.
 - Fairness, with TLA+ semantics: `fair action` (weak), `strong fair action` and `fault action` (may happen only finitely often, so it never closes a counterexample loop).
 - Multi-step actions: several `step label { ... }` blocks make an action non-atomic. It runs as a thread, other actions interleave between its steps, `var` declares thread-local variables, and `await p` blocks a step until `p` holds. `verify { threads N }` bounds the running threads (default 2) and `verify { crashes true }` lets a thread crash between any two steps.
@@ -18,7 +26,13 @@ Concurrency and liveness, after a study of [FizzBee](https://github.com/fizzbee-
 - `bind` tests multi-step actions in their sequential view.
 - `--emit tla` adds `WF_vars`/`SF_vars` for fair actions, temporal properties as operators (guarded by `FaultsStop` when the machine has `fault` actions), `transition` rules as `[][...]_vars` and `reachable` goals as invariants to falsify. TLC agrees with `meta verify` on all 144 combinations of fairness, faults and temporal operators in `scripts/tlc-crosscheck.py`. Machines with multi-step actions are left out.
 - `--emit dot`: the explored state graph of every machine for Graphviz.
-- `examples/concurrency/`: an inventory race with crashes and a bound Python implementation, a lock-ordering deadlock, and retries under faults. The escrow example gains a `Settles` liveness property.
+- `--emit html` (`explorer`): zero-dependency, offline interactive HTML State-Space & Trace Explorer with field diffs, keyboard navigation, SVG state graph, and Markov analytics.
+- `--emit scaffold-py|scaffold-ts|scaffold-go|scaffold-rust`: typed Model-Based Testing adapter scaffolds implementing `meta-machine/v1` and `meta-decision/v1`.
+- `meta sim`: randomized Monte Carlo state-machine simulator with coverage histograms and weighted sampling for large models.
+- `meta trace`: guided trace replay with field diffs (`Δ`) and `--extend N` lookahead.
+- `meta verify --depth N --max-states N --threads N --crashes true|false`: override search bounds from the CLI without editing the spec.
+- `meta init --skills`: install standard AI Coding Assistant Agent Skills (`meta-spec`, `meta-verify`, `meta-debug`, `meta-bind`) into `.claude/skills/`.
+- Showcase examples: `examples/concurrency/` (inventory race, lock-ordering deadlock, retries), `examples/distributed/` (WAL + ephemeral cache crash recovery with symmetry reduction, temporal ticket loophole), and `examples/performance/` (payment gateway Markov SLA).
 
 ### Fixes
 

@@ -23,8 +23,9 @@ const EXIT_ERROR: u8 = 2;
     about = "Formally verify specifications and compile them into deterministic Quality Gates.",
     long_about = "meta-lang is a formal specification language that verifies your spec first\n\
                   (refinement types, algebraic laws, exhaustive/conflict-free decision tables,\n\
-                  bounded model-checked state machines) and compiles it directly into an\n\
-                  executable Quality Gate for your codebase, CI, and AI coding agents.",
+                  concurrent state machines with full LTL + possibly + symmetry reduction,\n\
+                  and exact Markov chain probability/latency SLAs) and compiles it directly\n\
+                  into an executable Quality Gate for your codebase, CI, and AI coding agents.",
     after_help = "Exit codes: 0 = verified / gate passed, 1 = gate failed, 2 = spec or usage error.\n\
                   Docs: https://github.com/karamage/meta-lang"
 )]
@@ -45,6 +46,10 @@ struct Cli {
 enum Cmd {
     /// Formally verify types, laws, decision tables, and state machines without running commands.
     Verify(VerifyArgs),
+    /// Run randomized Monte Carlo simulations of state machines to hunt bugs at scale.
+    Sim(SimArgs),
+    /// Replay a guided trace step-by-step and optionally fan out N steps ahead.
+    Trace(TraceArgs),
     /// Formally verify the spec, compile it, and execute the full Quality Gate.
     Check(CheckArgs),
     /// Compile the spec and emit derived artifacts (markdown, tla, smt2, agent-prompt, json, plan, github-actions).
@@ -79,6 +84,60 @@ struct VerifyArgs {
     /// Output format: human, agent, json, github or sarif.
     #[arg(long, short, default_value = "human", value_parser = parse_format)]
     format: Format,
+    /// Override `verify { depth N }` for every machine in this run.
+    #[arg(long)]
+    depth: Option<usize>,
+    /// Override `verify { max_states N }` for every machine in this run.
+    #[arg(long)]
+    max_states: Option<usize>,
+    /// Override `verify { threads N }` for every machine in this run.
+    #[arg(long)]
+    threads: Option<usize>,
+    /// Override `verify { crashes true|false }` for every machine in this run.
+    #[arg(long)]
+    crashes: Option<bool>,
+}
+
+#[derive(Args)]
+struct SimArgs {
+    #[command(flatten)]
+    spec: SpecArgs,
+    /// Specific machine to simulate (default: all machines in the spec).
+    #[arg(long, short)]
+    machine: Option<String>,
+    /// Number of independent random runs.
+    #[arg(long, default_value_t = 200)]
+    runs: usize,
+    /// Maximum steps per run.
+    #[arg(long, default_value_t = 50)]
+    steps: usize,
+    /// Deterministic PRNG seed.
+    #[arg(long, default_value_t = 2026)]
+    seed: u64,
+    /// Output format: human or json.
+    #[arg(long, short, default_value = "human", value_parser = ["human", "json"])]
+    format: String,
+}
+
+#[derive(Args)]
+struct TraceArgs {
+    #[command(flatten)]
+    spec: SpecArgs,
+    /// Specific machine to trace (default: first machine in the spec).
+    #[arg(long, short)]
+    machine: Option<String>,
+    /// Comma- or newline-separated action labels to replay (e.g. "deposit(amount: 100), release()").
+    #[arg(long, short)]
+    steps: Option<String>,
+    /// Read trace steps from a file (one per line; `#` lines are comments).
+    #[arg(long, short = 'F')]
+    file: Option<PathBuf>,
+    /// Explore N additional steps after the trace finishes and list enabled continuations.
+    #[arg(long, default_value_t = 0)]
+    extend: usize,
+    /// Output format: human or json.
+    #[arg(long, short, default_value = "human", value_parser = ["human", "json"])]
+    format: String,
 }
 
 #[derive(Args)]
@@ -109,7 +168,7 @@ struct CheckArgs {
 struct CompileArgs {
     #[command(flatten)]
     spec: SpecArgs,
-    /// What to emit: plan, json, markdown, tla, smt2, agent-prompt or github-actions.
+    /// What to emit: plan, json, markdown, tla, smt2, dot, html, scaffold-py|ts|go|rust, agent-prompt or github-actions.
     #[arg(long, short, default_value = "plan", value_parser = parse_emit)]
     emit: Emit,
     /// Write the output to a file instead of stdout.
@@ -146,7 +205,13 @@ struct InitArgs {
     /// Also install Claude Code hooks into .claude/settings.json.
     #[arg(long)]
     claude: bool,
-    /// Overwrite an existing spec.
+    /// Install AI coding assistant Agent Skills (meta-spec, meta-verify, meta-debug, meta-bind).
+    #[arg(long)]
+    skills: bool,
+    /// Target directory for --skills (default: .claude/skills).
+    #[arg(long, default_value = ".claude/skills")]
+    skills_dir: PathBuf,
+    /// Overwrite an existing spec or existing skill files.
     #[arg(long)]
     force: bool,
 }
@@ -187,6 +252,8 @@ fn main() -> ExitCode {
     let color_err = decide(std::io::stderr().is_terminal());
     let code = match cli.command {
         Cmd::Verify(a) => cmd_verify(a, color_out, color_err),
+        Cmd::Sim(a) => cmd_sim(a, color_out, color_err),
+        Cmd::Trace(a) => cmd_trace(a, color_out, color_err),
         Cmd::Check(a) => cmd_check(a, color_out, color_err),
         Cmd::Compile(a) => cmd_compile(a, color_err),
         Cmd::Lsp => match lsp::serve_stdio() {
@@ -212,7 +279,13 @@ fn cmd_verify(a: VerifyArgs, color_out: bool, color_err: bool) -> u8 {
         Ok(l) => l,
         Err(e) => return fail(&e, color_err),
     };
-    let compiled = loaded.compile();
+    let overrides = meta_lang::verify::VerifyOverrides {
+        depth: a.depth,
+        max_states: a.max_states,
+        threads: a.threads,
+        crashes: a.crashes,
+    };
+    let compiled = loaded.compile_with_overrides(&overrides);
     if compiled.has_errors() {
         let text =
             report::render_diagnostics(&compiled.diagnostics, &loaded.src, a.format, color_out);
@@ -236,6 +309,268 @@ fn cmd_verify(a: VerifyArgs, color_out: bool, color_err: bool) -> u8 {
         report::render_verify(&gate, &loaded.spec_rel, a.format, color_out)
     );
     EXIT_PASS
+}
+
+fn cmd_sim(a: SimArgs, color_out: bool, color_err: bool) -> u8 {
+    let loaded = match driver::load(&a.spec.spec, a.spec.root.as_deref()) {
+        Ok(l) => l,
+        Err(e) => return fail(&e, color_err),
+    };
+    let model = match loaded.analyze() {
+        Ok(m) => m,
+        Err(diags) => {
+            eprint!(
+                "{}",
+                report::render_diagnostics(&diags, &loaded.src, Format::Human, color_err)
+            );
+            return EXIT_ERROR;
+        }
+    };
+    let machines: Vec<_> = model
+        .machines
+        .iter()
+        .map(|(_, m)| m)
+        .filter(|m| a.machine.as_deref().is_none_or(|n| m.name.name == n))
+        .collect();
+    if machines.is_empty() {
+        return fail("no matching `machine` found in spec", color_err);
+    }
+    let opts = meta_lang::verify::machine::sim::SimOptions {
+        runs: a.runs.max(1),
+        steps: a.steps.max(1),
+        seed: a.seed,
+    };
+    let mut reports = Vec::new();
+    let mut failed = false;
+    for mac in machines {
+        match meta_lang::verify::machine::sim::simulate_machine(mac, &model, &opts) {
+            Ok(rep) => {
+                if rep.violation.is_some() {
+                    failed = true;
+                }
+                reports.push(rep);
+            }
+            Err(e) => return fail(&e, color_err),
+        }
+    }
+    if a.format == "json" {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&reports).expect("serializes")
+        );
+    } else {
+        for r in &reports {
+            if let Some(v) = &r.violation {
+                println!(
+                    "{} machine `{}` failed during simulation (run {}, step {}, seed {})",
+                    paint("FAIL", Tone::Error, color_out),
+                    r.machine,
+                    v.run,
+                    v.step,
+                    r.seed
+                );
+                println!("  [{}] {}", v.code, v.message);
+                println!("  state 0 (init): {}", v.init);
+                for (i, st) in v.trace.iter().enumerate() {
+                    println!("  step  {}:        {}", i + 1, st.action);
+                    println!("  state {}:        {}", i + 1, st.state);
+                }
+            } else {
+                println!(
+                    "{} machine `{}`: {} runs, {} steps, {} unique states, {} terminal (seed {})",
+                    paint("PASS", Tone::Ok, color_out),
+                    r.machine,
+                    r.runs,
+                    r.total_steps,
+                    r.unique_states,
+                    r.terminals_reached,
+                    r.seed
+                );
+                let hits: Vec<String> = r
+                    .action_hits
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                println!("  coverage: {}", hits.join(", "));
+                let unhit: Vec<&str> = r
+                    .action_hits
+                    .iter()
+                    .filter(|(_, v)| **v == 0)
+                    .map(|(k, _)| k.as_str())
+                    .collect();
+                if !unhit.is_empty() {
+                    println!(
+                        "  {} never fired: {}",
+                        paint("note:", Tone::Warn, color_out),
+                        unhit.join(", ")
+                    );
+                }
+                if !r.cost_means.is_empty() {
+                    let cs: Vec<String> = r
+                        .cost_means
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v:.2}"))
+                        .collect();
+                    println!("  empirical mean cost: {}", cs.join(", "));
+                }
+            }
+        }
+    }
+    if failed {
+        EXIT_FAIL
+    } else {
+        EXIT_PASS
+    }
+}
+
+fn parse_trace_steps(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        // Split on `;` or top-level `,` outside parentheses/brackets.
+        let mut cur = String::new();
+        let mut depth = 0usize;
+        for ch in trimmed.chars() {
+            match ch {
+                '(' | '[' | '{' => {
+                    depth += 1;
+                    cur.push(ch);
+                }
+                ')' | ']' | '}' => {
+                    depth = depth.saturating_sub(1);
+                    cur.push(ch);
+                }
+                ';' | ',' if depth == 0 => {
+                    let s = cur.trim();
+                    if !s.is_empty() {
+                        out.push(s.to_string());
+                    }
+                    cur.clear();
+                }
+                _ => cur.push(ch),
+            }
+        }
+        let s = cur.trim();
+        if !s.is_empty() {
+            out.push(s.to_string());
+        }
+    }
+    out
+}
+
+fn cmd_trace(a: TraceArgs, color_out: bool, color_err: bool) -> u8 {
+    let loaded = match driver::load(&a.spec.spec, a.spec.root.as_deref()) {
+        Ok(l) => l,
+        Err(e) => return fail(&e, color_err),
+    };
+    let model = match loaded.analyze() {
+        Ok(m) => m,
+        Err(diags) => {
+            eprint!(
+                "{}",
+                report::render_diagnostics(&diags, &loaded.src, Format::Human, color_err)
+            );
+            return EXIT_ERROR;
+        }
+    };
+    let mac = model
+        .machines
+        .iter()
+        .map(|(_, m)| m)
+        .find(|m| a.machine.as_deref().is_none_or(|n| m.name.name == n));
+    let Some(mac) = mac else {
+        return fail("no matching `machine` found in spec", color_err);
+    };
+    let raw_steps = match (&a.steps, &a.file) {
+        (Some(s), _) => s.clone(),
+        (None, Some(path)) => match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => return fail(&format!("cannot read {}: {e}", path.display()), color_err),
+        },
+        (None, None) => String::new(),
+    };
+    let wanted = parse_trace_steps(&raw_steps);
+    let extend = if wanted.is_empty() && a.extend == 0 {
+        1
+    } else {
+        a.extend
+    };
+    let rep = match meta_lang::verify::machine::sim::run_guided_trace(mac, &model, &wanted, extend)
+    {
+        Ok(r) => r,
+        Err(e) => return fail(&e, color_err),
+    };
+    if a.format == "json" {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).expect("serializes")
+        );
+    } else {
+        println!(
+            "{} machine `{}`",
+            paint("trace", Tone::Strong, color_out),
+            rep.machine
+        );
+        println!("  state 0 (init): {}", rep.init);
+        for (i, st) in rep.steps.iter().enumerate() {
+            println!(
+                "  step  {}:        {}",
+                i + 1,
+                paint(&st.action, Tone::Accent, color_out)
+            );
+            println!("  state {}:        {}", i + 1, st.state);
+            if !st.diff.is_empty() {
+                println!(
+                    "                  {}",
+                    paint(&format!("Δ {}", st.diff.join(", ")), Tone::Dim, color_out)
+                );
+            }
+        }
+        if let Some(b) = &rep.blocked_at {
+            println!(
+                "{} step {} `{}` is not enabled in the current state",
+                paint("BLOCKED", Tone::Warn, color_out),
+                b.index,
+                b.requested
+            );
+            if b.available.is_empty() {
+                println!("  available transitions: (none)");
+            } else {
+                println!("  available transitions:");
+                for av in &b.available {
+                    println!("    - {av}");
+                }
+            }
+        }
+        if let Some(v) = &rep.violation {
+            println!(
+                "{} [{}] {}",
+                paint("VIOLATION", Tone::Error, color_out),
+                v.code,
+                v.message
+            );
+        }
+        if !rep.extensions.is_empty() {
+            println!(
+                "\n{} ({} reachable continuation{} within {extend} step(s)):",
+                paint("next", Tone::Ok, color_out),
+                rep.extensions.len(),
+                if rep.extensions.len() == 1 { "" } else { "s" }
+            );
+            for ext in &rep.extensions {
+                let term = if ext.terminal { " [terminal]" } else { "" };
+                println!("  -> {}  =>  {}{term}", ext.path.join(" -> "), ext.state);
+            }
+        }
+    }
+    if rep.violation.is_some() || rep.blocked_at.is_some() {
+        EXIT_FAIL
+    } else {
+        EXIT_PASS
+    }
 }
 
 fn cmd_check(a: CheckArgs, color_out: bool, color_err: bool) -> u8 {
@@ -491,7 +826,7 @@ fn cmd_init(a: InitArgs, color: bool) -> u8 {
         .unwrap_or_else(|| DEFAULT_SPEC.into());
     let project = init::detect(&dir_abs);
     if a.spec.exists() && !a.force {
-        if !a.claude {
+        if !a.claude && !a.skills {
             return fail(
                 &format!(
                     "{} already exists (use --force to overwrite)",
@@ -500,7 +835,7 @@ fn cmd_init(a: InitArgs, color: bool) -> u8 {
                 color,
             );
         }
-    } else {
+    } else if !a.skills || a.force || !a.spec.exists() {
         if let Err(e) = std::fs::write(&a.spec, init::template(&dir_abs, project)) {
             return fail(&format!("cannot write {}: {e}", a.spec.display()), color);
         }
@@ -524,6 +859,33 @@ fn cmd_init(a: InitArgs, color: bool) -> u8 {
                 paint("ok", Tone::Ok, color),
                 settings.display()
             ),
+            Err(e) => return fail(&e, color),
+        }
+    }
+    if a.skills {
+        let skills_root = if a.skills_dir.is_absolute() {
+            a.skills_dir.clone()
+        } else {
+            dir.join(&a.skills_dir)
+        };
+        match meta_lang::skills::install_skills(&skills_root, a.force) {
+            Ok(written) if written.is_empty() => println!(
+                "{} {} already up to date ({} skills)",
+                paint("ok", Tone::Ok, color),
+                skills_root.display(),
+                meta_lang::skills::SKILLS.len()
+            ),
+            Ok(written) => {
+                println!(
+                    "{} {} Agent Skills into {}",
+                    paint("installed", Tone::Ok, color),
+                    written.len(),
+                    skills_root.display()
+                );
+                for p in written {
+                    println!("  {}", p.display());
+                }
+            }
             Err(e) => return fail(&e, color),
         }
     }

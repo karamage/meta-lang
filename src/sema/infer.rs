@@ -76,6 +76,20 @@ impl Checker {
                 }
                 Ty::Set(Box::new(elem))
             }
+            Expr::Map(entries, _) => {
+                let Some((fk, fv)) = entries.first() else {
+                    return Ty::Map(Box::new(Ty::Unknown), Box::new(Ty::Unknown));
+                };
+                let kty = self.infer_expr(fk, env);
+                let vty = self.infer_expr(fv, env);
+                for (k, v) in &entries[1..] {
+                    let kt = self.infer_expr(k, env);
+                    let vt = self.infer_expr(v, env);
+                    self.expect_ty(&kty, &kt, k.span(), "map literal key");
+                    self.expect_ty(&vty, &vt, v.span(), "map literal value");
+                }
+                Ty::Map(Box::new(kty), Box::new(vty))
+            }
             Expr::Record { ty, fields, span } => {
                 if let Some(tname) = ty {
                     let Some(rdef) = self.model.records.get(&tname.name).cloned() else {
@@ -229,9 +243,15 @@ impl Checker {
             Expr::Index { base, index, span } => {
                 let bty = self.infer_expr(base, env);
                 let ity = self.infer_expr(index, env);
-                self.expect_ty(&Ty::Int, &ity, index.span(), "list index");
                 match bty.base() {
-                    Ty::List(inner) => (**inner).clone(),
+                    Ty::List(inner) => {
+                        self.expect_ty(&Ty::Int, &ity, index.span(), "list index");
+                        (**inner).clone()
+                    }
+                    Ty::Map(k, v) => {
+                        self.expect_ty(k, &ity, index.span(), "map key");
+                        (**v).clone()
+                    }
                     Ty::Unknown => Ty::Unknown,
                     other => {
                         self.diags.push(Diagnostic::error(
@@ -288,6 +308,9 @@ impl Checker {
                             Ty::Range => self.expect_ty(&Ty::Int, &l, lhs.span(), "`in` range"),
                             Ty::List(elem) | Ty::Set(elem) => {
                                 self.expect_ty(elem, &l, lhs.span(), "`in` collection")
+                            }
+                            Ty::Map(k, _) => {
+                                self.expect_ty(k, &l, lhs.span(), "`in` map")
                             }
                             Ty::Str => self.expect_ty(&Ty::Str, &l, lhs.span(), "`in` string"),
                             Ty::Unknown => {}
@@ -352,6 +375,7 @@ impl Checker {
                             match dty.base() {
                                 Ty::Range => Ty::Int,
                                 Ty::List(inner) | Ty::Set(inner) => (**inner).clone(),
+                                Ty::Map(k, _) => (**k).clone(),
                                 Ty::Unknown => Ty::Unknown,
                                 other => {
                                     self.diags.push(Diagnostic::error(
@@ -480,6 +504,40 @@ impl Checker {
         }
     }
 
+    /// `enabled(action)`: true when `action` has at least one enabled transition from the state.
+    pub(super) fn check_enabled_query(&mut self, func: &Ident, args: &[Expr], span: Span) {
+        let Some(actions) = self.machine_actions.as_ref() else {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0526",
+                    "`enabled(...)` can only be used inside a `machine`",
+                    span,
+                )
+                .help("use `enabled(action)` inside an invariant, property or `reachable` goal"),
+            );
+            return;
+        };
+        let [Expr::Var(act)] = args else {
+            self.diags.push(Diagnostic::error(
+                "E0526",
+                "`enabled` expects one action name, e.g. `enabled(refund)`",
+                span,
+            ));
+            return;
+        };
+        if !actions.contains_key(&act.name) {
+            let mut d = Diagnostic::error(
+                "E0526",
+                format!("unknown action `{}` in `{}`", act.name, func.name),
+                act.span,
+            );
+            if let Some(s) = suggest(&act.name, actions.keys().map(String::as_str)) {
+                d = d.help(format!("did you mean `{s}`?"));
+            }
+            self.diags.push(d);
+        }
+    }
+
     pub(super) fn infer_call(
         &mut self,
         func: &Ident,
@@ -487,6 +545,10 @@ impl Checker {
         span: Span,
         env: &BTreeMap<String, Ty>,
     ) -> Ty {
+        if func.name == "enabled" && !self.model.fns.contains_key(&func.name) {
+            self.check_enabled_query(func, args, span);
+            return Ty::Bool;
+        }
         if matches!(func.name.as_str(), "running" | "at")
             && !self.model.fns.contains_key(&func.name)
         {
@@ -544,13 +606,13 @@ impl Checker {
                 if check_arity(self, 1)
                     && !matches!(
                         arg_tys[0].base(),
-                        Ty::List(_) | Ty::Set(_) | Ty::Str | Ty::Unknown
+                        Ty::List(_) | Ty::Set(_) | Ty::Map(..) | Ty::Str | Ty::Unknown
                     )
                 {
                     self.diags.push(Diagnostic::error(
                         "E0230",
                         format!(
-                            "`len` expects `List`, `Set` or `Str`, found `{}`",
+                            "`len` expects `List`, `Set`, `Map` or `Str`, found `{}`",
                             arg_tys[0].display()
                         ),
                         args[0].span(),
@@ -562,13 +624,13 @@ impl Checker {
                 if check_arity(self, 1)
                     && !matches!(
                         arg_tys[0].base(),
-                        Ty::List(_) | Ty::Set(_) | Ty::Str | Ty::Unknown
+                        Ty::List(_) | Ty::Set(_) | Ty::Map(..) | Ty::Str | Ty::Unknown
                     )
                 {
                     self.diags.push(Diagnostic::error(
                         "E0230",
                         format!(
-                            "`is_empty` expects `List`, `Set` or `Str`, found `{}`",
+                            "`is_empty` expects `List`, `Set`, `Map` or `Str`, found `{}`",
                             arg_tys[0].display()
                         ),
                         args[0].span(),
@@ -603,6 +665,9 @@ impl Checker {
                         }
                         Ty::List(inner) | Ty::Set(inner) => {
                             self.expect_ty(inner, &arg_tys[1], args[1].span(), "`contains`")
+                        }
+                        Ty::Map(k, _) => {
+                            self.expect_ty(k, &arg_tys[1], args[1].span(), "`contains`")
                         }
                         Ty::Unknown => {}
                         other => self.diags.push(Diagnostic::error(
@@ -650,6 +715,10 @@ impl Checker {
                             self.expect_ty(inner, &arg_tys[1], args[1].span(), &func.name);
                             return Ty::List(inner.clone());
                         }
+                        Ty::Map(k, v) if func.name == "remove" => {
+                            self.expect_ty(k, &arg_tys[1], args[1].span(), "`remove`");
+                            return Ty::Map(k.clone(), v.clone());
+                        }
                         Ty::Unknown => return Ty::Unknown,
                         other => self.diags.push(Diagnostic::error(
                             "E0230",
@@ -681,6 +750,105 @@ impl Checker {
                         other => self.diags.push(Diagnostic::error(
                             "E0230",
                             format!("`set_at` expects a `List`, found `{}`", other.display()),
+                            args[0].span(),
+                        )),
+                    }
+                }
+                Ty::Unknown
+            }
+            "map" => {
+                check_arity(self, 0);
+                Ty::Map(Box::new(Ty::Unknown), Box::new(Ty::Unknown))
+            }
+            "put" => {
+                if check_arity(self, 3) {
+                    match arg_tys[0].base() {
+                        Ty::Map(k, v) => {
+                            self.expect_ty(k, &arg_tys[1], args[1].span(), "`put` key");
+                            self.expect_ty(v, &arg_tys[2], args[2].span(), "`put` value");
+                            let kt = if matches!(k.base(), Ty::Unknown) {
+                                arg_tys[1].base().clone()
+                            } else {
+                                (**k).clone()
+                            };
+                            let vt = if matches!(v.base(), Ty::Unknown) {
+                                arg_tys[2].base().clone()
+                            } else {
+                                (**v).clone()
+                            };
+                            return Ty::Map(Box::new(kt), Box::new(vt));
+                        }
+                        Ty::Unknown => return Ty::Unknown,
+                        other => self.diags.push(Diagnostic::error(
+                            "E0230",
+                            format!("`put` expects a `Map`, found `{}`", other.display()),
+                            args[0].span(),
+                        )),
+                    }
+                }
+                Ty::Unknown
+            }
+            "get" => {
+                if check_arity(self, 2) {
+                    match arg_tys[0].base() {
+                        Ty::Map(k, v) => {
+                            self.expect_ty(k, &arg_tys[1], args[1].span(), "`get` key");
+                            return Ty::Option(v.clone());
+                        }
+                        Ty::Unknown => return Ty::Unknown,
+                        other => self.diags.push(Diagnostic::error(
+                            "E0230",
+                            format!("`get` expects a `Map`, found `{}`", other.display()),
+                            args[0].span(),
+                        )),
+                    }
+                }
+                Ty::Unknown
+            }
+            "get_or" => {
+                if check_arity(self, 3) {
+                    match arg_tys[0].base() {
+                        Ty::Map(k, v) => {
+                            self.expect_ty(k, &arg_tys[1], args[1].span(), "`get_or` key");
+                            self.expect_ty(v, &arg_tys[2], args[2].span(), "`get_or` default");
+                            return if matches!(v.base(), Ty::Unknown) {
+                                arg_tys[2].base().clone()
+                            } else {
+                                (**v).clone()
+                            };
+                        }
+                        Ty::Unknown => return Ty::Unknown,
+                        other => self.diags.push(Diagnostic::error(
+                            "E0230",
+                            format!("`get_or` expects a `Map`, found `{}`", other.display()),
+                            args[0].span(),
+                        )),
+                    }
+                }
+                Ty::Unknown
+            }
+            "keys" => {
+                if check_arity(self, 1) {
+                    match arg_tys[0].base() {
+                        Ty::Map(k, _) => return Ty::Set(k.clone()),
+                        Ty::Unknown => return Ty::Unknown,
+                        other => self.diags.push(Diagnostic::error(
+                            "E0230",
+                            format!("`keys` expects a `Map`, found `{}`", other.display()),
+                            args[0].span(),
+                        )),
+                    }
+                }
+                Ty::Unknown
+            }
+            "values" => {
+                if check_arity(self, 1) {
+                    match arg_tys[0].base() {
+                        Ty::Map(_, v) => return Ty::List(v.clone()),
+                        Ty::Unknown => return Ty::Unknown,
+                        other => self.diags.push(Diagnostic::error(
+                            "E0230",
+                            format!("`values` expects a `Map`, found `{}`", other.display()),
                             args[0].span(),
                         )),
                     }

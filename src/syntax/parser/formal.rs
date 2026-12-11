@@ -4,14 +4,28 @@ use super::*;
 
 impl Parser<'_> {
     pub(super) fn parse_type_decl(&mut self) -> Option<TypeDecl> {
-        let start = self.expect_kw("type")?;
+        let sym_span = self.eat_kw("symmetric");
+        let symmetric = sym_span.is_some();
+        let kw_span = self.expect_kw("type")?;
+        let start = sym_span.unwrap_or(kw_span);
         let name = self.parse_ident("a type name")?;
         if self.cur().kind == TokenKind::LBrace {
+            if symmetric {
+                self.diags.push(Diagnostic::error(
+                    "E0044",
+                    format!(
+                        "`symmetric` applies only to enum types, not record `{}`",
+                        name.name
+                    ),
+                    start.to(name.span),
+                ));
+            }
             self.bump();
-            let fields = self.parse_field_decls()?;
+            let fields = self.parse_field_decls(false)?;
             let end = self.expect_punct(TokenKind::RBrace)?;
             return Some(TypeDecl {
                 name,
+                symmetric: false,
                 def: TypeDef::Record(fields),
                 span: start.to(end),
             });
@@ -37,29 +51,51 @@ impl Parser<'_> {
             let end = variants.last().expect("non-empty").span;
             return Some(TypeDecl {
                 name,
+                symmetric,
                 def: TypeDef::Enum(variants),
                 span: start.to(end),
             });
+        }
+        if symmetric {
+            self.diags.push(Diagnostic::error(
+                "E0044",
+                format!(
+                    "`symmetric` applies only to enum types, not alias `{}`",
+                    name.name
+                ),
+                start.to(name.span),
+            ));
         }
         let ty = self.parse_type_expr()?;
         let end = ty.span();
         Some(TypeDecl {
             name,
+            symmetric: false,
             def: TypeDef::Alias(ty),
             span: start.to(end),
         })
     }
 
-    pub(super) fn parse_field_decls(&mut self) -> Option<Vec<FieldDecl>> {
+    pub(super) fn parse_field_decls(&mut self, allow_ephemeral: bool) -> Option<Vec<FieldDecl>> {
         let mut fields = Vec::new();
         while !self.at_eof() && self.cur().kind != TokenKind::RBrace {
+            let eph_span = if allow_ephemeral
+                && self.at_kw("ephemeral")
+                && matches!(self.nth(1).kind, TokenKind::Ident(_))
+                && self.nth(2).kind == TokenKind::Colon
+            {
+                self.eat_kw("ephemeral")
+            } else {
+                None
+            };
             let f_name = self.parse_ident("a field name")?;
             self.expect_punct(TokenKind::Colon)?;
             let ty = self.parse_type_expr()?;
-            let span = f_name.span.to(ty.span());
+            let span = eph_span.unwrap_or(f_name.span).to(ty.span());
             fields.push(FieldDecl {
                 name: f_name,
                 ty,
+                ephemeral: eph_span.is_some(),
                 span,
             });
             if self.cur().kind == TokenKind::Comma {
@@ -517,6 +553,7 @@ impl Parser<'_> {
         let mut properties = Vec::new();
         let mut reachables = Vec::new();
         let mut transitions = Vec::new();
+        let mut expects = Vec::new();
         let mut actions = Vec::new();
         let mut verify_cfg = None;
         let mut bind = None;
@@ -535,7 +572,7 @@ impl Parser<'_> {
                     self.bump();
                 }
                 self.expect_punct(TokenKind::LBrace)?;
-                state = self.parse_field_decls()?;
+                state = self.parse_field_decls(true)?;
                 self.expect_punct(TokenKind::RBrace)?;
             } else if self.at_kw("init") {
                 let kw = self.bump().span;
@@ -556,6 +593,8 @@ impl Parser<'_> {
                 transitions.push(self.parse_named_pred("transition")?);
             } else if self.at_kw("property") {
                 properties.push(self.parse_property_decl()?);
+            } else if self.at_kw("expect") {
+                expects.push(self.parse_quant_expect()?);
             } else if self.at_kw("action")
                 || self.at_kw("fair")
                 || self.at_kw("fault")
@@ -600,6 +639,7 @@ impl Parser<'_> {
             properties,
             reachables,
             transitions,
+            expects,
             actions,
             verify_cfg,
             bind,
@@ -661,7 +701,7 @@ impl Parser<'_> {
         })
     }
 
-    /// `property Name ["title"] { always eventually p }` and the other temporal forms.
+    /// `property Name ["title"] [assume { ... }] { <temporal formula> }`.
     pub(super) fn parse_property_decl(&mut self) -> Option<PropertyDecl> {
         let start = self.expect_kw("property")?;
         let name = self.parse_ident("a property name")?;
@@ -670,47 +710,242 @@ impl Parser<'_> {
         } else {
             None
         };
-        self.expect_punct(TokenKind::LBrace)?;
-        let formula = if self.eat_kw("always").is_some() {
-            if self.eat_kw("eventually").is_some() {
-                Temporal::AlwaysEventually(self.parse_expr()?)
-            } else {
-                Temporal::Always(self.parse_expr()?)
-            }
-        } else if self.eat_kw("eventually").is_some() {
-            if self.eat_kw("always").is_some() {
-                Temporal::EventuallyAlways(self.parse_expr()?)
-            } else {
-                Temporal::Eventually(self.parse_expr()?)
-            }
+        let assumes = if self.eat_kw("assume").is_some() {
+            self.parse_assume_block()?
         } else {
-            let lhs = self.parse_expr()?;
-            if self.eat_kw("leads_to").is_some() {
-                Temporal::LeadsTo(lhs, self.parse_expr()?)
-            } else {
-                let tok = self.cur().clone();
-                self.diags.push(
-                    Diagnostic::error(
-                        "E0042",
-                        format!(
-                            "expected a temporal formula in `property {}`, found {}",
-                            name.name,
-                            tok.kind.describe()
-                        ),
-                        tok.span,
-                    )
-                    .help("write `always p`, `eventually p`, `always eventually p`, `eventually always p` or `p leads_to q`; a plain state predicate belongs in an `invariant`"),
-                );
-                return None;
-            }
+            Vec::new()
         };
+        self.expect_punct(TokenKind::LBrace)?;
+        let formula = self.parse_temporal()?;
+        if !formula.has_temporal_op() {
+            let tok = self.cur().clone();
+            self.diags.push(
+                Diagnostic::error(
+                    "E0042",
+                    format!(
+                        "expected a temporal formula in `property {}`, found {}",
+                        name.name,
+                        tok.kind.describe()
+                    ),
+                    tok.span,
+                )
+                .help("write `always p`, `eventually p`, `always eventually p`, `eventually always p`, `p leads_to q`, `p until q`, `p unless q` or `possibly p`; a plain state predicate belongs in an `invariant`"),
+            );
+            return None;
+        }
         let end = self.expect_punct(TokenKind::RBrace)?;
         Some(PropertyDecl {
             name,
             title,
+            assumes,
             formula,
             span: start.to(end),
         })
+    }
+
+    fn parse_assume_block(&mut self) -> Option<Vec<FairnessOverride>> {
+        self.expect_punct(TokenKind::LBrace)?;
+        let mut out = Vec::new();
+        while !self.at_eof() && self.cur().kind != TokenKind::RBrace {
+            let first = self.cur().span;
+            let fairness = if self.eat_kw("fair").is_some() {
+                Fairness::Weak
+            } else if self.eat_kw("strong").is_some() {
+                self.expect_kw("fair")?;
+                Fairness::Strong
+            } else if self.eat_kw("fault").is_some() {
+                Fairness::Fault
+            } else if self.eat_kw("unfair").is_some() {
+                Fairness::None
+            } else {
+                let tok = self.cur().clone();
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0043",
+                        format!(
+                            "expected `fair`, `strong fair`, `fault` or `unfair` in `assume` block, found {}",
+                            tok.kind.describe()
+                        ),
+                        tok.span,
+                    )
+                    .help("example: `assume { fault crash, fair recover }`"),
+                );
+                return None;
+            };
+            let action = self.parse_ident("an action name")?;
+            let span = first.to(action.span);
+            out.push(FairnessOverride {
+                action,
+                fairness,
+                span,
+            });
+            if self.cur().kind == TokenKind::Comma {
+                self.bump();
+            }
+        }
+        self.expect_punct(TokenKind::RBrace)?;
+        Some(out)
+    }
+
+    fn at_temporal_prefix(&self) -> bool {
+        self.at_kw("always") || self.at_kw("eventually") || self.at_kw("possibly")
+    }
+
+    /// True when the current `(` opens a group containing any temporal keyword.
+    fn paren_has_temporal_kw(&self) -> bool {
+        if self.cur().kind != TokenKind::LParen {
+            return false;
+        }
+        let mut depth = 0usize;
+        let mut i = self.pos;
+        while i < self.tokens.len() {
+            match &self.tokens[i].kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return false;
+                    }
+                }
+                TokenKind::Ident(w)
+                    if matches!(
+                        w.as_str(),
+                        "always" | "eventually" | "possibly" | "until" | "unless" | "leads_to"
+                    ) =>
+                {
+                    return true;
+                }
+                TokenKind::Eof => return false,
+                _ => {}
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn parse_temporal(&mut self) -> Option<Temporal> {
+        self.parse_temporal_imp()
+    }
+
+    fn parse_temporal_imp(&mut self) -> Option<Temporal> {
+        let lhs = self.parse_temporal_or()?;
+        if self.eat_kw("leads_to").is_some() {
+            let rhs = self.parse_temporal_imp()?;
+            return Some(Temporal::LeadsTo(Box::new(lhs), Box::new(rhs)));
+        }
+        if self.eat_kw("until").is_some() {
+            let rhs = self.parse_temporal_imp()?;
+            return Some(Temporal::Until(Box::new(lhs), Box::new(rhs)));
+        }
+        if self.eat_kw("unless").is_some() {
+            let rhs = self.parse_temporal_imp()?;
+            return Some(Temporal::Unless(Box::new(lhs), Box::new(rhs)));
+        }
+        if self.eat_kw("implies").is_some() || self.cur().kind == TokenKind::FatArrow {
+            if self.cur().kind == TokenKind::FatArrow {
+                self.bump();
+            }
+            let rhs = self.parse_temporal_imp()?;
+            return Some(collapse_temporal_bin(BinOp::Implies, lhs, rhs));
+        }
+        Some(lhs)
+    }
+
+    fn parse_temporal_or(&mut self) -> Option<Temporal> {
+        let mut lhs = self.parse_temporal_and()?;
+        while self.at_kw("or") || self.cur().kind == TokenKind::PipePipe {
+            self.bump();
+            let rhs = self.parse_temporal_and()?;
+            lhs = collapse_temporal_bin(BinOp::Or, lhs, rhs);
+        }
+        Some(lhs)
+    }
+
+    fn parse_temporal_and(&mut self) -> Option<Temporal> {
+        let mut lhs = self.parse_temporal_unary()?;
+        while self.at_kw("and") || self.cur().kind == TokenKind::AndAnd {
+            self.bump();
+            let rhs = self.parse_temporal_unary()?;
+            lhs = collapse_temporal_bin(BinOp::And, lhs, rhs);
+        }
+        Some(lhs)
+    }
+
+    fn parse_temporal_unary(&mut self) -> Option<Temporal> {
+        if self.eat_kw("always").is_some() {
+            return Some(Temporal::Always(Box::new(
+                self.parse_temporal_prefix_arg()?,
+            )));
+        }
+        if self.eat_kw("eventually").is_some() {
+            return Some(Temporal::Eventually(Box::new(
+                self.parse_temporal_prefix_arg()?,
+            )));
+        }
+        if self.eat_kw("possibly").is_some() {
+            return Some(Temporal::Possibly(Box::new(
+                self.parse_temporal_prefix_arg()?,
+            )));
+        }
+        if (self.at_kw("not") || self.cur().kind == TokenKind::Bang)
+            && (matches!(
+                &self.nth(1).kind,
+                TokenKind::Ident(w) if matches!(w.as_str(), "always" | "eventually" | "possibly")
+            ) || (self.nth(1).kind == TokenKind::LParen && {
+                let saved = self.pos;
+                self.pos += 1;
+                let has = self.paren_has_temporal_kw();
+                self.pos = saved;
+                has
+            }))
+        {
+            self.bump();
+            return Some(Temporal::Not(Box::new(self.parse_temporal_unary()?)));
+        }
+        if self.cur().kind == TokenKind::LParen && self.paren_has_temporal_kw() {
+            self.bump();
+            let inner = self.parse_temporal()?;
+            self.expect_punct(TokenKind::RParen)?;
+            return Some(inner);
+        }
+        // State-predicate atom: parse comparisons and tighter (bp >= 50) so
+        // boolean connectives that combine with temporal subformulas are
+        // handled at the temporal level, and pure boolean combinations fold
+        // back into a single `Atom(Expr)`.
+        let saved = std::mem::replace(&mut self.no_in, false);
+        let e = self.parse_expr_bp(50);
+        self.no_in = saved;
+        Some(Temporal::Atom(e?))
+    }
+
+    fn parse_temporal_prefix_arg(&mut self) -> Option<Temporal> {
+        if self.at_temporal_prefix() {
+            return self.parse_temporal_unary();
+        }
+        if (self.at_kw("not") || self.cur().kind == TokenKind::Bang)
+            && (matches!(
+                &self.nth(1).kind,
+                TokenKind::Ident(w) if matches!(w.as_str(), "always" | "eventually" | "possibly")
+            ) || (self.nth(1).kind == TokenKind::LParen && {
+                let saved = self.pos;
+                self.pos += 1;
+                let has = self.paren_has_temporal_kw();
+                self.pos = saved;
+                has
+            }))
+        {
+            self.bump();
+            return Some(Temporal::Not(Box::new(self.parse_temporal_unary()?)));
+        }
+        if self.cur().kind == TokenKind::LParen && self.paren_has_temporal_kw() {
+            self.bump();
+            let inner = self.parse_temporal()?;
+            self.expect_punct(TokenKind::RParen)?;
+            return Some(inner);
+        }
+        // Ordinary state predicate (including `and`, `or`, `implies`, `not`, `if`, `forall`),
+        // which preserves `always x >= 0 and y >= 0` and `eventually a and b` as a single atom.
+        Some(Temporal::Atom(self.parse_expr()?))
     }
 
     pub(super) fn parse_action_decl(&mut self) -> Option<ActionDecl> {
@@ -737,6 +972,42 @@ impl Parser<'_> {
         } else {
             Vec::new()
         };
+        let mut weight: Option<(u64, Span)> = None;
+        let mut costs: Vec<(Ident, i64, Span)> = Vec::new();
+        while self.at_kw("weight") || self.at_kw("cost") {
+            if self.at_kw("weight") {
+                let wkw = self.bump().span;
+                let (n, nsp) = self.parse_signed_int("a positive transition weight")?;
+                if n <= 0 {
+                    self.diags.push(Diagnostic::error(
+                        "E0045",
+                        format!("action `weight` must be positive, found {n}"),
+                        nsp,
+                    ));
+                }
+                weight = Some((n.max(1) as u64, wkw.to(nsp)));
+            } else if self.at_kw("cost") {
+                let ckw = self.bump().span;
+                loop {
+                    let cname = self.parse_ident("a cost counter name")?;
+                    self.expect_punct(TokenKind::Eq)?;
+                    let (n, nsp) = self.parse_signed_int("a non-negative cost value")?;
+                    if n < 0 {
+                        self.diags.push(Diagnostic::error(
+                            "E0045",
+                            format!("cost `{}` must be non-negative, found {n}", cname.name),
+                            nsp,
+                        ));
+                    }
+                    costs.push((cname, n.max(0), ckw.to(nsp)));
+                    if self.cur().kind == TokenKind::Comma {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
         self.expect_punct(TokenKind::LBrace)?;
         let mut require: Option<Expr> = None;
         let mut steps: Vec<StepBlock> = Vec::new();
@@ -767,6 +1038,19 @@ impl Parser<'_> {
                     None
                 };
                 self.expect_punct(TokenKind::LBrace)?;
+                let mut choices = Vec::new();
+                while self.at_kw("choose")
+                    && !matches!(self.nth(1).kind, TokenKind::Eq | TokenKind::Colon)
+                {
+                    self.bump();
+                    let var = self.parse_ident("a choice variable name")?;
+                    self.expect_kw("in")?;
+                    let coll = self.parse_expr()?;
+                    choices.push((var, coll));
+                    if self.cur().kind == TokenKind::Comma {
+                        self.bump();
+                    }
+                }
                 let await_ = if self.at_kw("await")
                     && !matches!(self.nth(1).kind, TokenKind::Eq | TokenKind::Colon)
                 {
@@ -779,6 +1063,7 @@ impl Parser<'_> {
                 let end = self.expect_punct(TokenKind::RBrace)?;
                 steps.push(StepBlock {
                     label,
+                    choices,
                     await_,
                     assigns,
                     span: kw.to(end),
@@ -830,12 +1115,163 @@ impl Parser<'_> {
             name,
             fairness,
             params,
+            weight,
+            costs,
             locals,
             require,
             steps,
             ensure,
             span: start.to(end),
         })
+    }
+
+    fn parse_quant_expect(&mut self) -> Option<QuantExpectDecl> {
+        let start = self.expect_kw("expect")?;
+        let metric = if self.eat_kw("prob").is_some() {
+            self.expect_punct(TokenKind::LParen)?;
+            let pred = self.parse_expr()?;
+            self.expect_punct(TokenKind::RParen)?;
+            QuantMetric::Prob(pred)
+        } else if self.eat_kw("cost").is_some() {
+            self.expect_punct(TokenKind::LParen)?;
+            let counter = self.parse_ident("a cost counter name")?;
+            let percentile = if self.cur().kind == TokenKind::Comma {
+                self.bump();
+                let p = self.parse_ident("a percentile such as `p50`, `p90`, `p95`, `p99`")?;
+                let parsed = p
+                    .name
+                    .strip_prefix('p')
+                    .and_then(|d| d.parse::<u8>().ok())
+                    .filter(|&v| (1..=99).contains(&v));
+                match parsed {
+                    Some(v) => Some(v),
+                    None => {
+                        self.diags.push(Diagnostic::error(
+                            "E0045",
+                            format!(
+                                "invalid percentile `{}`; expected `p50`, `p90`, `p95` or `p99`",
+                                p.name
+                            ),
+                            p.span,
+                        ));
+                        return None;
+                    }
+                }
+            } else {
+                None
+            };
+            self.expect_punct(TokenKind::RParen)?;
+            QuantMetric::Cost {
+                counter,
+                percentile,
+            }
+        } else {
+            let tok = self.cur().clone();
+            self.diags.push(
+                Diagnostic::error(
+                    "E0045",
+                    format!(
+                        "expected `prob(...)` or `cost(...)` after `expect`, found {}",
+                        tok.kind.describe()
+                    ),
+                    tok.span,
+                )
+                .help("examples: `expect prob(status == Done) >= 0.99`, `expect cost(latency, p95) <= 200`"),
+            );
+            return None;
+        };
+
+        let cmp = match self.cur().kind {
+            TokenKind::Lt => {
+                self.bump();
+                QuantCmp::Lt
+            }
+            TokenKind::Le => {
+                self.bump();
+                QuantCmp::Le
+            }
+            TokenKind::Gt => {
+                self.bump();
+                QuantCmp::Gt
+            }
+            TokenKind::Ge => {
+                self.bump();
+                QuantCmp::Ge
+            }
+            TokenKind::EqEq => {
+                self.bump();
+                QuantCmp::Eq
+            }
+            _ => {
+                let tok = self.cur().clone();
+                self.diags.push(Diagnostic::error(
+                    "E0045",
+                    format!(
+                        "expected `<`, `<=`, `>`, `>=` or `==`, found {}",
+                        tok.kind.describe()
+                    ),
+                    tok.span,
+                ));
+                return None;
+            }
+        };
+
+        let (bound, bound_text, end) = self.parse_quant_number()?;
+        Some(QuantExpectDecl {
+            metric,
+            cmp,
+            bound,
+            bound_text,
+            span: start.to(end),
+        })
+    }
+
+    /// Parses a numeric bound: `0.99`, `99%`, `99 / 100`, or `60`.
+    fn parse_quant_number(&mut self) -> Option<(f64, String, Span)> {
+        let (whole, sp) = self.parse_signed_int("a number")?;
+        if self.cur().kind == TokenKind::Dot {
+            let dot = self.bump().span;
+            if let TokenKind::Int(frac) = self.cur().kind {
+                let fsp = self.bump().span;
+                let frac_str = &self.src[fsp.start..fsp.end];
+                let text = format!("{whole}.{frac_str}");
+                let val = text.parse::<f64>().unwrap_or(whole as f64);
+                let _ = (dot, frac);
+                if self.cur().kind == TokenKind::Percent {
+                    let psp = self.bump().span;
+                    return Some((val / 100.0, format!("{text}%"), sp.to(psp)));
+                }
+                return Some((val, text, sp.to(fsp)));
+            }
+            self.diags.push(Diagnostic::error(
+                "E0045",
+                "expected digits after decimal point",
+                dot,
+            ));
+            return None;
+        }
+        if self.cur().kind == TokenKind::Percent {
+            let psp = self.bump().span;
+            return Some((whole as f64 / 100.0, format!("{whole}%"), sp.to(psp)));
+        }
+        if self.cur().kind == TokenKind::Slash {
+            self.bump();
+            let (den, dsp) = self.parse_signed_int("a positive denominator")?;
+            if den <= 0 {
+                self.diags.push(Diagnostic::error(
+                    "E0045",
+                    format!("denominator must be positive, found {den}"),
+                    dsp,
+                ));
+                return None;
+            }
+            return Some((
+                whole as f64 / den as f64,
+                format!("{whole} / {den}"),
+                sp.to(dsp),
+            ));
+        }
+        Some((whole as f64, whole.to_string(), sp))
     }
 
     pub(super) fn parse_verify_cfg(&mut self) -> Option<VerifyCfg> {
@@ -919,4 +1355,27 @@ impl Parser<'_> {
     // ========================================================================
     // Pratt Expression Parser (First-Order Logic + Pure Functional Specs)
     // ========================================================================
+}
+
+/// Fold pure-boolean temporal connectives of two plain state predicates back
+/// into one `Temporal::Atom(Expr)`, keeping safety invariants and existing
+/// specs compact.
+fn collapse_temporal_bin(op: BinOp, lhs: Temporal, rhs: Temporal) -> Temporal {
+    match (lhs, rhs) {
+        (Temporal::Atom(a), Temporal::Atom(b)) => {
+            let span = a.span().to(b.span());
+            Temporal::Atom(Expr::Binary {
+                op,
+                lhs: Box::new(a),
+                rhs: Box::new(b),
+                span,
+            })
+        }
+        (a, b) => match op {
+            BinOp::And => Temporal::And(Box::new(a), Box::new(b)),
+            BinOp::Or => Temporal::Or(Box::new(a), Box::new(b)),
+            BinOp::Implies => Temporal::Implies(Box::new(a), Box::new(b)),
+            _ => unreachable!(),
+        },
+    }
 }
