@@ -840,4 +840,55 @@ cell        = STRING | INT | REGEX | IDENT ;
 binding     = IDENT "in" IDENT [ "(" [ gen_arg { "," gen_arg } ] ")" ] ;
 gen_arg     = INT | STRING ;
 forall_item = "runs" INT | "seed" INT | run ;
+
+(* architecture, decisions, locks & waivers *)
+adr         = "adr" IDENT STRING "{" { adr_item } "}" ;
+adr_item    = "statement" STRING | "rationale" STRING
+            | "reject" IDENT STRING | "governs" id_list
+            | "status" ( "active" | "challenged" ) ;
+component   = "component" IDENT [ STRING ] "{" { comp_item } "}" ;
+comp_item   = ( "doc" | "statement" ) STRING | "parent" IDENT | "external"
+            | "owns" values | "packages" values | "uses" id_list
+            | "forbids" id_list [ "per" id_list ] [ "reason" STRING ]
+            | "lock" "symbol" STRING [ "in" value ]
+            | "lock" "label" STRING
+            | "verified_by" values ;
+waive       = "waive" STRING [ "in" value ] "{" "reason" STRING [ ( "expires" | "until" ) STRING ] "}" ;
 ```
+
+## Architecture, Decisions (`adr`), Components & Locks
+
+### Architectural Decision Records (`adr`)
+
+Record why a boundary or requirement exists and which alternatives were already rejected:
+
+```meta
+adr THREADED_IO "Threaded I/O without parallel command execution" {
+  statement "Use optional I/O threads only behind main-loop barriers."
+  rationale "Keeps command execution lock-free while scaling socket syscalls."
+  reject per_thread_event_loops "Cross-thread command handoff requires client-list locks."
+  governs event_loop, networking, BARRIER
+}
+```
+
+Attach ADRs via `governs`, `forbids ... per <ADR>`, `req ID "..." per <ADR>`, or check modifier `per <ADR>`. Failing checks surface the `statement`, `rationale`, and every `reject` entry — and instruct coding agents never to re-propose already-rejected alternatives.
+
+### Components (`component`), Symbol Locks & `@meta-label`
+
+```meta
+component event_loop "AE Event Loop" {
+  doc "Portable epoll/kqueue/select reactor."
+  owns "src/ae*"
+  forbids networking per THREADED_IO reason "Reactor stays below networking."
+  lock symbol "aeProcessEvents" in "src/ae.c"
+  lock label "reactor-dispatch"
+  verified_by "tests/reactor.rs"
+}
+```
+
+- `parent <comp>` inherits ancestor `forbids` and expands subtree ownership automatically.
+- `external` + `packages "pkg", ...` models external libraries/crates/headers so `forbids` blocks external imports too.
+- `lock symbol "<name>" [in "<file>"]` pins formatter-normalized declarations (Rust, TS/JS, Python, Go, C/C++) in `meta.lock`.
+- `lock label "<tag>"` pins comment-stripped code tokens inside `// @meta-label <tag>` or `# @meta-label <tag>` blocks.
+- `verified_by` pins bound test files automatically into `protect` and `meta.lock`.
+- `waive "<target>" [in "<glob>"] { reason "..."; expires "YYYY-MM-DD" }` temporarily downgrades a failing check to a warning while surfacing unused waivers.

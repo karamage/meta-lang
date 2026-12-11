@@ -197,3 +197,23 @@ These come from `meta verify`, which `meta check` and `meta compile` also run be
 | W0541 | A `reachable` goal was not reached within the search bound (or in `tier prototype`) |
 | E0542 | A quantitative Markov expectation (`expect prob(...)` or `expect cost(...)`) failed |
 | W0545 | Symmetry of a `symmetric` enum is broken by a literal variant reference in a machine; symmetry reduction is disabled for that enum |
+
+## Architecture, Decisions & Waivers (E004x, E06xx)
+
+| Code | Meaning |
+|---|---|
+| E0045 | Unexpected token inside an `adr` block |
+| E0046 | Expected `symbol` or `label` after `lock` |
+| E0047 | Unexpected token inside a `component` block |
+| E0048 | Unexpected token inside a `waive` block |
+| E0049 | `waive` block is missing a required `reason "..."` |
+| E0601 | Duplicate `adr` id in the same spec |
+| E0602 | Duplicate `component` id or unknown `adr` status (expected `active` or `challenged`) |
+| E0603 | Unknown `adr` id referenced in a `per` clause |
+| E0604 | Unknown `component` id referenced in `parent`, `uses`, or `forbids` |
+| W0605 | An `adr` `governs` clause names an unknown component or requirement id |
+| E0606 | Invalid `owns` on an `external` component, or `packages` on an internal component |
+| E0607 | A `component` lists the same target in both `uses` and `forbids` |
+| E0608 | Cycle detected in `component` `parent` hierarchy |
+| W0609 | An `adr` has status `challenged` and should be reviewed |
+| E0610 | Invalid `waive` expiration date (expected `YYYY-MM-DD`) |

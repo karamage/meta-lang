@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320">
+  <rect width="1200" height="320" fill="#ede9e4"/>
+  <rect x="24" y="24" width="1152" height="272" fill="#f8f6f3" stroke="#d6cfc7" stroke-width="1.5"/>
+  <rect x="24" y="24" width="1152" height="6" fill="#120f0d"/>
+
+  <g font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace">
+    <text x="72" y="106" font-size="56" font-weight="800" fill="#141210" letter-spacing="-1.5">meta-lang</text>
+    <text x="74" y="142" font-size="18" fill="#5a544d">Check the spec formally first — then hold your architecture, decisions, and code to it.</text>
+    <text x="74" y="170" font-size="13" fill="#7a7268">Single static Rust binary · zero external runtimes · model checker + source-bound gate + local Workbench</text>
+  </g>
+
+  <g transform="translate(72, 204)">
+    <rect x="0" y="0" width="248" height="64" fill="#f2eee9" stroke="#d6cfc7"/>
+    <rect x="0" y="0" width="248" height="5" fill="#6d4aff"/>
+    <text x="14" y="28" font-family="ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#141210">FORMAL MODELS</text>
+    <text x="14" y="48" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#5a544d">Tables · State Machines · LTL · Markov</text>
+
+    <rect x="268" y="0" width="248" height="64" fill="#f2eee9" stroke="#d6cfc7"/>
+    <rect x="268" y="0" width="248" height="5" fill="#1d5fd6"/>
+    <text x="282" y="28" font-family="ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#141210">ARCHITECTURE</text>
+    <text x="282" y="48" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#5a544d">Components · Layers · Reconcile · Scan</text>
+
+    <rect x="536" y="0" width="248" height="64" fill="#f2eee9" stroke="#d6cfc7"/>
+    <rect x="536" y="0" width="248" height="5" fill="#b4690e"/>
+    <text x="550" y="28" font-family="ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#141210">DECISIONS (ADRs)</text>
+    <text x="550" y="48" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#5a544d">Rationale · Rejected Alts · History</text>
+
+    <rect x="804" y="0" width="252" height="64" fill="#f2eee9" stroke="#d6cfc7"/>
+    <rect x="804" y="0" width="252" height="5" fill="#16794b"/>
+    <text x="818" y="28" font-family="ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#141210">QUALITY GATE</text>
+    <text x="818" y="48" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#5a544d">meta.lock · Symbol Locks · Conformance</text>
+  </g>
+</svg>

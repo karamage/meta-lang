@@ -7,17 +7,21 @@
 
 pub mod compile;
 pub mod diag;
+pub mod doc;
 pub mod driver;
 pub mod emit;
 pub mod engine;
 pub mod fmt;
 pub mod hook;
 pub mod init;
+pub mod intel;
 pub mod ir;
 pub mod lock;
 pub mod lsp;
+pub mod ops;
 pub mod report;
 pub mod sema;
+pub mod serve;
 pub mod skills;
 pub mod style;
 pub mod syntax;

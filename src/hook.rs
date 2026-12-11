@@ -119,6 +119,7 @@ impl Guard<'_> {
 
     /// Decide on a PreToolUse payload.
     pub fn check(&self, root: &Path, payload: &Value) -> HookResult {
+        // @meta-label ruler-guard
         let cwd = payload
             .get("cwd")
             .and_then(Value::as_str)

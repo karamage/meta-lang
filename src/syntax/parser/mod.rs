@@ -5,6 +5,7 @@ use crate::diag::{suggest, Diagnostic, Span};
 use crate::syntax::ast::*;
 use crate::syntax::lexer::{lex, Token, TokenKind};
 
+mod arch;
 mod expr;
 mod formal;
 mod gate;
@@ -47,12 +48,33 @@ struct Parser<'a> {
 
 const TOP_ITEMS: &[&str] = &["include", "let", "type", "fn", "law", "spec"];
 const SPEC_ITEMS: &[&str] = &[
-    "tier", "base", "protect", "let", "type", "fn", "law", "decision", "machine", "req", "layers",
-    "json", "file", "files", "added", "each", "run", "cases", "forall",
+    "tier",
+    "base",
+    "protect",
+    "let",
+    "type",
+    "fn",
+    "law",
+    "decision",
+    "machine",
+    "adr",
+    "component",
+    "waive",
+    "req",
+    "layers",
+    "json",
+    "file",
+    "files",
+    "added",
+    "each",
+    "lock",
+    "run",
+    "cases",
+    "forall",
 ];
 const REQ_ITEMS: &[&str] = &[
     "doc", "trace", "law", "decision", "machine", "layers", "json", "file", "files", "added",
-    "each", "run", "cases", "forall",
+    "each", "lock", "run", "cases", "forall",
 ];
 const MACHINE_ITEMS: &[&str] = &[
     "doc",
@@ -456,6 +478,18 @@ impl<'a> Parser<'a> {
                 if let Some(m) = self.parse_machine_decl() {
                     items.push(SpecItem::Machine(m));
                 }
+            } else if self.at_kw("adr") {
+                if let Some(a) = self.parse_adr() {
+                    items.push(SpecItem::Adr(a));
+                }
+            } else if self.at_kw("component") {
+                if let Some(c) = self.parse_component() {
+                    items.push(SpecItem::Component(c));
+                }
+            } else if self.at_kw("waive") {
+                if let Some(w) = self.parse_waive() {
+                    items.push(SpecItem::Waive(w));
+                }
             } else if self.at_kw("req") {
                 if let Some(r) = self.parse_req() {
                     items.push(SpecItem::Req(r));
@@ -505,6 +539,11 @@ impl<'a> Parser<'a> {
             Some(self.parse_str("a requirement title")?)
         } else {
             None
+        };
+        let per = if self.eat_kw("per").is_some() {
+            self.parse_id_list("an ADR id")?
+        } else {
+            Vec::new()
         };
         self.expect_punct(TokenKind::LBrace)?;
         let mut items = Vec::new();
@@ -563,6 +602,7 @@ impl<'a> Parser<'a> {
         Some(Req {
             id,
             title,
+            per,
             items,
             span: start.to(end),
         })

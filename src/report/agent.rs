@@ -144,6 +144,22 @@ fn block(out: &mut String, n: usize, req: &ReqReport, check: &CheckReport, repor
             ));
         }
     }
+    for a in &check.adrs {
+        let stmt = a.statement.as_deref().unwrap_or(&a.title);
+        out.push_str(&format!("    decision {}: {stmt}\n", a.id));
+        if let Some(rat) = &a.rationale {
+            out.push_str(&format!("      rationale: {rat}\n"));
+        }
+        if !a.rejected.is_empty() {
+            let rej = a
+                .rejected
+                .iter()
+                .map(|r| format!("{}: {}", r.slug, r.reason))
+                .collect::<Vec<_>>()
+                .join("; ");
+            out.push_str(&format!("      rejected_alternatives: {rej}\n"));
+        }
+    }
     out.push_str(&format!("    fix: {}\n", check.hint));
 }
 
@@ -154,16 +170,21 @@ fn warnings(out: &mut String, report: &Report) {
         .flat_map(|r| r.checks.iter().map(move |c| (r, c)))
         .filter(|(_, c)| c.status == Status::Warn)
         .collect();
-    if warns.is_empty() {
-        return;
+    if !warns.is_empty() {
+        out.push_str("\nWarnings (non-blocking):\n");
+        for (r, c) in warns {
+            out.push_str(&format!(
+                "- {}: {} ({})\n",
+                r.display_name(),
+                c.summary,
+                c.label
+            ));
+        }
     }
-    out.push_str("\nWarnings (non-blocking):\n");
-    for (r, c) in warns {
-        out.push_str(&format!(
-            "- {}: {} ({})\n",
-            r.display_name(),
-            c.summary,
-            c.label
-        ));
+    if !report.unused_waivers.is_empty() {
+        out.push_str("\nUnused waivers (consider removing):\n");
+        for w in &report.unused_waivers {
+            out.push_str(&format!("- {w}\n"));
+        }
     }
 }

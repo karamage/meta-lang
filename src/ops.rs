@@ -1,0 +1,692 @@
+//! High-leverage developer & agent operational workflows:
+//! `meta setup`, `meta watch`, `meta doctor`, and `meta hook install/uninstall/status`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, UNIX_EPOCH};
+
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use crate::driver;
+use crate::engine::{self, Options, Status};
+use crate::init;
+use crate::intel::scan::{self, ScanOptions};
+use crate::lock::{self, LOCK_FILE};
+use crate::skills;
+use crate::style::{paint, Tone};
+
+const PRE_COMMIT_START: &str = "# >>> meta-pre-commit >>>";
+const PRE_COMMIT_END: &str = "# <<< meta-pre-commit <<<";
+
+// ============================================================================
+// `meta setup`
+// ============================================================================
+
+pub struct SetupOptions {
+    pub spec: PathBuf,
+    pub force: bool,
+    pub install_skills: bool,
+    pub json: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SetupSummary {
+    pub root: String,
+    pub spec: String,
+    pub spec_created: bool,
+    pub project_kind: String,
+    pub source_files: usize,
+    pub detected_groups: Vec<String>,
+    pub detected_agents: Vec<String>,
+    pub skills_installed: Vec<String>,
+    pub handoff_prompt: String,
+}
+
+pub fn run_setup(root: &Path, opts: &SetupOptions, color: bool) -> Result<SetupSummary, String> {
+    let scan_rep = scan::run(
+        root,
+        &ScanOptions {
+            git_window: 100,
+            limit: 10,
+            section: None,
+        },
+    );
+    let project = init::detect(root);
+    let detected_agents = detect_agent_cues(root);
+
+    let spec_path = if opts.spec.is_absolute() {
+        opts.spec.clone()
+    } else {
+        root.join(&opts.spec)
+    };
+    let spec_created = if !spec_path.exists() || opts.force {
+        let content = generate_smart_spec(root, project, &scan_rep);
+        std::fs::write(&spec_path, content)
+            .map_err(|e| format!("cannot write {}: {e}", spec_path.display()))?;
+        true
+    } else {
+        false
+    };
+
+    let mut skills_installed = Vec::new();
+    if opts.install_skills {
+        for dir in [".claude/skills", ".agents/skills"] {
+            let target = root.join(dir);
+            if dir == ".claude/skills"
+                || root.join(".agents").exists()
+                || detected_agents
+                    .iter()
+                    .any(|a| a == "codex" || a == "gemini")
+            {
+                let written = skills::install_skills(&target, opts.force)?;
+                for p in written {
+                    skills_installed.push(p.display().to_string());
+                }
+            }
+        }
+    }
+
+    let groups: Vec<String> = scan_rep
+        .groups
+        .iter()
+        .take(8)
+        .map(|g| g.group.clone())
+        .collect();
+    let spec_rel = opts.spec.display().to_string();
+    let handoff_prompt = format!(
+        "We just initialized meta-lang (`{spec_rel}`) in this repository ({} source files across {} groups).\n\
+         Please follow the meet-in-the-middle reflexion loop (`meta doc onboarding`):\n\
+         1. Run `meta scan` to inspect module boundaries, cycles, external deps, and Git co-change hotspots.\n\
+         2. Refine the `component` and `adr` blocks in `{spec_rel}` with real `uses`, `forbids ... per <ADR>`, and `rejected_alternatives`.\n\
+         3. Run `meta reconcile` to verify component ownership coverage and eliminate unintended divergences.\n\
+         4. Add a formal `decision` table or `machine` for our highest-risk stateful or branching logic, and run `meta verify`.\n\
+         5. Run `meta check --allow-ruler-changes` until green, then hand back to me so I can review via `meta serve` and run `meta lock`.",
+        scan_rep.source_files,
+        scan_rep.groups.len()
+    );
+
+    let summary = SetupSummary {
+        root: root.display().to_string(),
+        spec: spec_rel.clone(),
+        spec_created,
+        project_kind: project.name().to_string(),
+        source_files: scan_rep.source_files,
+        detected_groups: groups,
+        detected_agents,
+        skills_installed,
+        handoff_prompt: handoff_prompt.clone(),
+    };
+
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&summary).expect("json"));
+    } else {
+        println!(
+            "{}  {} ({} source files, {} LOC, {} public symbols)",
+            paint("meta setup", Tone::Accent, color),
+            paint(project.name(), Tone::Strong, color),
+            scan_rep.source_files,
+            scan_rep.total_loc,
+            scan_rep.public_symbols
+        );
+        if spec_created {
+            println!("  {} wrote {spec_rel}", paint("+", Tone::Ok, color));
+        } else {
+            println!(
+                "  {} kept existing {spec_rel}",
+                paint("=", Tone::Dim, color)
+            );
+        }
+        if !summary.skills_installed.is_empty() {
+            println!(
+                "  {} installed {} Agent Skill file(s)",
+                paint("+", Tone::Ok, color),
+                summary.skills_installed.len()
+            );
+        }
+        if !summary.detected_groups.is_empty() {
+            println!("  groups: {}", summary.detected_groups.join(", "));
+        }
+        println!(
+            "\n{}\n{}\n",
+            paint(
+                "Paste this prompt to your coding agent:",
+                Tone::Strong,
+                color
+            ),
+            handoff_prompt
+        );
+        println!(
+            "{}",
+            paint(
+                "Optional hooks: `meta hook install claude-code` or `meta hook install git-pre-commit`.\nInspect visually anytime with: `meta serve`",
+                Tone::Dim,
+                color
+            )
+        );
+    }
+    Ok(summary)
+}
+
+fn generate_smart_spec(root: &Path, project: init::Project, scan_rep: &scan::ScanReport) -> String {
+    let mut base = init::template(root, project);
+    // If we found clean module groups (e.g. src/a, src/b), inject starter components
+    let candidates: Vec<&scan::GroupSummary> = scan_rep
+        .groups
+        .iter()
+        .filter(|g| g.group != "." && !g.group.starts_with('.'))
+        .take(6)
+        .collect();
+    if candidates.len() >= 2 {
+        if let Some(pos) = base.rfind('}') {
+            let mut extra = String::from("\n  // Auto-discovered module groups from `meta scan`.\n  // Add `forbids <comp> per <ADR>` to lock in architectural boundaries.\n");
+            for g in &candidates {
+                let cid = g
+                    .group
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&g.group)
+                    .replace(|c: char| !c.is_ascii_alphanumeric() && c != '_', "_");
+                if !cid.is_empty() {
+                    extra.push_str(&format!(
+                        "  component {cid} {{\n    owns \"{}/**\"\n  }}\n",
+                        g.group
+                    ));
+                }
+            }
+            base.insert_str(pos, &extra);
+        }
+    }
+    base
+}
+
+fn detect_agent_cues(root: &Path) -> Vec<String> {
+    let mut cues = Vec::new();
+    if root.join(".claude").exists() || root.join("CLAUDE.md").exists() {
+        cues.push("claude-code".into());
+    }
+    if root.join(".cursor").exists() || root.join(".cursorrules").exists() {
+        cues.push("cursor".into());
+    }
+    if root.join("GEMINI.md").exists() || root.join(".gemini").exists() {
+        cues.push("gemini".into());
+    }
+    if root.join("AGENTS.md").exists() || root.join(".codex").exists() {
+        cues.push("codex".into());
+    }
+    cues
+}
+
+// ============================================================================
+// `meta doctor`
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorItem {
+    pub name: &'static str,
+    pub status: &'static str, // "ok" | "warn" | "fail"
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorReport {
+    pub healthy: bool,
+    pub checks: Vec<DoctorItem>,
+}
+
+pub fn run_doctor(spec: &Path, root_override: Option<&Path>) -> DoctorReport {
+    let mut checks = Vec::new();
+
+    let loaded = driver::load(spec, root_override);
+    let root = match &loaded {
+        Ok(l) => l.root.clone(),
+        Err(_) => root_override
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(".")),
+    };
+
+    // 1. Git repository
+    let git_out = Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output();
+    match git_out {
+        Ok(o) if o.status.success() => checks.push(DoctorItem {
+            name: "git",
+            status: "ok",
+            detail: format!("branch {}", String::from_utf8_lossy(&o.stdout).trim()),
+        }),
+        _ => checks.push(DoctorItem {
+            name: "git",
+            status: "warn",
+            detail: "not inside a git repository (diff-based checks disabled)".into(),
+        }),
+    }
+
+    // 2. Spec compilation & formal verification
+    let mut compiled_gate = None;
+    let mut spec_rel = String::new();
+    match loaded {
+        Ok(l) => {
+            spec_rel = l.spec_rel.clone();
+            let comp = l.compile();
+            if comp.has_errors() {
+                let n = comp.diagnostics.iter().filter(|d| d.is_error()).count();
+                checks.push(DoctorItem {
+                    name: "spec",
+                    status: "fail",
+                    detail: format!("{} failed to compile ({n} error(s))", l.spec_rel),
+                });
+            } else if let Some(g) = comp.gate {
+                checks.push(DoctorItem {
+                    name: "spec",
+                    status: "ok",
+                    detail: format!(
+                        "{} verified (tier {}, {} checks, {} components, {} ADRs)",
+                        l.spec_rel,
+                        g.tier.name(),
+                        g.check_count(),
+                        g.components.len(),
+                        g.adrs.len()
+                    ),
+                });
+                compiled_gate = Some(g);
+            }
+        }
+        Err(e) => checks.push(DoctorItem {
+            name: "spec",
+            status: "fail",
+            detail: e,
+        }),
+    }
+
+    // 3. meta.lock sync
+    let lock_path = root.join(LOCK_FILE);
+    if let Some(gate) = &compiled_gate {
+        if !lock_path.exists() {
+            checks.push(DoctorItem {
+                name: "lock",
+                status: "warn",
+                detail: "meta.lock missing; run `meta lock` to pin protected files and symbols"
+                    .into(),
+            });
+        } else if let Ok(text) = std::fs::read_to_string(&lock_path) {
+            match lock::parse(&text) {
+                Ok(locked) => {
+                    let ws = engine::workspace::Workspace::scan(&root, "HEAD");
+                    let pinned = lock::pinned_files(gate, &spec_rel, &ws.files);
+                    let mut current = lock::compute(&root, &pinned).unwrap_or_default();
+                    current.extend(engine::arch::compute_anchor_locks(gate, &ws));
+                    let drift = lock::diff(&locked, &current);
+                    if drift.is_empty() {
+                        checks.push(DoctorItem {
+                            name: "lock",
+                            status: "ok",
+                            detail: format!("{} pinned item(s) match meta.lock", current.len()),
+                        });
+                    } else {
+                        checks.push(DoctorItem {
+                            name: "lock",
+                            status: "fail",
+                            detail: format!("{} item(s) drifted from meta.lock", drift.len()),
+                        });
+                    }
+                }
+                Err(e) => checks.push(DoctorItem {
+                    name: "lock",
+                    status: "fail",
+                    detail: format!("meta.lock parse error: {e}"),
+                }),
+            }
+        }
+    }
+
+    // 4. Claude Code hooks
+    let claude_settings = root.join(".claude/settings.json");
+    let has_claude_hooks = std::fs::read_to_string(&claude_settings)
+        .ok()
+        .is_some_and(|t| t.contains("meta hook"));
+    checks.push(DoctorItem {
+        name: "claude-hooks",
+        status: if has_claude_hooks { "ok" } else { "warn" },
+        detail: if has_claude_hooks {
+            ".claude/settings.json wired to `meta hook`".into()
+        } else {
+            "not installed (run `meta hook install claude-code`)".into()
+        },
+    });
+
+    // 5. Agent skills
+    let has_skills = root.join(".claude/skills/meta-spec/SKILL.md").exists()
+        || root.join(".agents/skills/meta-spec/SKILL.md").exists();
+    checks.push(DoctorItem {
+        name: "skills",
+        status: if has_skills { "ok" } else { "warn" },
+        detail: if has_skills {
+            "Agent Skills installed".into()
+        } else {
+            "not installed (run `meta init --skills` or `meta setup`)".into()
+        },
+    });
+
+    // 6. Git pre-commit hook
+    let pre_commit = root.join(".git/hooks/pre-commit");
+    let has_pre_commit = std::fs::read_to_string(&pre_commit)
+        .ok()
+        .is_some_and(|t| t.contains(PRE_COMMIT_START));
+    checks.push(DoctorItem {
+        name: "git-pre-commit",
+        status: if has_pre_commit { "ok" } else { "warn" },
+        detail: if has_pre_commit {
+            ".git/hooks/pre-commit wired to `meta check`".into()
+        } else {
+            "not installed (run `meta hook install git-pre-commit`)".into()
+        },
+    });
+
+    // 7. `meta` on PATH
+    let on_path = Command::new("which")
+        .arg("meta")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    checks.push(DoctorItem {
+        name: "path",
+        status: if on_path { "ok" } else { "warn" },
+        detail: if on_path {
+            "`meta` binary found on PATH".into()
+        } else {
+            "`meta` not found on PATH (hooks invoke `meta` directly)".into()
+        },
+    });
+
+    let healthy = !checks.iter().any(|c| c.status == "fail");
+    DoctorReport { healthy, checks }
+}
+
+pub fn render_doctor(r: &DoctorReport, color: bool) -> String {
+    let mut out = format!("{}\n\n", paint("meta doctor", Tone::Accent, color));
+    for c in &r.checks {
+        let icon = match c.status {
+            "ok" => paint("✓", Tone::Ok, color),
+            "warn" => paint("!", Tone::Warn, color),
+            _ => paint("✗", Tone::Error, color),
+        };
+        out.push_str(&format!("  {icon} {:<16} {}\n", c.name, c.detail));
+    }
+    out.push('\n');
+    if r.healthy {
+        out.push_str(&format!("  {}\n", paint("READY", Tone::Ok, color)));
+    } else {
+        out.push_str(&format!(
+            "  {}\n",
+            paint("ISSUES FOUND", Tone::Error, color)
+        ));
+    }
+    out
+}
+
+// ============================================================================
+// `meta watch`
+// ============================================================================
+
+#[derive(Debug, Serialize)]
+pub struct WatchEvent {
+    pub event: &'static str, // "initial" | "change"
+    pub passed: bool,
+    pub fail_count: usize,
+    pub added_failures: Vec<String>,
+    pub resolved_failures: Vec<String>,
+}
+
+pub fn run_watch(
+    spec: &Path,
+    root_override: Option<&Path>,
+    base: Option<String>,
+    interval_ms: u64,
+    ndjson: bool,
+    max_events: Option<usize>,
+    color: bool,
+) -> Result<(), String> {
+    let mut last_stamp = BTreeMap::new();
+    let mut prev_failures: Vec<String> = Vec::new();
+    let mut emitted = 0usize;
+
+    loop {
+        let loaded = driver::load(spec, root_override)?;
+        let stamp = workspace_stamp(&loaded.root);
+        if emitted == 0 || stamp != last_stamp {
+            last_stamp = stamp;
+            let event_kind = if emitted == 0 { "initial" } else { "change" };
+            let compiled = loaded.compile();
+            let cur_failures: Vec<String> = if let Some(gate) = compiled.gate {
+                let rep = engine::run(
+                    &gate,
+                    &Options {
+                        root: loaded.root.clone(),
+                        spec_rel: loaded.spec_rel.clone(),
+                        base: base.clone(),
+                        only: Vec::new(),
+                        fail_fast: false,
+                        allow_ruler_changes: false,
+                    },
+                );
+                rep.requirements
+                    .iter()
+                    .flat_map(|r| {
+                        let rid = r.id.clone().unwrap_or_else(|| "-".into());
+                        r.checks
+                            .iter()
+                            .filter(|c| c.status == Status::Fail)
+                            .map(move |c| format!("{rid}: {} — {}", c.label, c.summary))
+                    })
+                    .collect()
+            } else {
+                compiled
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.is_error())
+                    .map(|d| format!("spec {}: {}", d.code, d.message))
+                    .collect()
+            };
+
+            let added: Vec<String> = cur_failures
+                .iter()
+                .filter(|f| !prev_failures.contains(f))
+                .cloned()
+                .collect();
+            let resolved: Vec<String> = prev_failures
+                .iter()
+                .filter(|f| !cur_failures.contains(f))
+                .cloned()
+                .collect();
+
+            let ev = WatchEvent {
+                event: event_kind,
+                passed: cur_failures.is_empty(),
+                fail_count: cur_failures.len(),
+                added_failures: added,
+                resolved_failures: resolved,
+            };
+            if ndjson {
+                println!("{}", serde_json::to_string(&ev).expect("json"));
+            } else {
+                let badge = if ev.passed {
+                    paint("CLEAN", Tone::Ok, color)
+                } else {
+                    paint(&format!("BLOCKED ({})", ev.fail_count), Tone::Error, color)
+                };
+                println!("[{}] {badge}", ev.event);
+                for f in &ev.added_failures {
+                    println!("  {} {f}", paint("+", Tone::Error, color));
+                }
+                for f in &ev.resolved_failures {
+                    println!("  {} resolved: {f}", paint("✓", Tone::Ok, color));
+                }
+            }
+
+            prev_failures = cur_failures;
+            emitted += 1;
+            if max_events.is_some_and(|m| emitted >= m) {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(interval_ms.max(50)));
+    }
+    Ok(())
+}
+
+fn workspace_stamp(root: &Path) -> BTreeMap<String, (u64, u64)> {
+    let ws = engine::workspace::Workspace::scan(root, "HEAD");
+    let mut map = BTreeMap::new();
+    for rel in &ws.files {
+        if let Ok(md) = std::fs::metadata(ws.abs(rel)) {
+            let mtime = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            map.insert(rel.clone(), (md.len(), mtime));
+        }
+    }
+    map
+}
+
+// ============================================================================
+// `meta hook install / uninstall / status`
+// ============================================================================
+
+pub fn install_hooks(root: &Path, target: &str, spec_rel: &str) -> Result<Vec<String>, String> {
+    let mut actions = Vec::new();
+    if matches!(target, "claude-code" | "all") {
+        let settings = root.join(".claude/settings.json");
+        init::install_claude_hooks(&settings, spec_rel)?;
+        install_claude_session_start(&settings, spec_rel)?;
+        actions.push(format!(
+            "installed Claude Code hooks (SessionStart, PreToolUse, Stop) in {}",
+            settings.display()
+        ));
+        let skill_dir = root.join(".claude/skills");
+        let written = skills::install_skills(&skill_dir, false)?;
+        if !written.is_empty() {
+            actions.push(format!(
+                "installed {} Agent Skill(s) in {}",
+                written.len(),
+                skill_dir.display()
+            ));
+        }
+    }
+    if matches!(target, "git-pre-commit" | "all") {
+        let hook_path = root.join(".git/hooks/pre-commit");
+        if !root.join(".git").exists() {
+            return Err("not a git repository; cannot install git-pre-commit hook".into());
+        }
+        if let Some(p) = hook_path.parent() {
+            std::fs::create_dir_all(p).map_err(|e| format!("cannot create hooks dir: {e}"))?;
+        }
+        let existing = std::fs::read_to_string(&hook_path).unwrap_or_else(|_| "#!/bin/sh\n".into());
+        let block =
+            format!("{PRE_COMMIT_START}\nmeta check {spec_rel} || exit 1\n{PRE_COMMIT_END}\n");
+        let updated = if existing.contains(PRE_COMMIT_START) {
+            replace_managed_block(&existing, &block)
+        } else {
+            let sep = if existing.ends_with('\n') { "" } else { "\n" };
+            format!("{existing}{sep}{block}")
+        };
+        std::fs::write(&hook_path, updated)
+            .map_err(|e| format!("cannot write {}: {e}", hook_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755));
+        }
+        actions.push(format!(
+            "installed git pre-commit hook in {}",
+            hook_path.display()
+        ));
+    }
+    Ok(actions)
+}
+
+pub fn uninstall_hooks(root: &Path, target: &str) -> Result<Vec<String>, String> {
+    let mut actions = Vec::new();
+    if matches!(target, "git-pre-commit" | "all") {
+        let hook_path = root.join(".git/hooks/pre-commit");
+        if let Ok(existing) = std::fs::read_to_string(&hook_path) {
+            if existing.contains(PRE_COMMIT_START) {
+                let updated = replace_managed_block(&existing, "");
+                std::fs::write(&hook_path, updated)
+                    .map_err(|e| format!("cannot update {}: {e}", hook_path.display()))?;
+                actions.push(format!("removed meta block from {}", hook_path.display()));
+            }
+        }
+    }
+    if matches!(target, "claude-code" | "all") {
+        let settings = root.join(".claude/settings.json");
+        if let Ok(text) = std::fs::read_to_string(&settings) {
+            if let Ok(mut root_val) = serde_json::from_str::<Value>(&text) {
+                if let Some(hooks) = root_val.get_mut("hooks").and_then(Value::as_object_mut) {
+                    for event in ["SessionStart", "PreToolUse", "Stop"] {
+                        if let Some(arr) = hooks.get_mut(event).and_then(Value::as_array_mut) {
+                            arr.retain(|entry| !entry.to_string().contains("meta hook"));
+                        }
+                    }
+                }
+                let out = serde_json::to_string_pretty(&root_val).expect("json") + "\n";
+                std::fs::write(&settings, out)
+                    .map_err(|e| format!("cannot update {}: {e}", settings.display()))?;
+                actions.push(format!("removed meta hooks from {}", settings.display()));
+            }
+        }
+    }
+    Ok(actions)
+}
+
+fn install_claude_session_start(settings_path: &Path, spec_rel: &str) -> Result<(), String> {
+    let text = std::fs::read_to_string(settings_path).unwrap_or_else(|_| "{}".into());
+    let mut root: Value =
+        serde_json::from_str(&text).map_err(|e| format!("invalid settings.json: {e}"))?;
+    let hooks = root
+        .as_object_mut()
+        .ok_or("settings.json must be an object")?
+        .entry("hooks")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or("hooks must be an object")?;
+    let cmd = format!("meta hook claude-session-start --spec {spec_rel}");
+    let arr = hooks
+        .entry("SessionStart")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or("SessionStart must be an array")?;
+    if !arr
+        .iter()
+        .any(|e| e.to_string().contains("claude-session-start"))
+    {
+        arr.push(json!({
+            "hooks": [{ "type": "command", "command": cmd }]
+        }));
+        let out = serde_json::to_string_pretty(&root).expect("json") + "\n";
+        std::fs::write(settings_path, out)
+            .map_err(|e| format!("cannot write {}: {e}", settings_path.display()))?;
+    }
+    Ok(())
+}
+
+fn replace_managed_block(existing: &str, replacement: &str) -> String {
+    let Some(start) = existing.find(PRE_COMMIT_START) else {
+        return existing.to_string();
+    };
+    let Some(end_rel) = existing[start..].find(PRE_COMMIT_END) else {
+        return existing.to_string();
+    };
+    let end = start + end_rel + PRE_COMMIT_END.len();
+    let end = if existing[end..].starts_with('\n') {
+        end + 1
+    } else {
+        end
+    };
+    format!("{}{replacement}{}", &existing[..start], &existing[end..])
+}

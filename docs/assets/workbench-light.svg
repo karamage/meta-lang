@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="1200" height="540">
+  <rect width="1200" height="540" fill="#ede9e4"/>
+  <!-- Top Bar -->
+  <rect width="1200" height="44" fill="#120f0d"/>
+  <rect x="18" y="15" width="4" height="14" fill="#6d4aff"/>
+  <rect x="24" y="15" width="4" height="14" fill="#1d5fd6"/>
+  <rect x="30" y="15" width="4" height="14" fill="#b4690e"/>
+  <rect x="36" y="15" width="4" height="14" fill="#16794b"/>
+  <text x="50" y="26" font-family="ui-monospace, Menlo, monospace" font-size="12" font-weight="700" fill="#f3efe9">META-LANG WORKBENCH</text>
+  <rect x="218" y="12" width="228" height="20" fill="none" stroke="#3c3630"/>
+  <text x="226" y="26" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#cfc9c0">meta-lang · standard · gate.meta</text>
+  <rect x="456" y="12" width="112" height="20" fill="rgba(22,121,75,0.25)" stroke="#16794b"/>
+  <text x="466" y="26" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#5eead4">PASS (100%)</text>
+  <rect x="1080" y="11" width="98" height="22" fill="none" stroke="#3c3630"/>
+  <text x="1093" y="26" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#f3efe9">Jump… ⌘K</text>
+
+  <!-- Sidebar -->
+  <rect x="0" y="44" width="210" height="496" fill="#f8f6f3" stroke="#d6cfc7"/>
+  <g font-family="ui-monospace, Menlo, monospace" font-size="12">
+    <rect x="8" y="56" width="194" height="30" fill="#f2eee9"/>
+    <rect x="8" y="56" width="3" height="30" fill="#1d5fd6"/>
+    <text x="22" y="75" font-weight="700" fill="#141210">System Map</text>
+    <text x="176" y="75" font-size="10" fill="#5a544d">15</text>
+    <text x="22" y="106" fill="#5a544d">Formal Models</text>
+    <text x="22" y="134" fill="#5a544d">Health Check</text>
+    <text x="22" y="162" fill="#5a544d">Edit Contract</text>
+    <text x="22" y="190" fill="#5a544d">Reconcile &amp; Scan</text>
+    <text x="22" y="218" fill="#5a544d">Decisions (ADRs)</text>
+    <text x="22" y="246" fill="#5a544d">Spec (.meta)</text>
+    <line x1="0" y1="264" x2="210" y2="264" stroke="#d6cfc7"/>
+    <text x="16" y="286" font-size="10" fill="#7a7268">COVERAGE</text>
+    <text x="16" y="308" font-size="18" font-weight="700" fill="#16794b">99% pub syms</text>
+    <rect x="16" y="318" width="174" height="7" fill="#e6e0d9"/>
+    <rect x="16" y="318" width="171" height="7" fill="#16794b"/>
+    <text x="16" y="348" font-size="10" fill="#7a7268">LOCKED ANCHORS</text>
+    <text x="16" y="368" font-size="11" fill="#141210">✓ sym:parse</text>
+    <text x="16" y="388" font-size="11" fill="#141210">✓ sym:run</text>
+    <text x="16" y="408" font-size="11" fill="#141210">✓ @meta-label:ruler-guard</text>
+    <text x="16" y="428" font-size="11" fill="#141210">✓ meta.lock verified</text>
+  </g>
+
+  <!-- KPI strip -->
+  <g transform="translate(232, 64)" font-family="ui-monospace, Menlo, monospace">
+    <rect x="0" y="0" width="176" height="62" fill="#f8f6f3" stroke="#d6cfc7"/><rect width="176" height="3" fill="#1d5fd6"/>
+    <text x="12" y="22" font-size="10" fill="#5a544d">COMPONENTS</text><text x="12" y="48" font-size="22" font-weight="700" fill="#141210">15</text>
+
+    <rect x="190" y="0" width="176" height="62" fill="#f8f6f3" stroke="#d6cfc7"/><rect x="190" width="176" height="3" fill="#d9483b"/>
+    <text x="202" y="22" font-size="10" fill="#5a544d">FORBID EDGES</text><text x="202" y="48" font-size="22" font-weight="700" fill="#d9483b">68</text>
+
+    <rect x="380" y="0" width="176" height="62" fill="#f8f6f3" stroke="#d6cfc7"/><rect x="380" width="176" height="3" fill="#b4690e"/>
+    <text x="392" y="22" font-size="10" fill="#5a544d">GOVERNING ADRS</text><text x="392" y="48" font-size="22" font-weight="700" fill="#141210">2</text>
+
+    <rect x="570" y="0" width="176" height="62" fill="#f8f6f3" stroke="#d6cfc7"/><rect x="570" width="176" height="3" fill="#6d4aff"/>
+    <text x="582" y="22" font-size="10" fill="#5a544d">FORMAL PROOFS</text><text x="582" y="48" font-size="22" font-weight="700" fill="#141210">100%</text>
+
+    <rect x="760" y="0" width="184" height="62" fill="#f8f6f3" stroke="#d6cfc7"/><rect x="760" width="184" height="3" fill="#16794b"/>
+    <text x="772" y="22" font-size="10" fill="#5a544d">CYCLES</text><text x="772" y="48" font-size="22" font-weight="700" fill="#16794b">0</text>
+  </g>
+
+  <!-- Architecture Atlas Card -->
+  <rect x="232" y="144" width="564" height="374" fill="#f8f6f3" stroke="#d6cfc7"/>
+  <rect x="232" y="144" width="564" height="32" fill="#f2eee9" stroke="#d6cfc7"/>
+  <text x="246" y="164" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#141210">INTERACTIVE ARCHITECTURE ATLAS</text>
+  <text x="556" y="164" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#5a544d">blue: uses · coral dashed: forbids</text>
+
+  <!-- Edges -->
+  <line x1="340" y1="240" x2="450" y2="240" stroke="#1d5fd6" stroke-width="1.6"/>
+  <line x1="590" y1="240" x2="640" y2="240" stroke="#1d5fd6" stroke-width="1.6"/>
+  <line x1="340" y1="360" x2="450" y2="360" stroke="#1d5fd6" stroke-width="1.6"/>
+  <line x1="590" y1="360" x2="640" y2="360" stroke="#1d5fd6" stroke-width="1.6"/>
+  <line x1="340" y1="262" x2="640" y2="352" stroke="#d9483b" stroke-width="2" stroke-dasharray="6 4"/>
+  <line x1="520" y1="274" x2="520" y2="332" stroke="#d9483b" stroke-width="2" stroke-dasharray="6 4"/>
+
+  <!-- Nodes -->
+  <g font-family="ui-monospace, Menlo, monospace">
+    <rect x="254" y="204" width="144" height="66" fill="#ffffff" stroke="#141210" stroke-width="2"/><rect x="254" y="204" width="144" height="4" fill="#1d5fd6"/>
+    <text x="264" y="226" font-size="12" font-weight="700" fill="#141210">syntax</text>
+    <text x="264" y="242" font-size="10" fill="#5a544d">src/syntax/**</text>
+    <text x="264" y="258" font-size="10" fill="#d9483b">forbids: 9</text>
+
+    <rect x="442" y="204" width="144" height="66" fill="#ffffff" stroke="#1d5fd6"/><rect x="442" y="204" width="144" height="4" fill="#1d5fd6"/>
+    <text x="452" y="226" font-size="12" font-weight="700" fill="#141210">verify</text>
+    <text x="452" y="242" font-size="10" fill="#5a544d">src/verify/**</text>
+    <text x="452" y="258" font-size="10" fill="#6d4aff">LTL · Markov · BFS</text>
+
+    <rect x="630" y="204" width="144" height="66" fill="#ffffff" stroke="#1d5fd6"/><rect x="630" y="204" width="144" height="4" fill="#1d5fd6"/>
+    <text x="640" y="226" font-size="12" font-weight="700" fill="#141210">compile</text>
+    <text x="640" y="242" font-size="10" fill="#5a544d">src/compile/**</text>
+    <text x="640" y="258" font-size="10" fill="#d9483b">forbids: 6</text>
+
+    <rect x="254" y="334" width="144" height="66" fill="#ffffff" stroke="#1d5fd6"/><rect x="254" y="334" width="144" height="4" fill="#16794b"/>
+    <text x="264" y="356" font-size="12" font-weight="700" fill="#141210">engine</text>
+    <text x="264" y="372" font-size="10" fill="#5a544d">src/engine/**</text>
+    <text x="264" y="388" font-size="10" fill="#16794b">lock: run</text>
+
+    <rect x="442" y="334" width="144" height="66" fill="#ffffff" stroke="#1d5fd6"/><rect x="442" y="334" width="144" height="4" fill="#b4690e"/>
+    <text x="452" y="356" font-size="12" font-weight="700" fill="#141210">intel</text>
+    <text x="452" y="372" font-size="10" fill="#5a544d">src/intel/**</text>
+    <text x="452" y="388" font-size="10" fill="#5a544d">scan · contract</text>
+
+    <rect x="630" y="334" width="144" height="66" fill="#ffffff" stroke="#1d5fd6"/><rect x="630" y="334" width="144" height="4" fill="#6d4aff"/>
+    <text x="640" y="356" font-size="12" font-weight="700" fill="#141210">serve</text>
+    <text x="640" y="372" font-size="10" fill="#5a544d">src/serve/**</text>
+    <text x="640" y="388" font-size="10" fill="#5a544d">Workbench HTTP</text>
+  </g>
+  <rect x="254" y="424" width="520" height="72" fill="#f2eee9" stroke="#d6cfc7"/>
+  <text x="268" y="446" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#141210">FORMAL STATE MACHINE STEPPER · ReactorBarrier (4 states, 100% proved)</text>
+  <text x="268" y="468" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#16794b">✓ LockFreeCommandExecution  ·  ✓ AlwaysReturnsToIdle (LTL leads_to)</text>
+  <text x="268" y="486" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#5a544d">state #0: { phase: Idle, io_threads_busy: 0, cmd_running: false }  →  dispatch_reads()</text>
+
+  <!-- Right Inspector Panel -->
+  <rect x="812" y="144" width="364" height="374" fill="#f8f6f3" stroke="#d6cfc7"/>
+  <rect x="812" y="144" width="364" height="32" fill="#f2eee9" stroke="#d6cfc7"/>
+  <text x="826" y="164" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#141210">INSPECTOR · component.syntax</text>
+  <g font-family="ui-monospace, Menlo, monospace">
+    <text x="828" y="200" font-size="14" font-weight="700" fill="#141210">syntax — Lexer, Parser &amp; AST</text>
+    <text x="828" y="220" font-size="11" fill="#5a544d">owns: src/syntax/**  ·  lock symbol: parse</text>
+    <text x="828" y="248" font-size="10" fill="#7a7268">FORBIDDEN BOUNDARIES</text>
+    <rect x="828" y="256" width="84" height="20" fill="none" stroke="#d9483b"/><text x="836" y="270" font-size="10" fill="#d9483b">✕ engine</text>
+    <rect x="918" y="256" width="84" height="20" fill="none" stroke="#d9483b"/><text x="926" y="270" font-size="10" fill="#d9483b">✕ verify</text>
+    <rect x="1008" y="256" width="84" height="20" fill="none" stroke="#d9483b"/><text x="1016" y="270" font-size="10" fill="#d9483b">✕ serve</text>
+
+    <rect x="828" y="294" width="332" height="198" fill="#f2eee9"/>
+    <rect x="828" y="294" width="3" height="198" fill="#b4690e"/>
+    <text x="842" y="316" font-size="11" font-weight="700" fill="#141210">ADR LAYERED_COMPILER</text>
+    <text x="842" y="336" font-size="10" fill="#5a544d">Each compiler stage may only depend downward.</text>
+    <text x="842" y="354" font-size="10" fill="#5a544d">Keeps formal verification pure &amp; cycle-free.</text>
+    <text x="842" y="384" font-size="10" font-weight="700" fill="#d9483b">REJECTED ALTERNATIVES (NEVER RE-PROPOSE)</text>
+    <text x="842" y="404" font-size="10" fill="#141210">✕ shared_god_module</text>
+    <text x="842" y="420" font-size="10" fill="#5a544d">  Couples pure formal model checker to IO.</text>
+    <text x="842" y="446" font-size="10" fill="#141210">✕ runtime_event_bus</text>
+    <text x="842" y="462" font-size="10" fill="#5a544d">  Hides deps &amp; breaks static boundary checks.</text>
+  </g>
+</svg>

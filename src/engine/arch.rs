@@ -3,10 +3,13 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
+use crate::diag::suggest;
 use crate::engine::imports;
+use crate::engine::symbols::{self, LabelInfo, SymbolInfo};
 use crate::engine::workspace::{line_starts, shorten, Workspace};
 use crate::engine::{Finding, Outcome};
-use crate::ir::{FileSet, LayerSpec, Tier};
+use crate::ir::{CheckKind, FileSet, Gate, LayerSpec, Tier};
+use crate::lock::{self, Entries, LOCK_FILE};
 use crate::style::plural;
 
 pub(super) fn check_layers(ws: &Workspace, tier: Tier, layers: &[LayerSpec]) -> Outcome {
@@ -316,5 +319,364 @@ fn strip_ext(path: &str) -> &str {
     match path.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() && !ext.contains('/') => stem,
         _ => path,
+    }
+}
+
+/// Returns true if an extracted import candidate matches any file in `target_files`.
+pub fn import_hits_fileset(imp: &imports::Import, target_files: &FileSet) -> bool {
+    if target_files.is_empty() {
+        return false;
+    }
+    imp.candidates.iter().any(|c| {
+        let mut variants = vec![c.clone()];
+        if let Some(sub) = c.strip_prefix("crate/") {
+            variants.push(format!("src/{sub}"));
+        }
+        variants.iter().any(|v| {
+            target_files.matches(v)
+                || target_files.matches(&format!("{v}.rs"))
+                || target_files.matches(&format!("{v}.ts"))
+                || target_files.matches(&format!("{v}.tsx"))
+                || target_files.matches(&format!("{v}.js"))
+                || target_files.matches(&format!("{v}.jsx"))
+                || target_files.matches(&format!("{v}.py"))
+                || target_files.matches(&format!("{v}.go"))
+                || target_files.matches(&format!("{v}.c"))
+                || target_files.matches(&format!("{v}.h"))
+                || target_files.matches(&format!("{v}/mod.rs"))
+                || target_files.matches(&format!("{v}/index.ts"))
+                || target_files.matches(&format!("{v}/index.js"))
+                || target_files.matches(&format!("{v}/__init__.py"))
+        })
+    })
+}
+
+/// Returns true if an extracted import matches any declared external package.
+pub fn import_hits_packages(path: &str, imp: &imports::Import, packages: &[String]) -> bool {
+    if packages.is_empty() {
+        return false;
+    }
+    let ext_pkg = imports::external_package(path, &imp.raw);
+    packages.iter().any(|pkg| {
+        let norm = pkg.replace('-', "_");
+        ext_pkg.as_deref() == Some(pkg.as_str())
+            || ext_pkg.as_deref() == Some(norm.as_str())
+            || imp.raw == *pkg
+            || imp.raw.starts_with(&format!("{pkg}::"))
+            || imp.raw.starts_with(&format!("{norm}::"))
+            || imp.raw.starts_with(&format!("{pkg}/"))
+            || imp.candidates.iter().any(|c| c == pkg || c == &norm)
+    })
+}
+
+pub(super) struct ForbidCheck<'a> {
+    pub component: &'a str,
+    pub files: &'a FileSet,
+    pub target: &'a str,
+    pub target_files: &'a FileSet,
+    pub target_packages: &'a [String],
+    pub reason: Option<&'a str>,
+}
+
+pub(super) fn check_component_forbid(ws: &Workspace, tier: Tier, cfg: &ForbidCheck<'_>) -> Outcome {
+    let ForbidCheck {
+        component,
+        files,
+        target,
+        target_files,
+        target_packages,
+        reason,
+    } = *cfg;
+    let selected: Vec<&str> = ws
+        .files
+        .iter()
+        .filter(|f| files.matches(f))
+        .map(String::as_str)
+        .collect();
+    if selected.is_empty() {
+        let msg = format!(
+            "component `{component}` owns no files matching {}",
+            files.display()
+        );
+        return if tier == Tier::Critical {
+            Outcome::fail(msg, vec![Finding::msg("check the component `owns` globs")])
+        } else {
+            Outcome::warn(format!("{msg}; boundary check is vacuous"))
+        };
+    }
+
+    // Collect a live non-violating import precedent in the same component when
+    // helpful so agents see how peer files route dependencies cleanly.
+    let mut findings = Vec::new();
+    let mut allowed_precedent: Option<String> = None;
+
+    for &rel in &selected {
+        let Some(text) = ws.read_text(rel) else {
+            continue;
+        };
+        let starts = line_starts(&text);
+        for imp in imports::extract(rel, &text) {
+            let hits_internal = import_hits_fileset(&imp, target_files);
+            let hits_pkg = import_hits_packages(rel, &imp, target_packages);
+            if hits_internal || hits_pkg {
+                let raw_line = starts
+                    .get(imp.line - 1)
+                    .map(|&s| {
+                        let end = starts.get(imp.line).map(|e| e - 1).unwrap_or(text.len());
+                        shorten(text[s..end].trim_end_matches('\r'), 160)
+                    })
+                    .unwrap_or_default();
+                let why = reason.map(|r| format!(" ({r})")).unwrap_or_default();
+                findings.push(
+                    Finding::at(
+                        rel,
+                        Some(imp.line),
+                        None,
+                        format!(
+                            "component `{component}` imports `{}` (forbidden target `{target}`){why}",
+                            imp.raw
+                        ),
+                    )
+                    .snippet(raw_line),
+                );
+            } else if allowed_precedent.is_none()
+                && !files.matches(imp.candidates.first().map(String::as_str).unwrap_or(""))
+                && !imp.raw.starts_with("std::")
+            {
+                allowed_precedent = Some(format!("{rel}:{} imports `{}`", imp.line, imp.raw));
+            }
+        }
+    }
+
+    if findings.is_empty() {
+        Outcome::pass(format!(
+            "component `{component}` respects `forbids {target}` across {} file{}",
+            selected.len(),
+            plural(selected.len())
+        ))
+    } else {
+        if let Some(prec) = allowed_precedent {
+            if let Some(first) = findings.first_mut() {
+                first
+                    .message
+                    .push_str(&format!("  [allowed peer precedent: {prec}]"));
+            }
+        }
+        Outcome::fail(
+            format!(
+                "{} forbidden dependency violation{} (`{component}` -> `{target}`)",
+                findings.len(),
+                plural(findings.len())
+            ),
+            findings,
+        )
+    }
+}
+
+/// Resolve all symbols matching `symbol` (optionally scoped to `file`) in `ws`.
+pub fn resolve_symbol(ws: &Workspace, symbol: &str, file: Option<&str>) -> Vec<SymbolInfo> {
+    let mut matches = Vec::new();
+    let files: Vec<&str> = match file {
+        Some(f) => vec![f],
+        None => ws.files.iter().map(String::as_str).collect(),
+    };
+    for rel in files {
+        let Some(text) = ws.read_text(rel) else {
+            continue;
+        };
+        for s in symbols::extract_symbols(rel, &text) {
+            if s.name == symbol {
+                matches.push(s);
+            }
+        }
+    }
+    matches
+}
+
+/// Resolve all `@meta-label <tag>` occurrences in `ws`.
+pub fn resolve_label(ws: &Workspace, tag: &str) -> Vec<LabelInfo> {
+    let mut matches = Vec::new();
+    for rel in &ws.files {
+        let Some(text) = ws.read_text(rel) else {
+            continue;
+        };
+        if !text.contains("@meta-label") && !text.contains("@ael-label") {
+            continue;
+        }
+        for l in symbols::extract_labels(rel, &text) {
+            if l.tag == tag {
+                matches.push(l);
+            }
+        }
+    }
+    matches
+}
+
+/// Compute lockfile entries for all `lock symbol` and `lock label` declarations
+/// in `gate` (both inside `component` blocks and standalone `req` checks).
+pub fn compute_anchor_locks(gate: &Gate, ws: &Workspace) -> Entries {
+    let mut entries = Entries::new();
+    for req in &gate.requirements {
+        for ch in &req.checks {
+            match &ch.kind {
+                CheckKind::LockSymbol { symbol, file } => {
+                    let found = resolve_symbol(ws, symbol, file.as_deref());
+                    if found.len() == 1 {
+                        let s = &found[0];
+                        entries
+                            .insert(lock::symbol_key(&s.file, &s.name), s.signature_hash.clone());
+                    }
+                }
+                CheckKind::LockLabel { tag } => {
+                    let found = resolve_label(ws, tag);
+                    if !found.is_empty() {
+                        let mut hashes: Vec<&str> =
+                            found.iter().map(|l| l.scope_hash.as_str()).collect();
+                        hashes.sort();
+                        let combined = hashes.join("\n");
+                        entries.insert(lock::label_key(tag), lock::hash_bytes(combined.as_bytes()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    entries
+}
+
+pub(super) fn check_lock_symbol(
+    ws: &Workspace,
+    symbol: &str,
+    file: Option<&str>,
+    locked: Option<&Entries>,
+) -> Outcome {
+    let found = resolve_symbol(ws, symbol, file);
+    if found.is_empty() {
+        let mut msg = match file {
+            Some(f) => format!("locked symbol `{symbol}` not found in `{f}`"),
+            None => format!("locked symbol `{symbol}` not found in workspace"),
+        };
+        if let Some(f) = file {
+            if let Some(text) = ws.read_text(f) {
+                let syms = symbols::extract_symbols(f, &text);
+                let names: Vec<&str> = syms.iter().map(|s| s.name.as_str()).collect();
+                if let Some(near) = suggest(symbol, names) {
+                    msg.push_str(&format!(" (did you mean `{near}`?)"));
+                }
+            }
+        }
+        return Outcome::fail(
+            format!("broken symbol anchor `{symbol}`"),
+            vec![Finding::at(file.unwrap_or("."), None, None, msg)],
+        );
+    }
+    if found.len() > 1 {
+        let locs: Vec<Finding> = found
+            .iter()
+            .map(|s| {
+                Finding::at(
+                    &s.file,
+                    Some(s.line),
+                    None,
+                    format!("candidate `{}`: {}", s.name, s.signature),
+                )
+            })
+            .collect();
+        return Outcome::fail(
+            format!(
+                "ambiguous symbol `{symbol}` ({} matches); specify `in \"<file>\"`",
+                found.len()
+            ),
+            locs,
+        );
+    }
+    let sym = &found[0];
+    let key = lock::symbol_key(&sym.file, &sym.name);
+    if let Some(entries) = locked {
+        match entries.get(&key) {
+            Some(h) if h == &sym.signature_hash => Outcome::pass(format!(
+                "signature `{}` in {}:{} matches {LOCK_FILE}",
+                sym.name, sym.file, sym.line
+            )),
+            Some(prev) => Outcome::fail(
+                format!("locked signature `{}` changed", sym.name),
+                vec![Finding::at(
+                    &sym.file,
+                    Some(sym.line),
+                    None,
+                    format!(
+                        "signature hash {} differs from locked {} (`{}`)",
+                        &sym.signature_hash[..12],
+                        &prev[..12],
+                        sym.signature
+                    ),
+                )],
+            ),
+            None => Outcome::warn(format!(
+                "symbol `{}` resolved at {}:{} but not pinned in {LOCK_FILE} (run `meta lock`)",
+                sym.name, sym.file, sym.line
+            )),
+        }
+    } else {
+        Outcome::pass(format!(
+            "symbol `{}` resolved at {}:{} (run `meta lock` to pin signature)",
+            sym.name, sym.file, sym.line
+        ))
+    }
+}
+
+pub(super) fn check_lock_label(ws: &Workspace, tag: &str, locked: Option<&Entries>) -> Outcome {
+    let found = resolve_label(ws, tag);
+    if found.is_empty() {
+        return Outcome::fail(
+            format!("missing `@meta-label {tag}` anchor"),
+            vec![Finding::msg(format!(
+                "no source file contains `// @meta-label {tag}` or `# @meta-label {tag}`"
+            ))],
+        );
+    }
+    let mut hashes: Vec<&str> = found.iter().map(|l| l.scope_hash.as_str()).collect();
+    hashes.sort();
+    let combined_hash = lock::hash_bytes(hashes.join("\n").as_bytes());
+    let key = lock::label_key(tag);
+    if let Some(entries) = locked {
+        match entries.get(&key) {
+            Some(h) if h == &combined_hash => Outcome::pass(format!(
+                "`@meta-label {tag}` ({} section{}) matches {LOCK_FILE}",
+                found.len(),
+                plural(found.len())
+            )),
+            Some(prev) => {
+                let findings = found
+                    .iter()
+                    .map(|l| {
+                        Finding::at(
+                            &l.file,
+                            Some(l.line),
+                            None,
+                            format!(
+                                "`@meta-label {tag}` (lines {}-{}) changed (hash {}, locked {})",
+                                l.line,
+                                l.end_line,
+                                &combined_hash[..12],
+                                &prev[..12]
+                            ),
+                        )
+                    })
+                    .collect();
+                Outcome::fail(format!("locked `@meta-label {tag}` was modified"), findings)
+            }
+            None => Outcome::warn(format!(
+                "`@meta-label {tag}` found ({} section{}) but not pinned in {LOCK_FILE} (run `meta lock`)",
+                found.len(),
+                plural(found.len())
+            )),
+        }
+    } else {
+        Outcome::pass(format!(
+            "`@meta-label {tag}` resolved ({} section{}; run `meta lock` to pin)",
+            found.len(),
+            plural(found.len())
+        ))
     }
 }
