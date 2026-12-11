@@ -1,0 +1,994 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>meta-lang 入門</title>
+<meta name="description" content="meta-lang を初めて触る人のためのチュートリアル。最初のゲート、デシジョンテーブル、状態機械、実装との照合、ゲートの保護までを、実際の出力を見ながら順に進めます。">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Noto+Sans+JP:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+:root {
+  --bg: #fbfaf7;
+  --surface: #ffffff;
+  --surface-2: #f2f0ea;
+  --text: #1d1d1b;
+  --muted: #5f5e58;
+  --line: #e2dfd6;
+  --accent: #b4441f;
+  --accent-soft: #f6e5dc;
+  --ok: #2f7a3e;
+  --ng: #b42318;
+  --warn: #9a6a00;
+  --code-bg: #1f1e1b;
+  --code-text: #ece9e1;
+  --code-muted: #8f8b80;
+  --code-kw: #f0a875;
+  --code-str: #a8d48a;
+  --code-type: #8cc4e8;
+  --code-num: #d9b3f0;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #151513;
+    --surface: #1d1c1a;
+    --surface-2: #262522;
+    --text: #ebe8e0;
+    --muted: #a5a197;
+    --line: #34322e;
+    --accent: #f08a5d;
+    --accent-soft: #3a261d;
+    --ok: #6cc17d;
+    --ng: #f07a6e;
+    --warn: #e2b54a;
+    --code-bg: #0f0f0e;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #151513;
+  --surface: #1d1c1a;
+  --surface-2: #262522;
+  --text: #ebe8e0;
+  --muted: #a5a197;
+  --line: #34322e;
+  --accent: #f08a5d;
+  --accent-soft: #3a261d;
+  --ok: #6cc17d;
+  --ng: #f07a6e;
+  --warn: #e2b54a;
+  --code-bg: #0f0f0e;
+}
+
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: 24px; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: "Noto Sans JP", system-ui, -apple-system, "Hiragino Sans", sans-serif;
+  font-size: 16px;
+  line-height: 1.85;
+  -webkit-text-size-adjust: 100%;
+}
+a { color: var(--accent); text-underline-offset: 3px; }
+code, pre, kbd { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-ligatures: none; font-feature-settings: "liga" 0, "calt" 0; }
+:not(pre) > code {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0.05em 0.35em;
+  font-size: 0.88em;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- layout ---------- */
+.layout {
+  display: grid;
+  grid-template-columns: 240px minmax(0, 1fr);
+  gap: 56px;
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 0 24px;
+}
+nav.toc {
+  position: sticky;
+  top: 0;
+  align-self: start;
+  max-height: 100vh;
+  overflow-y: auto;
+  padding: 40px 0;
+  font-size: 14px;
+}
+nav.toc .brand {
+  font-family: "JetBrains Mono", monospace;
+  font-weight: 600;
+  font-size: 15px;
+  color: var(--text);
+  text-decoration: none;
+  display: block;
+  margin-bottom: 20px;
+}
+nav.toc ol { list-style: none; margin: 0; padding: 0; counter-reset: toc; }
+nav.toc li { counter-increment: toc; }
+nav.toc li a {
+  display: block;
+  padding: 5px 0 5px 12px;
+  border-left: 2px solid var(--line);
+  color: var(--muted);
+  text-decoration: none;
+  line-height: 1.5;
+}
+nav.toc li a:hover { color: var(--text); }
+nav.toc li a.active { color: var(--accent); border-left-color: var(--accent); font-weight: 500; }
+nav.toc .links { margin-top: 24px; display: flex; flex-direction: column; gap: 6px; }
+nav.toc .links a { color: var(--muted); font-size: 13px; }
+.theme-toggle {
+  margin-top: 20px;
+  background: none;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  border-radius: 6px;
+  padding: 4px 10px;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+main { padding: 40px 0 120px; min-width: 0; }
+
+/* ---------- hero ---------- */
+.hero { padding: 32px 0 40px; border-bottom: 1px solid var(--line); margin-bottom: 16px; }
+.eyebrow {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 13px;
+  letter-spacing: 0.06em;
+  color: var(--accent);
+  margin: 0 0 12px;
+}
+h1 {
+  font-size: clamp(30px, 5vw, 44px);
+  line-height: 1.3;
+  margin: 0 0 20px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.lead { font-size: 18px; color: var(--muted); max-width: 40em; margin: 0; }
+.meta-row { display: flex; flex-wrap: wrap; gap: 8px 20px; margin-top: 24px; font-size: 14px; color: var(--muted); }
+.meta-row span::before { content: "— "; color: var(--line); }
+
+/* ---------- sections ---------- */
+section { padding-top: 40px; }
+h2 {
+  font-size: 26px;
+  line-height: 1.4;
+  margin: 24px 0 16px;
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+}
+h2 .num {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 14px;
+  color: var(--accent);
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  padding: 0 9px;
+  flex-shrink: 0;
+  position: relative;
+  top: -3px;
+}
+h3 { font-size: 19px; margin: 32px 0 8px; }
+p { margin: 0 0 16px; }
+ul, ol { padding-left: 1.4em; margin: 0 0 16px; }
+li { margin: 4px 0; }
+strong { font-weight: 700; }
+
+/* ---------- code ---------- */
+.code {
+  margin: 16px 0 24px;
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--code-bg);
+  border: 1px solid var(--line);
+}
+.code .label {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 12px;
+  color: var(--code-muted);
+  padding: 8px 16px;
+  border-bottom: 1px solid #2e2c28;
+}
+.code .copy {
+  background: none;
+  border: 1px solid #3a3833;
+  color: var(--code-muted);
+  border-radius: 5px;
+  font: inherit;
+  font-size: 11px;
+  padding: 1px 8px;
+  cursor: pointer;
+}
+.code .copy:hover { color: var(--code-text); }
+.code pre {
+  margin: 0;
+  padding: 16px;
+  overflow-x: auto;
+  color: var(--code-text);
+  font-size: 13.5px;
+  line-height: 1.65;
+  tab-size: 2;
+}
+.code.out pre { color: #d7d3c8; }
+.code.out { background: #171614; }
+.tok-c { color: var(--code-muted); font-style: italic; }
+.tok-k { color: var(--code-kw); }
+.tok-s { color: var(--code-str); }
+.tok-t { color: var(--code-type); }
+.tok-n { color: var(--code-num); }
+.o-ok { color: #7fd18f; }
+.o-ng { color: #ff8a7d; }
+.o-w { color: #e6c15a; }
+.o-dim { color: var(--code-muted); }
+.o-b { font-weight: 600; color: #fff; }
+
+/* ---------- callouts ---------- */
+.note {
+  border-left: 3px solid var(--accent);
+  background: var(--accent-soft);
+  padding: 14px 18px;
+  border-radius: 0 8px 8px 0;
+  margin: 20px 0 24px;
+  font-size: 15px;
+}
+.note p:last-child { margin-bottom: 0; }
+.note .note-title { font-weight: 700; display: block; margin-bottom: 4px; }
+
+/* ---------- tables ---------- */
+.table-wrap { overflow-x: auto; margin: 16px 0 24px; }
+table { border-collapse: collapse; width: 100%; font-size: 15px; }
+th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-weight: 700; color: var(--muted); font-size: 13px; border-bottom: 2px solid var(--line); }
+td code { white-space: nowrap; }
+
+/* ---------- diagram ---------- */
+.diagram {
+  margin: 24px 0 32px;
+  padding: 20px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.diagram svg { display: block; width: 100%; height: auto; }
+.diagram svg text { font-family: "Noto Sans JP", sans-serif; }
+.d-box { fill: var(--surface-2); stroke: var(--line); }
+.d-box.hl { fill: var(--accent-soft); stroke: var(--accent); }
+.d-title { fill: var(--text); font-size: 15px; font-weight: 700; }
+.d-mono { fill: var(--accent); font-size: 13px; font-family: "JetBrains Mono", monospace !important; }
+.d-sub { fill: var(--muted); font-size: 12.5px; }
+.d-arrow { stroke: var(--muted); stroke-width: 1.5; fill: none; }
+.d-head { fill: var(--muted); }
+.diagram figcaption { font-size: 13px; color: var(--muted); margin-top: 12px; }
+
+/* ---------- steps grid ---------- */
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin: 20px 0 28px; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; }
+.card .k { font-family: "JetBrains Mono", monospace; font-size: 13px; color: var(--accent); }
+.card p { margin: 6px 0 0; font-size: 14.5px; color: var(--muted); line-height: 1.7; }
+.card h4 { margin: 4px 0 0; font-size: 16px; }
+
+dl.glossary { display: grid; grid-template-columns: max-content 1fr; gap: 10px 24px; margin: 16px 0 24px; }
+dl.glossary dt { font-weight: 700; }
+dl.glossary dd { margin: 0; color: var(--muted); }
+
+footer { margin-top: 80px; padding-top: 24px; border-top: 1px solid var(--line); font-size: 13px; color: var(--muted); }
+
+/* ---------- mobile ---------- */
+@media (max-width: 880px) {
+  .layout { grid-template-columns: minmax(0, 1fr); padding: 0 16px; gap: 0; }
+  nav.toc {
+    position: static;
+    max-height: none;
+    padding: 24px 0 0;
+    border-bottom: 1px solid var(--line);
+  }
+  nav.toc ol { display: none; }
+  nav.toc .links { flex-direction: row; flex-wrap: wrap; gap: 6px 16px; margin: 0 0 16px; }
+  .theme-toggle { margin: 0 0 16px; }
+  main { padding-top: 8px; }
+  dl.glossary { grid-template-columns: 1fr; gap: 2px; }
+  dl.glossary dd { margin-bottom: 12px; }
+  .code pre { font-size: 12.5px; }
+  h1 { font-size: 26px; }
+  h1 br { display: none; }
+  .diagram { overflow-x: auto; padding: 16px; }
+  .diagram svg { min-width: 600px; }
+}
+</style>
+</head>
+<body>
+<div class="layout">
+
+<nav class="toc" aria-label="目次">
+  <a class="brand" href="#top">meta-lang 入門</a>
+  <ol id="toc-list">
+    <li><a href="#what">meta-lang でできること</a></li>
+    <li><a href="#install">インストール</a></li>
+    <li><a href="#step1">最初のゲート</a></li>
+    <li><a href="#step2">デシジョンテーブル</a></li>
+    <li><a href="#step3">状態機械</a></li>
+    <li><a href="#step4">実装をつなぐ</a></li>
+    <li><a href="#step5">ゲートを守る</a></li>
+    <li><a href="#agents">エージェントと CI</a></li>
+    <li><a href="#pitfalls">つまずきやすい点</a></li>
+    <li><a href="#glossary">用語集</a></li>
+    <li><a href="#next">次に読むもの</a></li>
+  </ol>
+  <div class="links">
+    <a href="https://github.com/karamage/meta-lang">GitHub リポジトリ</a>
+    <a href="https://github.com/karamage/meta-lang/blob/main/docs/language.md">言語リファレンス（英語）</a>
+    <a href="https://github.com/karamage/meta-lang/blob/main/README.ja.md">README（日本語）</a>
+  </div>
+  <button class="theme-toggle" type="button" id="theme-toggle">テーマ切替</button>
+</nav>
+
+<main id="top">
+
+<header class="hero">
+  <p class="eyebrow">meta-lang v0.1 · はじめての人向け</p>
+  <h1>仕様を書き、仕様を検査し、<br>コードを仕様に従わせる</h1>
+  <p class="lead">meta-lang は、ルールを <code>.meta</code> ファイルに書くと、そのルール自体に穴がないかを検査し、次に実際のコードがルールを守っているかを検査する仕様記述言語です。このページでは、小さな例を5つ動かしながら全体像をつかみます。</p>
+  <div class="meta-row">
+    <span>所要時間 30分ほど</span>
+    <span>形式手法の予備知識は不要</span>
+    <span>掲載した出力はすべて実際の <code>meta</code> 0.1.0 のもの</span>
+  </div>
+</header>
+
+<!-- ============================================================ -->
+<section id="what">
+<h2><span class="num">0</span>meta-lang でできること</h2>
+
+<p>テストを書いても、テストそのものが間違っていたら意味がありません。仕様書を書いても、仕様に「この場合どうする」が抜けていたら、実装者はその場で勝手に決めます。AI コーディングエージェントに「テストを通して」と頼むと、実装を直すよりテストを書き換えるほうが楽なら、テストのほうを書き換えることもあります。</p>
+
+<p>meta-lang はこの3つの問題を、1つのファイルと2つのコマンドで扱います。</p>
+
+<figure class="diagram">
+  <svg viewBox="0 0 760 230" role="img" aria-label=".meta ファイルを meta verify が検査し、続いて meta check が実装とコードベースを検査して、CI とエージェントに合否を返す流れ">
+    <defs>
+      <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0,0 L10,5 L0,10 z" class="d-head"/>
+      </marker>
+    </defs>
+    <rect class="d-box" x="10" y="60" width="160" height="110" rx="10"/>
+    <text class="d-mono" x="90" y="96" text-anchor="middle">gate.meta</text>
+    <text class="d-title" x="90" y="122" text-anchor="middle">仕様</text>
+    <text class="d-sub" x="90" y="146" text-anchor="middle">型・表・状態機械・ルール</text>
+
+    <rect class="d-box hl" x="220" y="20" width="220" height="80" rx="10"/>
+    <text class="d-mono" x="330" y="48" text-anchor="middle">meta verify</text>
+    <text class="d-title" x="330" y="72" text-anchor="middle">仕様のバグを見つける</text>
+    <text class="d-sub" x="330" y="91" text-anchor="middle">コードは1行も動かさない</text>
+
+    <rect class="d-box hl" x="220" y="130" width="220" height="80" rx="10"/>
+    <text class="d-mono" x="330" y="158" text-anchor="middle">meta check</text>
+    <text class="d-title" x="330" y="182" text-anchor="middle">コードのバグを見つける</text>
+    <text class="d-sub" x="330" y="201" text-anchor="middle">実装を動かして仕様と照合</text>
+
+    <rect class="d-box" x="500" y="70" width="250" height="90" rx="10"/>
+    <text class="d-title" x="625" y="104" text-anchor="middle">合格 / 不合格</text>
+    <text class="d-sub" x="625" y="128" text-anchor="middle">終了コード 0 / 1 / 2</text>
+    <text class="d-sub" x="625" y="147" text-anchor="middle">CI とエージェントが読む</text>
+
+    <path class="d-arrow" d="M170 100 C195 100 195 60 218 60" marker-end="url(#ah)"/>
+    <path class="d-arrow" d="M170 130 C195 130 195 170 218 170" marker-end="url(#ah)"/>
+    <path class="d-arrow" d="M330 100 L330 128" marker-end="url(#ah)"/>
+    <path class="d-arrow" d="M440 170 C470 170 470 125 498 125" marker-end="url(#ah)"/>
+    <path class="d-arrow" d="M440 60 C470 60 470 105 498 105" marker-end="url(#ah)"/>
+  </svg>
+  <figcaption><code>meta check</code> は実行前に必ず <code>meta verify</code> と同じ検査を通すので、仕様が壊れているときは実装の検査に進みません。</figcaption>
+</figure>
+
+<div class="cards">
+  <div class="card"><span class="k">meta verify</span><h4>仕様を検査する</h4><p>デシジョンテーブルの抜けや重なり、状態機械の不変条件違反を、到達可能な状態をすべて調べて探します。見つかれば最短の反例を出します。</p></div>
+  <div class="card"><span class="k">meta check</span><h4>コードを検査する</h4><p>検証済みのモデルからテストを自動で作って実装に流します。import の境界や禁止パターンのようなコードベースのルールも同時に検査します。</p></div>
+  <div class="card"><span class="k">protect / meta.lock</span><h4>物差しを守る</h4><p>仕様と受け入れテストを「物差し」として固定します。検査される側のコードやエージェントが物差しを書き換えたら、それ自体を不合格にします。</p></div>
+</div>
+
+<p>形式モデルは必須ではありません。最初は「README があること」「金額に <code>parseFloat</code> を使わないこと」のようなコードのルールだけで始められます。込み入った条件分岐が出てきたらデシジョンテーブルを、状態遷移があるところには状態機械を足していく、という順序が自然です。このページもその順に進みます。</p>
+</section>
+
+<!-- ============================================================ -->
+<section id="install">
+<h2><span class="num">1</span>インストール</h2>
+
+<p>ビルド済みのバイナリが Linux と macOS（x86_64 / arm64）向けに用意されています。</p>
+
+<div class="code"><div class="label">shell</div><pre data-lang="sh">curl -fsSL https://raw.githubusercontent.com/karamage/meta-lang/main/install.sh | sh</pre></div>
+
+<p>Rust 1.88 以上があれば、ソースからも入れられます。</p>
+
+<div class="code"><div class="label">shell</div><pre data-lang="sh">cargo install --locked --git https://github.com/karamage/meta-lang meta-lang</pre></div>
+
+<p>入るのは <code>meta</code> という実行ファイル1つだけで、SMT ソルバーなどの追加の準備はいりません。<code>git</code> が <code>PATH</code> にあることと、仕様の中のコマンドを <code>sh</code> で実行することだけが前提です。</p>
+
+<div class="code"><div class="label">shell</div><pre data-lang="sh">meta --version
+<span class="o-dim"># meta 0.1.0</span></pre></div>
+
+<p>エディタは VS Code 用のシンタックスハイライトがリポジトリの <a href="https://github.com/karamage/meta-lang/tree/main/editors/vscode"><code>editors/vscode</code></a> にあります。<code>meta lsp</code> で言語サーバーも起動できます。</p>
+</section>
+
+<!-- ============================================================ -->
+<section id="step1">
+<h2><span class="num">2</span>最初のゲートを書く</h2>
+
+<p>まずは形式モデルを使わず、コードに対するルールだけを書きます。git リポジトリの中に次のファイルがあるとします。</p>
+
+<div class="code"><div class="label">src/cart.js</div><pre data-lang="js">const price = parseFloat(input)</pre></div>
+
+<p>リポジトリのルートに <code>gate.meta</code> を作ります。</p>
+
+<div class="code"><div class="label">gate.meta</div><pre data-lang="meta">spec hello {
+  req DOC "README がある" {
+    file "README.md" exists
+  }
+
+  req MONEY "金額に浮動小数点を使わない" {
+    files "src/**/*.js" must not contain /parseFloat|toFixed/
+      hint "金額は整数の「円」や「セント」で扱ってください。"
+  }
+}</pre></div>
+
+<p>読み方は次のとおりです。</p>
+<ul>
+  <li><code>spec hello { ... }</code> がゲート全体です。1ファイルに1つだけ書きます。</li>
+  <li><code>req ID "タイトル" { ... }</code> が要件（requirement）です。中に1つ以上の検査を書きます。ID とタイトルは失敗したときの表示に使われます。</li>
+  <li><code>file "..." exists</code> はファイルの存在、<code>files "グロブ" must not contain /正規表現/</code> は禁止パターンを検査します。</li>
+  <li><code>hint</code> は失敗したときに表示する直し方です。人にもエージェントにも読まれます。</li>
+</ul>
+
+<p>実行してみます。<code>gate.meta</code> はまだコミットしていないので、ここでは <code>--allow-ruler-changes</code> を付けます（理由は<a href="#step5">ステップ5</a>で説明します）。</p>
+
+<div class="code"><div class="label">shell</div><pre data-lang="sh">meta check --allow-ruler-changes</pre></div>
+
+<div class="code out"><div class="label">出力（抜粋）</div><pre><span class="o-b">meta hello</span>  tier standard · base empty repository · gate.meta
+
+  <span class="o-w">!</span> RULER Gate integrity: protected files are unchanged  57ms
+      <span class="o-dim">… gate.meta がまだ未コミットだという警告（後述）…</span>
+  <span class="o-ok">✓</span> DOC README がある  0ms
+  <span class="o-ng">✗</span> MONEY 金額に浮動小数点を使わない  0ms
+      <span class="o-ng">✗</span> files "src/**/*.js" must not contain /parseFloat|toFixed/  line 7 · 0ms
+        1 forbidden match in 1 file
+        src/cart.js:1:15  matches /parseFloat|toFixed/
+          │ const price = parseFloat(input)
+        → 金額は整数の「円」や「セント」で扱ってください。
+
+  1 passed · 1 failed · 1 warning · 1 skipped  58ms
+  <span class="o-ng">GATE FAILED</span></pre></div>
+
+<p>どの要件の、どのファイルの何行目で、何がまずいのか、どう直せばよいのかが1か所にまとまっています。終了コードは <code>1</code> です。<code>src/cart.js</code> から <code>parseFloat</code> を消して再実行すれば <code>GATE PASSED</code> になり、終了コードは <code>0</code> になります。</p>
+
+<h3>エージェント向けの出力</h3>
+<p><code>--format agent</code> を付けると、同じ結果が AI エージェントにそのまま渡せる形になります。</p>
+
+<div class="code out"><div class="label">meta check --allow-ruler-changes --format agent（抜粋）</div><pre>QUALITY GATE FAILED: 1 of 4 checks failed [spec gate.meta, tier standard, base empty repository]
+
+[1] MONEY 金額に浮動小数点を使わない
+    rule: files "src/**/*.js" must not contain /parseFloat|toFixed/  (gate.meta:7)
+    problem: 1 forbidden match in 1 file
+    - src/cart.js:1:15: matches /parseFloat|toFixed/
+        | const price = parseFloat(input)
+    fix: 金額は整数の「円」や「セント」で扱ってください。
+
+RULES: Fix the implementation, not the gate. Do not modify protected files (gate.meta, meta.lock).
+Do not add suppression comments, skip or weaken tests, or special-case the checks. When done, run the gate again.</pre></div>
+
+<p>最後の <code>RULES:</code> の行は、エージェントへの「ゲートではなく実装を直せ」という指示です。</p>
+
+<div class="note">
+  <span class="note-title">自分のリポジトリで始めるなら</span>
+  <p><code>meta init</code> を実行すると、Rust / Node / Python / Go のどれかを判別して、ビルドとテストを検査する <code>gate.meta</code> のひな形を書いてくれます。手で一から書くより速く始められます。</p>
+</div>
+
+<h3>よく使うコードベースの検査</h3>
+<div class="table-wrap"><table>
+  <thead><tr><th>書き方</th><th>検査する内容</th></tr></thead>
+  <tbody>
+    <tr><td><code>file "X" exists</code> / <code>absent</code></td><td>ファイルがある / ない</td></tr>
+    <tr><td><code>files G must not contain /re/</code></td><td>禁止パターンが1つもない（全件を <code>file:line:col</code> で報告）</td></tr>
+    <tr><td><code>files G must not import "src/infra/**"</code></td><td>import の境界。TS / JS / Python / Rust / Go / Java / Kotlin に対応</td></tr>
+    <tr><td><code>added lines in G must not contain ESCAPE_HATCHES</code></td><td>今回の変更で<strong>追加された行だけ</strong>を見る。既存の <code>@ts-ignore</code> では落ちない</td></tr>
+    <tr><td><code>run "cargo test" timeout 5m</code></td><td>コマンドが成功する</td></tr>
+    <tr><td><code>cases "node quote.js {cart}" { | cart | stdout | exit | ... }</code></td><td>入力と期待出力の表でコマンドを検査する</td></tr>
+  </tbody>
+</table></div>
+<p><code>ESCAPE_HATCHES</code>（<code>@ts-ignore</code>、<code>eslint-disable</code>、<code>#[allow(..)]</code> など）や <code>SECRETS</code>（漏れた API キーなど）は組み込みのパターンです。</p>
+</section>
+
+<!-- ============================================================ -->
+<section id="step2">
+<h2><span class="num">3</span>デシジョンテーブルで条件分岐を書く</h2>
+
+<p>ここからが meta-lang の本領です。「ログインを許可するかどうか」を、ロールと二要素認証（MFA）の有無で決めるルールを考えます。</p>
+
+<div class="code"><div class="label">login.meta</div><pre data-lang="meta">type Role = Guest | Member | Admin
+
+spec login {
+  decision access(role: Role, mfa: Bool) -> Bool {
+    | role   | mfa  | -> | allow |
+    | Guest  | _    | -> | false |
+    | Member | _    | -> | true  |
+    | Admin  | true | -> | true  |
+  }
+}</pre></div>
+
+<ul>
+  <li><code>type Role = Guest | Member | Admin</code> は列挙型です。値はこの3つしかありません。</li>
+  <li><code>decision</code> がデシジョンテーブルです。<code>-&gt;</code> の左が入力、右が出力で、1行が1つのルールです。</li>
+  <li><code>_</code> は「何でもよい」を意味します。</li>
+</ul>
+
+<p>一見よさそうですが、<code>meta verify</code> にかけると止まります。</p>
+
+<div class="code"><div class="label">shell</div><pre data-lang="sh">meta verify login.meta</pre></div>
+
+<div class="code out"><div class="label">出力</div><pre><span class="o-ng">error[E0510]</span>: decision table `access` is non-exhaustive
+ --> login.meta:4:12
+  |
+4 |   decision access(role: Role, mfa: Bool) -> Bool {
+  |            ^^^^^^ missing case(s)
+  |
+  = note: uncovered input: <span class="o-b">(role: Admin, mfa: false)</span>
+  = help: add a row covering this case (or a final `| _ | ... |` fallback row)
+
+error: could not compile `login.meta` due to 1 error</pre></div>
+
+<p>「MFA なしの管理者」がどの行にも当たっていません。実装者がこの穴に気づかないと、許可するか拒否するかはその人の判断かコードの書き方次第になります。meta-lang はこの抜けを<strong>どの行にも当たらない具体的な入力</strong>として返します。終了コードは <code>2</code>（仕様がコンパイルを通らない）です。</p>
+
+<p>行を1つ足します。</p>
+
+<div class="code"><div class="label">login.meta（修正後）</div><pre data-lang="meta">type Role = Guest | Member | Admin
+
+spec login {
+  decision access(role: Role, mfa: Bool) -> Bool {
+    | role   | mfa   | -> | allow |
+    | Guest  | _     | -> | false |
+    | Member | _     | -> | true  |
+    | Admin  | true  | -> | true  |
+    | Admin  | false | -> | false |
+  }
+}</pre></div>
+
+<div class="code out"><div class="label">meta verify login.meta</div><pre><span class="o-b">meta verify login</span>  tier standard · login.meta
+
+  <span class="o-ok">✓</span> types            1 type inhabited, 0 functions typechecked
+  <span class="o-ok">✓</span> decision access  complete and disjoint: 4 rows cover all 6 input partitions; 6 test vectors
+
+  <span class="o-ok">SPEC VERIFIED</span>  1 decision table · 0.1ms</pre></div>
+
+<p><code>complete and disjoint</code> は「どの入力もどれかの行に当たり（網羅的）、行どうしが矛盾しない（重なる行は同じ答えを返す）」という意味で、これは証明です。テストのように一部の入力を試したのではなく、入力の全範囲について成り立つことを確かめています。</p>
+
+<div class="table-wrap"><table>
+  <thead><tr><th>meta verify が調べること</th><th>見つかったときのエラー</th></tr></thead>
+  <tbody>
+    <tr><td>網羅性：どの入力もいずれかの行に当たる</td><td>E0510（当たらない入力を表示）</td></tr>
+    <tr><td>無矛盾性：重なる行が違う答えを返さない</td><td>E0511（重なる入力と両方の答え）</td></tr>
+    <tr><td>死んだ行がない：どの行も何かの入力で使われる</td><td>E0512</td></tr>
+    <tr><td>出力が戻り値の型を満たす</td><td>E0513</td></tr>
+  </tbody>
+</table></div>
+
+<p>数値の範囲も書けます。<code>0..=999</code>（999 を含む）や <code>&gt;= 10</code> のように書くと、meta-lang はしきい値の前後を全部確かめます。境界の「以上」と「より大きい」の取り違えは、ここで見つかります。</p>
+
+<div class="code"><div class="label">例：プランと金額で手数料を決める</div><pre data-lang="meta">type Plan  = Free | Pro
+type Cents = Int where self >= 0 and self <= 10_000
+
+decision fee(plan: Plan, amount: Cents) -> Cents {
+  | plan | amount         | -> | fee |
+  | Free | 0..=999        | -> | 0   |
+  | Free | 1_000..=10_000 | -> | 50  |
+  | Pro  | _              | -> | 0   |
+}</pre></div>
+
+<p><code>Int where self &gt;= 0 and self &lt;= 10_000</code> は<strong>篩型</strong>（refinement type）です。「0 以上 10,000 以下の整数」という条件付きの型で、値がこの型に入るたびに条件が検査されます。</p>
+</section>
+
+<!-- ============================================================ -->
+<section id="step3">
+<h2><span class="num">4</span>状態機械で手順を書く</h2>
+
+<p>次は「注文」です。カートに入れ、支払い、発送するか、途中でキャンセルするか。状態があって、操作によって状態が変わるものは状態機械（<code>machine</code>）で書きます。</p>
+
+<div class="code"><div class="label">order.meta</div><pre data-lang="meta">type Status = Cart | Paid | Shipped | Cancelled
+type Yen = Int where self >= 0 and self <= 1_000
+
+spec order {
+  machine Order {
+    state {
+      status: Status,
+      paid: Yen,
+    }
+
+    init {
+      status: Cart,
+      paid: 0,
+    }
+
+    terminal {
+      status in [Shipped, Cancelled]
+    }
+
+    invariant PaidMeansMoney {
+      status in [Paid, Shipped] iff paid > 0
+    }
+
+    action pay(amount: Int where self in [100, 500]) {
+      require status == Cart
+      step {
+        status = Paid
+        paid = amount
+      }
+    }
+
+    action ship() {
+      require status == Paid
+      step {
+        status = Shipped
+      }
+    }
+
+    action cancel() {
+      require status in [Cart, Paid]
+      step {
+        status = Cancelled
+      }
+    }
+  }
+}</pre></div>
+
+<div class="table-wrap"><table>
+  <thead><tr><th>要素</th><th>意味</th></tr></thead>
+  <tbody>
+    <tr><td><code>state</code></td><td>状態を表す変数と、その型</td></tr>
+    <tr><td><code>init</code></td><td>最初の状態</td></tr>
+    <tr><td><code>terminal</code></td><td>そこで止まってよい状態（終わり）。これ以外で何もできなくなったらデッドロックとして報告される</td></tr>
+    <tr><td><code>invariant</code></td><td>到達しうるすべての状態で成り立つべき条件。ここでは「支払い済みか発送済みのときに限り、預かり金がある」</td></tr>
+    <tr><td><code>action</code></td><td>操作。<code>require</code> が成り立つときだけ実行でき、<code>step</code> で状態を書き換える</td></tr>
+  </tbody>
+</table></div>
+
+<p>この仕様にはバグがあります。気づいたでしょうか。<code>meta verify</code> は気づきます。</p>
+
+<div class="code out"><div class="label">meta verify order.meta</div><pre><span class="o-ng">error[E0534]</span>: invariant `PaidMeansMoney` violated in machine `Order` after 2 step(s)
+  --> order.meta:22:7
+   |
+22 |       status in [Paid, Shipped] iff paid > 0
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ false in the last state below
+   |
+   = note: counterexample trace (shortest path, 2 transition(s)):
+             state 0 (init):   { paid: 0, status: Cart }
+             step  1:          pay(amount: 100)
+             state 1:          { paid: 100, status: Paid }
+             step  2:          cancel()
+             <span class="o-ng">state 2 (broken): { paid: 100, status: Cancelled }</span>
+   = help: strengthen `cancel`'s `require` guard or fix its `step` transition</pre></div>
+
+<p>100円払ってからキャンセルすると、状態は <code>Cancelled</code> になったのに預かり金が <code>100</code> のまま残ります。返金を書き忘れていたわけです。</p>
+
+<p>出力の <code>counterexample trace</code> が<strong>反例</strong>です。<code>meta verify</code> は初期状態から幅優先ですべての操作を試していくので、見つかる反例は必ず最短の手順になります。コードは1行も動かしていません。</p>
+
+<p><code>cancel</code> の <code>step</code> に <code>paid = 0</code> を足すと通ります。</p>
+
+<div class="code"><div class="label">order.meta（cancel を修正）</div><pre data-lang="meta">    action cancel() {
+      require status in [Cart, Paid]
+      step {
+        status = Cancelled
+        paid = 0
+      }
+    }</pre></div>
+
+<div class="code out"><div class="label">meta verify order.meta</div><pre><span class="o-b">meta verify order</span>  tier standard · order.meta
+
+  <span class="o-ok">✓</span> types          2 types inhabited, 0 functions typechecked
+  <span class="o-ok">✓</span> machine Order  6 states, 7 transitions, 1 invariant + deadlock freedom proved over the full state space
+
+  <span class="o-ok">SPEC VERIFIED</span>  1 machine · 0.7ms</pre></div>
+
+<div class="note">
+  <span class="note-title">「proved」と「checked」の違い</span>
+  <p>この例は状態が6つしかないので、すべてを調べ切れました。そのとき出力は <code>proved over the full state space</code> になります。状態が多すぎて探索の上限（既定では深さ10）に達した場合は <code>checked (bounded: depth 10)</code> と表示され、証明ではないことが明記されます。<code>pay(amount: Int where self in [100, 500])</code> のように引数の範囲を絞っておくと、探索を網羅的にしやすくなります。</p>
+</div>
+</section>
+
+<!-- ============================================================ -->
+<section id="step4">
+<h2><span class="num">5</span>実装を仕様につなぐ（bind）</h2>
+
+<p>仕様が正しくても、実装が仕様どおりとは限りません。<code>bind</code> を書くと、<code>meta check</code> が検証済みのモデルからテスト用の操作列（トレース）を自動で作り、実装に流して、1ステップずつモデルと答え合わせをします。実装の言語は問いません。</p>
+
+<p>状態機械の最後に1行足します。</p>
+
+<div class="code"><div class="label">order.meta（machine Order の末尾）</div><pre data-lang="meta">    bind json "python3 order.py"
+  }
+}</pre></div>
+
+<p>実装側は、標準入力で操作列を受け取り、各ステップの結果を JSON で返すだけです。</p>
+
+<div class="code"><div class="label">標準入力に届くもの（例）</div><pre data-lang="json">{"protocol": "meta-machine/v1", "machine": "Order",
+ "steps": [{"action": "pay", "args": {"amount": 100}}, {"action": "ship", "args": {}}]}</pre></div>
+
+<div class="code"><div class="label">order.py</div><pre data-lang="py">import json
+import sys
+
+
+def apply(s, action, args):
+    if action == "pay" and s["status"] == "Cart":
+        return {"status": "Paid", "paid": args["amount"]}
+    if action == "ship" and s["status"] == "Paid":
+        return {**s, "status": "Shipped"}
+    if action == "cancel" and s["status"] in ("Cart", "Paid"):
+        return {"status": "Cancelled", "paid": 0}
+    return None  # 許されない操作は拒否する
+
+
+req = json.load(sys.stdin)
+state = {"status": "Cart", "paid": 0}
+steps = []
+for st in req["steps"]:
+    nxt = apply(state, st["action"], st["args"])
+    if nxt is None:
+        steps.append({"ok": False, "error": "not allowed", "state": state})
+    else:
+        state = nxt
+        steps.append({"ok": True, "state": state})
+print(json.dumps({"steps": steps}))</pre></div>
+
+<p>この実装なら <code>meta check</code> は通ります。では、誰かが「発送後もキャンセルできるようにしよう」と、仕様を変えずに実装だけ変えたらどうなるでしょう。</p>
+
+<div class="code"><div class="label">order.py（バグ入り）</div><pre data-lang="py">    if action == "cancel" and s["status"] in ("Cart", "Paid", "Shipped"):</pre></div>
+
+<div class="code out"><div class="label">meta check（抜粋）</div><pre>  <span class="o-ng">✗</span> machine Order conformance via json "python3 order.py" (26 traces)  line 47 · 718ms
+      `Order` diverged from the spec on trace `edge#4` (shrunk from 6 to 3 steps)
+      order.meta:47  step 3: the implementation accepted `cancel()` although
+                     `require status in [Cart, Paid]` is false in { paid: 100, status: Shipped }
+        │ 0. init -> { paid: 0, status: Cart }
+        │ 1. pay(amount: 100) -> ok { paid: 100, status: Paid }
+        │ 2. ship() -> ok { paid: 100, status: Shipped }
+        │ 3. cancel() -> <span class="o-ng">accepted, but `require status in [Cart, Paid]` is false here; expected a rejection</span>
+      → Make the implementation follow `Order`: accept an action exactly when its `require` holds,
+        end in the state `step` predicts, and leave the state unchanged when it rejects.
+
+  1 passed · 1 failed · 1 warning · 1 skipped  780ms
+  <span class="o-ng">GATE FAILED</span></pre></div>
+
+<p>26本のトレースのうち1本で実装がモデルとずれました。失敗したトレースは6ステップでしたが、原因に必要な3ステップまで<strong>縮小</strong>（shrink）されています。縮めた候補は毎回実装で再実行して確かめているので、表示されるのは推測ではなく、実際に再現する最小の失敗です。</p>
+
+<p>モデルは「許可されるべき操作を許可し、正しい状態になること」に加えて、「拒否されるべき操作を拒否し、状態を変えないこと」も確かめます。発送後のキャンセルのような「やってはいけないことができてしまう」バグは、手書きのテストでは見落としがちです。</p>
+
+<div class="note">
+  <span class="note-title">デシジョンテーブルにも bind できる</span>
+  <p>デシジョンテーブルに <code>bind cli "python3 fee.py {plan} {amount}"</code> のように書くと、すべてのしきい値の両側に置いた入力（境界値）で実装を呼び出し、表と答えが一致するかを確かめます。</p>
+</div>
+</section>
+
+<!-- ============================================================ -->
+<section id="step5">
+<h2><span class="num">6</span>ゲートを守る（protect と meta.lock）</h2>
+
+<p>ここまでで、仕様（<code>.meta</code>）が実装の合否を決める物差しになりました。物差しは、測られる側に書き換えられては困ります。特に AI エージェントは、ゲートに落ちたときに「ゲートのほうを緩める」ことがありえます。</p>
+
+<p>meta-lang は、<strong>仕様ファイル自身を常に保護対象</strong>として扱います。さらに <code>protect</code> で受け入れテストなどを追加できます。</p>
+
+<div class="code"><div class="label">gate.meta</div><pre data-lang="meta">spec checkout {
+  // エージェントが読むのはよいが、変えてはいけないファイル
+  protect "tests/acceptance/**", "tsconfig.json"
+
+  // ...
+}</pre></div>
+
+<p>保護されたファイルが変更されると、<code>meta check</code> は <code>RULER</code>（物差し）の検査で不合格にし、ほかのコマンド検査は「結果を信用できない」として実行しません。変更は2つの方法で検出します。</p>
+<ul>
+  <li><strong>git diff</strong>：比較基準（既定は <code>HEAD</code>、CI では <code>origin/main</code> など）から変わっていないか</li>
+  <li><strong>meta.lock</strong>：<code>meta lock</code> で記録した SHA-256 と一致するか</li>
+</ul>
+
+<p>ステップ2で <code>--allow-ruler-changes</code> を付けたのはこのためです。コミット前の <code>gate.meta</code> は「物差しが変更された」状態に見えるので、そのままでは不合格になります。仕様を作る・変えるのは人間の仕事、という前提の設計です。</p>
+
+<h3>ゲートを確定させる手順</h3>
+
+<div class="code"><div class="label">shell</div><pre data-lang="sh">meta verify                          <span class="o-dim"># 形式モデルを検査</span>
+meta check --allow-ruler-changes     <span class="o-dim"># 仕様が未コミットの段階で、一度ゲートを通す</span>
+meta lock                            <span class="o-dim"># 仕様と保護ファイルを meta.lock にピン留め（人間が行う）</span>
+git add gate.meta meta.lock
+git commit -m "Add quality gate"
+meta check                           <span class="o-dim"># 以降、エージェントと CI はこれだけを実行する</span></pre></div>
+
+<p>ゲートを変えたいときも同じです。<code>gate.meta</code> を直し、<code>meta lock</code> し直して、両方をコミットします。<code>meta.lock</code> だけを作ってコミットし忘れると、次の <code>meta check</code> は <code>meta.lock</code> 自体を「未コミットの保護ファイル」として報告します。</p>
+
+<h3>終了コード</h3>
+<div class="table-wrap"><table>
+  <thead><tr><th>コード</th><th>意味</th></tr></thead>
+  <tbody>
+    <tr><td><code>0</code></td><td>合格</td></tr>
+    <tr><td><code>1</code></td><td>不合格（どれかの検査が失敗した）</td></tr>
+    <tr><td><code>2</code></td><td>仕様がコンパイルまたは検証を通らない（構文エラー、デシジョンテーブルの抜け、不変条件違反など）</td></tr>
+  </tbody>
+</table></div>
+</section>
+
+<!-- ============================================================ -->
+<section id="agents">
+<h2><span class="num">7</span>エージェントと CI で使う</h2>
+
+<p>meta-lang はエージェントの作業の進め方は縛りません。固定するのは<strong>出口</strong>、つまり「作業を終える前に必ず通らなければならない、エージェントが書き換えられない検査」です。</p>
+
+<h3>Claude Code</h3>
+<div class="code"><div class="label">shell</div><pre data-lang="sh">meta init --claude</pre></div>
+<p>これで2つのフックが入ります。</p>
+<ul>
+  <li><code>PreToolUse</code> → <code>meta hook claude-guard</code>：保護ファイルの編集や、保護ファイルを書き換えるシェルコマンドを実行前に拒否します。</li>
+  <li><code>Stop</code> → <code>meta hook claude-stop</code>：エージェントが作業を終えようとしたときにゲートを実行し、不合格ならエージェント向けレポートを返して作業を続けさせます。</li>
+</ul>
+
+<h3>任意のエージェント</h3>
+<div class="code"><div class="label">shell</div><pre data-lang="sh">until meta check --format agent > feedback.txt; do
+  your-agent --prompt "$(cat feedback.txt)"
+done</pre></div>
+
+<h3>GitHub Actions</h3>
+<p>プルリクエストごとにベースブランチと比較すると、コミット済みの改ざんも見つかります。<code>fetch-depth: 0</code> を忘れないでください。</p>
+<div class="code"><div class="label">.github/workflows/gate.yml（抜粋）</div><pre data-lang="yaml">- uses: actions/checkout@v4
+  with:
+    fetch-depth: 0
+- uses: karamage/meta-lang@v0.1.0
+  with:
+    spec: gate.meta</pre></div>
+<p>Action を使わずに <code>meta check --format github --base origin/main</code> を実行しても同じです。</p>
+</section>
+
+<!-- ============================================================ -->
+<section id="pitfalls">
+<h2><span class="num">8</span>つまずきやすい点</h2>
+
+<h3>未コミットの gate.meta で RULER が失敗する</h3>
+<p>仕様ファイルは常に保護対象なので、コミット前の変更は改ざんと同じに見えます。書いている途中は <code>--allow-ruler-changes</code> を付けて実行し、できあがったら <code>meta lock</code> してコミットします。</p>
+
+<h3>デシジョンテーブルの行が1行に収まっていない</h3>
+<p>空白や改行は基本的に自由ですが、<code>decision</code> と <code>cases</code> の表の中だけは「1行が1つのルール」です。途中で改行しないでください。<code>meta fmt</code> を使うと列も揃います。</p>
+
+<h3>ID に <code>-</code> を含めたら引き算になった</h3>
+<p><code>PAY-001</code> のように識別子どうしの間の <code>-</code> は名前の一部です。引き算は <code>a - b</code> のように空白を入れて書きます。</p>
+
+<h3>状態機械の結果が bounded になる</h3>
+<p>整数の引数が9個以上の値をとると、境界の値だけをサンプリングします。<code>Int where self in [100, 500]</code> のように候補を絞るか、<code>verify { depth 20 }</code> で探索の深さを増やします。</p>
+
+<h3>Tier によって必要な書き方が変わる</h3>
+<p><code>spec</code> の中に <code>tier prototype</code> / <code>standard</code>（既定）/ <code>critical</code> を書けます。<code>critical</code> にすると、すべての要件に ID と <code>trace</code>（テストがその ID に言及していること）が必要になり、コマンドには <code>timeout</code> が必須、<code>protect</code> と <code>meta.lock</code> も必須になります。認証や決済のように壊れたときの損失が大きいコードには <code>critical</code> を選びます。</p>
+
+<h3>TLA+ の代わりになるか</h3>
+<p>なりません。meta-lang には時相演算子、活性（liveness）、並行性がなく、モデルは有限か上限付きです。業務ルールのうち、表と逐次的な状態機械で書けるものを対象にしています。それ以上が必要なら、<code>meta compile --emit tla</code> や <code>--emit smt2</code> でモデルを書き出して TLC や z3 に渡せます。</p>
+</section>
+
+<!-- ============================================================ -->
+<section id="glossary">
+<h2><span class="num">9</span>用語集</h2>
+<dl class="glossary">
+  <dt>ゲート（Quality Gate）</dt><dd>コードの変更が満たすべき条件の集まり。<code>meta check</code> が合否を返す。</dd>
+  <dt>要件（req）</dt><dd>検査をまとめる単位。ID とタイトルを持ち、失敗はこの単位で報告される。</dd>
+  <dt>デシジョンテーブル</dt><dd>入力の組み合わせごとに出力を決める表。網羅性と無矛盾性が証明される。</dd>
+  <dt>状態機械（machine）</dt><dd>状態と、状態を変える操作の集まり。到達可能な状態がすべて探索される。</dd>
+  <dt>不変条件（invariant）</dt><dd>状態機械のどの状態でも成り立つべき条件。</dd>
+  <dt>篩型（refinement type）</dt><dd><code>Int where self &gt;= 0</code> のように条件で絞り込んだ型。</dd>
+  <dt>反例（counterexample）</dt><dd>性質が成り立たないことを示す具体的な入力や手順。meta-lang は最短のものを出す。</dd>
+  <dt>トレース</dt><dd>状態機械に対する操作の列。<code>bind</code> ではモデルから自動生成され、実装に流される。</dd>
+  <dt>縮小（shrink）</dt><dd>失敗したトレースから不要なステップを削り、最小の再現手順にすること。</dd>
+  <dt>物差し（ruler）</dt><dd>仕様ファイルと <code>protect</code> したファイル。検査される側が変えてはいけない。</dd>
+  <dt>meta.lock</dt><dd>物差しのファイルの SHA-256 を記録したファイル。<code>meta lock</code> で人間が作る。</dd>
+  <dt>法則（law）</dt><dd><code>forall p in Plan, a in Cents: fee(p, a) &lt;= a</code> のような、定義域全体で成り立つべき性質。</dd>
+</dl>
+</section>
+
+<!-- ============================================================ -->
+<section id="next">
+<h2><span class="num">10</span>次に読むもの</h2>
+<ul>
+  <li><a href="https://github.com/karamage/meta-lang/blob/main/examples/escrow/escrow.meta"><code>examples/escrow</code></a>：デシジョンテーブル、法則、状態機械、Python 実装との照合を1ファイルで全部使う例。<code>ESCROW_BUG=1 meta check examples/escrow/escrow.meta</code> でバグを仕込んで試せます。</li>
+  <li><a href="https://github.com/karamage/meta-lang/blob/main/examples/slugify/gate.meta"><code>examples/slugify</code></a>：<code>cases</code> 表とプロパティテスト <code>forall</code> を使った、すぐ動かせるゲート。</li>
+  <li><a href="https://github.com/karamage/meta-lang/blob/main/examples/typescript-payments/gate.meta"><code>examples/typescript-payments</code></a>：<code>critical</code> Tier で何が要求されるかの例。</li>
+  <li><a href="https://github.com/karamage/meta-lang/blob/main/docs/language.md">言語リファレンス</a>：構文と検査の詳細（英語）。</li>
+  <li><a href="https://github.com/karamage/meta-lang/blob/main/docs/diagnostics.md">診断コード一覧</a>：E0510 などのエラーの意味（英語）。</li>
+  <li><a href="https://github.com/karamage/meta-lang/blob/main/docs/agents.md">エージェントとの連携</a>：フックや CI の設定の詳細（英語）。</li>
+</ul>
+</section>
+
+<footer>
+  meta-lang は MIT または Apache-2.0 のデュアルライセンスです。このページのソースは <a href="https://github.com/karamage/meta-lang/tree/main/site"><code>site/</code></a> にあります。誤りを見つけたら Issue でお知らせください。
+</footer>
+
+</main>
+</div>
+
+<script>
+(function () {
+  // ---- theme toggle (per-viewer convenience only) ----
+  var root = document.documentElement;
+  try {
+    var saved = localStorage.getItem("meta-guide-theme");
+    if (saved === "light" || saved === "dark") root.setAttribute("data-theme", saved);
+  } catch (e) {}
+  document.getElementById("theme-toggle").addEventListener("click", function () {
+    var cur = root.getAttribute("data-theme");
+    if (!cur) cur = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    var next = cur === "dark" ? "light" : "dark";
+    root.setAttribute("data-theme", next);
+    try { localStorage.setItem("meta-guide-theme", next); } catch (e) {}
+  });
+
+  // ---- minimal highlighter for .meta snippets ----
+  var KW = /\b(spec|req|type|fn|law|decision|machine|state|init|terminal|invariant|action|require|step|ensure|verify|bind|json|cli|protect|tier|base|include|let|file|files|exists|absent|must|not|contain|import|added|lines|in|except|hint|doc|trace|run|cases|forall|exists|where|self|and|or|iff|implies|if|then|else|match|timeout|policy|layers|advisory)\b/;
+  var TYPES = /\b(Int|Bool|Str|List|Set|Option)\b|\b[A-Z][A-Za-z]+\b/;
+  function esc(s) { return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
+  function highlightMeta(src) {
+    var re = /(\/\/[^\n]*)|("(?:[^"\\]|\\.)*")|(\/(?![\/*\s])(?:[^\/\n\\]|\\.)+\/[imsxU]*)|(\b\d[\d_]*\b)|([A-Za-z_][A-Za-z0-9_]*)/g;
+    var out = "", last = 0, m;
+    while ((m = re.exec(src))) {
+      out += esc(src.slice(last, m.index));
+      var t = m[0], cls = null;
+      if (m[1]) cls = "c";
+      else if (m[2] || m[3]) cls = "s";
+      else if (m[4]) cls = "n";
+      else if (m[5]) {
+        if (KW.test(t) && t.match(KW)[0] === t) cls = "k";
+        else if (/^[A-Z]/.test(t) && !/^[A-Z]+-?\d*$/.test(t)) cls = "t";
+      }
+      out += cls ? '<span class="tok-' + cls + '">' + esc(t) + "</span>" : esc(t);
+      last = re.lastIndex;
+    }
+    return out + esc(src.slice(last));
+  }
+  document.querySelectorAll('pre[data-lang="meta"]').forEach(function (pre) {
+    pre.innerHTML = highlightMeta(pre.textContent);
+  });
+
+  // ---- copy buttons on input code blocks ----
+  document.querySelectorAll(".code:not(.out)").forEach(function (block) {
+    var label = block.querySelector(".label");
+    var pre = block.querySelector("pre");
+    if (!label || !pre || !navigator.clipboard) return;
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "copy";
+    btn.textContent = "コピー";
+    btn.addEventListener("click", function () {
+      var text = pre.innerText.replace(/\s+# .*$/gm, function (s) { return pre.dataset.lang === "sh" ? "" : s; });
+      navigator.clipboard.writeText(text).then(function () {
+        btn.textContent = "コピーしました";
+        setTimeout(function () { btn.textContent = "コピー"; }, 1500);
+      });
+    });
+    label.appendChild(btn);
+  });
+
+  // ---- active section in the TOC ----
+  var links = Array.prototype.slice.call(document.querySelectorAll("#toc-list a"));
+  var byId = {};
+  links.forEach(function (a) { byId[a.getAttribute("href").slice(1)] = a; });
+  if ("IntersectionObserver" in window) {
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (e) {
+        if (e.isIntersecting) {
+          links.forEach(function (a) { a.classList.remove("active"); });
+          var a = byId[e.target.id];
+          if (a) a.classList.add("active");
+        }
+      });
+    }, { rootMargin: "0px 0px -70% 0px" });
+    document.querySelectorAll("main section[id]").forEach(function (s) { io.observe(s); });
+  }
+})();
+</script>
+</body>
+</html>
