@@ -25,10 +25,12 @@ pub enum Format {
     Github,
     /// SARIF 2.1.0 JSON for GitHub Code Scanning and IDE viewers.
     Sarif,
+    /// One JSON diagnostic object per line (pipeable to `meta contract - --stdin-format json`).
+    Ndjson,
 }
 
 impl Format {
-    pub const NAMES: [&'static str; 5] = ["human", "agent", "json", "github", "sarif"];
+    pub const NAMES: [&'static str; 6] = ["human", "agent", "json", "github", "sarif", "ndjson"];
 
     pub fn parse(s: &str) -> Option<Format> {
         Some(match s {
@@ -37,6 +39,7 @@ impl Format {
             "json" => Format::Json,
             "github" => Format::Github,
             "sarif" => Format::Sarif,
+            "ndjson" => Format::Ndjson,
             _ => return None,
         })
     }
@@ -64,14 +67,66 @@ pub fn render(report: &Report, format: Format, opts: &RenderOptions) -> String {
             s
         }
         Format::Sarif => sarif::render(report),
+        Format::Ndjson => render_ndjson(report),
     }
+}
+
+fn render_ndjson(report: &Report) -> String {
+    let mut out = String::new();
+    for req in &report.requirements {
+        let req_id = req.id.as_deref().unwrap_or("");
+        for ch in &req.checks {
+            if !matches!(
+                ch.status,
+                crate::engine::Status::Fail | crate::engine::Status::Warn
+            ) {
+                continue;
+            }
+            let severity = match ch.status {
+                crate::engine::Status::Fail => "error",
+                _ => "warning",
+            };
+            if ch.findings.is_empty() {
+                let row = json!({
+                    "severity": severity,
+                    "req": req_id,
+                    "rule": ch.kind,
+                    "label": ch.label,
+                    "message": ch.summary,
+                    "hint": ch.hint,
+                    "adrs": ch.adrs,
+                });
+                out.push_str(&serde_json::to_string(&row).expect("ndjson"));
+                out.push('\n');
+            } else {
+                for f in &ch.findings {
+                    let row = json!({
+                        "severity": severity,
+                        "req": req_id,
+                        "rule": ch.kind,
+                        "label": ch.label,
+                        "file": f.file,
+                        "line": f.line,
+                        "column": f.column,
+                        "message": f.message,
+                        "snippet": f.snippet,
+                        "hint": ch.hint,
+                        "adrs": ch.adrs,
+                    });
+                    out.push_str(&serde_json::to_string(&row).expect("ndjson"));
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Render the `meta verify` formal verification certificate.
 pub fn render_verify(gate: &Gate, spec_rel: &str, format: Format, color: bool) -> String {
     let p = &gate.proof;
     match format {
-        Format::Json => {
+        Format::Json | Format::Ndjson => {
             serde_json::to_string_pretty(&json!({
                 "schema": 1,
                 "spec": spec_rel,
@@ -198,7 +253,7 @@ pub fn render_diagnostics(
     let errors = diags.iter().filter(|d| d.is_error()).count();
     let warnings = diags.len() - errors;
     match format {
-        Format::Json => {
+        Format::Json | Format::Ndjson => {
             let items: Vec<_> = diags
                 .iter()
                 .map(|d| {

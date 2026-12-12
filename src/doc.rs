@@ -144,11 +144,25 @@ component infra "Infrastructure" {
   uses domain
 }
 
+component secret {
+  parent domain
+  internal
+  owns "src/domain/internal/**"
+}
+
 component external_http {
   external
   packages "reqwest", "hyper"
 }
 ```
+
+## Internal Visibility & Bound Verifiers
+- Add `internal` (or `visibility internal`) on a child component with `parent <p>`
+  so imports from outside `<p>`'s subtree fail `meta check`.
+- Every `verified_by "<path>"` file is SHA-256 pinned in `meta.lock`
+  (`verifier:<path>`), catching silent edits or weakened assertions in bound tests.
+- Run `meta scan --anchors --path src/domain` to print paste-ready `lock symbol`,
+  `lock label`, and candidate `verified_by` snippets.
 
 ## Symbol Signature Locking (`lock symbol`)
 Hashes the formatter-normalized signature (ignoring line wraps and trailing
@@ -210,19 +224,23 @@ const DOC_MODELS: &str = r#"# Formal Models in meta-lang
 const DOC_WORKFLOW: &str = r#"# Day-to-Day Agent Loop & Trust Model
 
 ## Agent Loop
-1. **Orient:** `meta map`
-2. **Before editing a file:** `meta contract <file>`
+1. **Orient:** `meta map` (or `meta map --mermaid --with-check`)
+2. **Before editing a file:** `meta contract <file>` (or pipe `meta check --format ndjson | meta contract - --stdin-format json`)
 3. **Edit code** obeying boundaries, locked signatures, and rejected alternatives.
-4. **Verify:** `meta check --format agent`
-5. **Inspect drift / PR review:** `meta diff --base origin/main --pr-comment`
+4. **Verify:** `meta check --format agent [--only-new --strict]`
+5. **Inspect drift / PR review:** `meta diff --base origin/main --pr-comment --fail-on-breaking`
 
 ## Trust Model
 - `protect` globs, `gate.meta`, `component.verified_by` files, locked symbol
   signatures, and `@meta-label` sections are pinned in `meta.lock`.
+- `waive ... expires "YYYY-MM-DD"` enforces real calendar dates at compile time
+  and expires automatically at runtime (expired waivers never suppress failures).
 - Local Claude Code hooks (`meta hook install claude-code`) inject `meta map`
-  at session start, block edits to protected files in `PreToolUse`, and gate
-  completion in `Stop`.
-- CI runs `meta check --base origin/main` and `meta diff --base origin/main --fail-on-breaking`
+  at `SessionStart`, block edits to protected files in `PreToolUse`, run fast
+  `--only-new --static-only` checks in `PostToolUse`, and gate completion in `Stop`.
+- `meta hook install git-pre-commit` evaluates an isolated staged-index snapshot
+  (`git checkout-index`) so unstaged edits cannot mask staged violations.
+- CI runs `meta check --strict --base origin/main` and `meta diff --base origin/main --fail-on-breaking`
   against the protected branch so even committed tampering is caught in review.
 "#;
 

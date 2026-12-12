@@ -836,6 +836,7 @@ pub struct ComponentDecl {
     pub doc: Option<StrLit>,
     pub parent: Option<Ident>,
     pub external: bool,
+    pub internal: bool,
     pub owns: Vec<Value>,
     pub packages: Vec<Value>,
     pub uses: Vec<Ident>,

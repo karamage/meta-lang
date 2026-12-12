@@ -32,16 +32,7 @@ pub(super) fn check_layers(ws: &Workspace, tier: Tier, layers: &[LayerSpec]) -> 
             let starts = line_starts(&text);
             for imp in imports::extract(rel, &text) {
                 for higher in &layers[i + 1..] {
-                    let hits_files = imp.candidates.iter().any(|c| {
-                        higher.files.matches(c)
-                            || higher.files.matches(&format!("{c}.rs"))
-                            || higher.files.matches(&format!("{c}.ts"))
-                            || higher.files.matches(&format!("{c}.tsx"))
-                            || higher.files.matches(&format!("{c}.js"))
-                            || higher.files.matches(&format!("{c}.py"))
-                            || higher.files.matches(&format!("{c}/mod.rs"))
-                            || higher.files.matches(&format!("{c}/index.ts"))
-                    });
+                    let hits_files = import_hits_fileset(&imp, &higher.files);
                     let hits_targets = higher
                         .targets
                         .iter()
@@ -337,15 +328,27 @@ pub fn import_hits_fileset(imp: &imports::Import, target_files: &FileSet) -> boo
                 || target_files.matches(&format!("{v}.rs"))
                 || target_files.matches(&format!("{v}.ts"))
                 || target_files.matches(&format!("{v}.tsx"))
+                || target_files.matches(&format!("{v}.mts"))
+                || target_files.matches(&format!("{v}.cts"))
                 || target_files.matches(&format!("{v}.js"))
                 || target_files.matches(&format!("{v}.jsx"))
+                || target_files.matches(&format!("{v}.mjs"))
+                || target_files.matches(&format!("{v}.cjs"))
                 || target_files.matches(&format!("{v}.py"))
                 || target_files.matches(&format!("{v}.go"))
                 || target_files.matches(&format!("{v}.c"))
                 || target_files.matches(&format!("{v}.h"))
+                || target_files.matches(&format!("{v}.cc"))
+                || target_files.matches(&format!("{v}.cpp"))
+                || target_files.matches(&format!("{v}.hpp"))
+                || target_files.matches(&format!("{v}.java"))
+                || target_files.matches(&format!("{v}.kt"))
+                || target_files.matches(&format!("{v}.scala"))
                 || target_files.matches(&format!("{v}/mod.rs"))
                 || target_files.matches(&format!("{v}/index.ts"))
+                || target_files.matches(&format!("{v}/index.tsx"))
                 || target_files.matches(&format!("{v}/index.js"))
+                || target_files.matches(&format!("{v}/index.jsx"))
                 || target_files.matches(&format!("{v}/__init__.py"))
         })
     })
@@ -474,8 +477,12 @@ pub(super) fn check_component_forbid(ws: &Workspace, tier: Tier, cfg: &ForbidChe
 }
 
 /// Resolve all symbols matching `symbol` (optionally scoped to `file`) in `ws`.
+/// Accepts `.` as an alias for `::` (e.g. `Class.method` == `Class::method`),
+/// and falls back to matching trailing `::symbol` when unambiguous.
 pub fn resolve_symbol(ws: &Workspace, symbol: &str, file: Option<&str>) -> Vec<SymbolInfo> {
-    let mut matches = Vec::new();
+    let norm = symbol.replace('.', "::");
+    let mut exact = Vec::new();
+    let mut suffix = Vec::new();
     let files: Vec<&str> = match file {
         Some(f) => vec![f],
         None => ws.files.iter().map(String::as_str).collect(),
@@ -485,12 +492,18 @@ pub fn resolve_symbol(ws: &Workspace, symbol: &str, file: Option<&str>) -> Vec<S
             continue;
         };
         for s in symbols::extract_symbols(rel, &text) {
-            if s.name == symbol {
-                matches.push(s);
+            if s.name == norm {
+                exact.push(s);
+            } else if !norm.contains("::") && s.name.rsplit("::").next() == Some(norm.as_str()) {
+                suffix.push(s);
             }
         }
     }
-    matches
+    if !exact.is_empty() {
+        exact
+    } else {
+        suffix
+    }
 }
 
 /// Resolve all `@meta-label <tag>` occurrences in `ws`.
@@ -537,6 +550,12 @@ pub fn compute_anchor_locks(gate: &Gate, ws: &Workspace) -> Entries {
                         entries.insert(lock::label_key(tag), lock::hash_bytes(combined.as_bytes()));
                     }
                 }
+                CheckKind::LockVerifier { path, .. } => {
+                    let abs = ws.abs(path);
+                    if let Ok(h) = lock::hash_file(&abs) {
+                        entries.insert(lock::verifier_key(path), h);
+                    }
+                }
                 _ => {}
             }
         }
@@ -561,7 +580,25 @@ pub(super) fn check_lock_symbol(
                 let syms = symbols::extract_symbols(f, &text);
                 let names: Vec<&str> = syms.iter().map(|s| s.name.as_str()).collect();
                 if let Some(near) = suggest(symbol, names) {
-                    msg.push_str(&format!(" (did you mean `{near}`?)"));
+                    msg.push_str(&format!(
+                        " (near: `{near}` — fix: `lock symbol \"{near}\" in \"{f}\"`)"
+                    ));
+                }
+            }
+        } else {
+            let mut candidates: Vec<(String, String)> = Vec::new();
+            for rel in &ws.files {
+                if let Some(text) = ws.read_text(rel) {
+                    for s in symbols::extract_symbols(rel, &text) {
+                        candidates.push((s.name, s.file));
+                    }
+                }
+            }
+            if let Some(near) = suggest(symbol, candidates.iter().map(|(n, _)| n.as_str())) {
+                if let Some((_, nf)) = candidates.iter().find(|(n, _)| n == near) {
+                    msg.push_str(&format!(
+                        " (near: `{near}` in `{nf}` — fix: `lock symbol \"{near}\" in \"{nf}\"`)"
+                    ));
                 }
             }
         }
@@ -679,4 +716,236 @@ pub(super) fn check_lock_label(ws: &Workspace, tag: &str, locked: Option<&Entrie
             plural(found.len())
         ))
     }
+}
+
+/// Enforce `internal` component visibility: no file outside `parent`'s subtree
+/// may import files owned by `component`.
+pub(super) fn check_component_visibility(
+    ws: &Workspace,
+    component: &str,
+    parent: &str,
+    allowed_files: &FileSet,
+    target_files: &FileSet,
+) -> Outcome {
+    let mut findings = Vec::new();
+    let mut scanned = 0usize;
+    for rel in &ws.files {
+        if allowed_files.matches(rel) || target_files.matches(rel) {
+            continue;
+        }
+        let Some(text) = ws.read_text(rel) else {
+            continue;
+        };
+        scanned += 1;
+        let starts = line_starts(&text);
+        for imp in imports::extract(rel, &text) {
+            if import_hits_fileset(&imp, target_files) {
+                let raw_line = starts
+                    .get(imp.line - 1)
+                    .map(|&s| {
+                        let end = starts.get(imp.line).map(|e| e - 1).unwrap_or(text.len());
+                        shorten(text[s..end].trim_end_matches('\r'), 160)
+                    })
+                    .unwrap_or_default();
+                findings.push(
+                    Finding::at(
+                        rel,
+                        Some(imp.line),
+                        None,
+                        format!(
+                            "`{rel}` imports `{}` from internal component `{component}` (private to `{parent}`)",
+                            imp.raw
+                        ),
+                    )
+                    .snippet(raw_line),
+                );
+            }
+        }
+    }
+    if findings.is_empty() {
+        Outcome::pass(format!(
+            "internal component `{component}` stays private to `{parent}` across {scanned} external file{}",
+            plural(scanned)
+        ))
+    } else {
+        Outcome::fail(
+            format!(
+                "{} visibility violation{} against internal component `{component}`",
+                findings.len(),
+                plural(findings.len())
+            ),
+            findings,
+        )
+    }
+}
+
+/// Verify that a component's `verified_by` verifier file exists and (when
+/// `meta.lock` is present) has not been tampered with since it was locked.
+pub(super) fn check_lock_verifier(
+    ws: &Workspace,
+    component: &str,
+    path: &str,
+    locked: Option<&Entries>,
+) -> Outcome {
+    let abs = ws.abs(path);
+    if !abs.exists() {
+        let mut msg = format!("bound verifier `{path}` for component `{component}` does not exist");
+        if let Some(near) = suggest(path, ws.files.iter().map(String::as_str)) {
+            msg.push_str(&format!(
+                " (near: `{near}` — fix: `verified_by \"{near}\"`)"
+            ));
+        }
+        return Outcome::fail(
+            format!("missing verifier `{path}`"),
+            vec![Finding::at(path, None, None, msg)],
+        );
+    }
+    let Ok(cur_hash) = lock::hash_file(&abs) else {
+        return Outcome::fail(
+            format!("unreadable verifier `{path}`"),
+            vec![Finding::at(
+                path,
+                None,
+                None,
+                format!("cannot read bound verifier `{path}`"),
+            )],
+        );
+    };
+    let key = lock::verifier_key(path);
+    if let Some(entries) = locked {
+        match entries.get(&key) {
+            Some(h) if h == &cur_hash => Outcome::pass(format!(
+                "verifier `{path}` matches {LOCK_FILE} ({})",
+                &cur_hash[..12]
+            )),
+            Some(prev) => Outcome::fail(
+                format!("bound verifier `{path}` was modified"),
+                vec![Finding::at(
+                    path,
+                    None,
+                    None,
+                    format!(
+                        "verifier hash {} differs from locked {} in {LOCK_FILE}; do not weaken bound tests",
+                        &cur_hash[..12],
+                        &prev[..12]
+                    ),
+                )],
+            ),
+            None => Outcome::warn(format!(
+                "verifier `{path}` exists but is not pinned in {LOCK_FILE} (run `meta lock`)"
+            )),
+        }
+    } else {
+        Outcome::pass(format!(
+            "verifier `{path}` exists (run `meta lock` to pin integrity hash)"
+        ))
+    }
+}
+
+/// Current UTC date formatted as `YYYY-MM-DD` (zero external dependencies via
+/// Howard Hinnant's civil-from-days formula). Honors `META_TODAY=YYYY-MM-DD`
+/// for deterministic tests.
+pub fn today_iso() -> String {
+    if let Ok(override_date) = std::env::var("META_TODAY") {
+        let s = override_date.trim();
+        if s.len() == 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-' {
+            return s.to_string();
+        }
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+pub(super) fn finding_fingerprint(req_id: &str, kind: &str, f: &Finding) -> String {
+    format!(
+        "{req_id}|{kind}|{}|{}",
+        f.file.as_deref().unwrap_or(""),
+        f.message
+    )
+}
+
+pub(super) fn compute_base_finding_keys(
+    gate: &Gate,
+    root: &std::path::Path,
+    base: &str,
+    spec_rel: &str,
+) -> Option<std::collections::HashSet<String>> {
+    let tmp = std::env::temp_dir().join(format!(
+        "meta-only-new-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&tmp).ok()?;
+    let tar = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["archive", "--format=tar", base])
+        .output()
+        .ok()?;
+    if !tar.status.success() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return None;
+    }
+    let mut untar = std::process::Command::new("tar")
+        .arg("-xf")
+        .arg("-")
+        .arg("-C")
+        .arg(&tmp)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = untar.stdin.take() {
+        use std::io::Write;
+        let _ = stdin.write_all(&tar.stdout);
+    }
+    let ok = untar.wait().ok().is_some_and(|s| s.success());
+    if !ok {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return None;
+    }
+    let base_rep = crate::engine::run(
+        gate,
+        &crate::engine::Options {
+            root: tmp.clone(),
+            spec_rel: spec_rel.to_string(),
+            base: Some(base.to_string()),
+            only: Vec::new(),
+            fail_fast: false,
+            allow_ruler_changes: true,
+            strict: false,
+            only_new: false,
+            skip_exec: true,
+        },
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+    let mut keys = std::collections::HashSet::new();
+    for req in &base_rep.requirements {
+        let req_id = req.id.as_deref().unwrap_or("");
+        for ch in &req.checks {
+            if ch.status == crate::engine::Status::Fail {
+                for f in &ch.findings {
+                    keys.insert(finding_fingerprint(req_id, ch.kind, f));
+                }
+            }
+        }
+    }
+    Some(keys)
 }

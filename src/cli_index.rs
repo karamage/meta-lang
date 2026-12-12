@@ -279,18 +279,35 @@ pub fn cmd_index(a: IndexArgs, color_out: bool, color_err: bool) -> u8 {
             if !files.is_empty() {
                 let idx = meta_lang::engine::cognition::parse(&text);
                 let mut code = EXIT_PASS;
+                let mut found_entries = Vec::new();
+                let mut missing = Vec::new();
                 for f in &files {
                     let rel = meta_lang::engine::cognition::normalize_rel(&ctx.ws, f);
                     match idx.entries.get(&rel) {
-                        Some(e) => println!("{}", e.render_full()),
+                        Some(e) => {
+                            if as_json {
+                                found_entries.push(e);
+                            } else {
+                                println!("{}", e.render_full());
+                            }
+                        }
                         None => {
-                            eprintln!(
-                                "{} no entry for `{rel}`",
-                                paint("warning:", Tone::Warn, color_err)
-                            );
+                            missing.push(rel.clone());
+                            if !as_json {
+                                eprintln!(
+                                    "{} no entry for `{rel}`",
+                                    paint("warning:", Tone::Warn, color_err)
+                                );
+                            }
                             code = EXIT_FAIL;
                         }
                     }
+                }
+                if as_json {
+                    json(&serde_json::json!({
+                        "entries": found_entries,
+                        "missing": missing,
+                    }));
                 }
                 return code;
             }

@@ -258,6 +258,102 @@ impl LspState {
             }
         }
 
+        // Hover for architecture & governance declarations (`adr`, `component`, `waive`, `req`, `law`)
+        let parsed = parse(text);
+        for item in &parsed.file.items {
+            if let Item::Law(l) = item {
+                if contains_offset(l.span, offset) {
+                    let verdict = gate
+                        .proof
+                        .laws
+                        .iter()
+                        .find(|v| v.name == l.name.name)
+                        .map(|v| v.verdict())
+                        .unwrap_or_else(|| "verified".into());
+                    return hover_md(
+                        &src,
+                        l.name.span,
+                        format!(
+                            "**`law {}`** *(formally verified)*\n\n{verdict}",
+                            l.name.name
+                        ),
+                    );
+                }
+            } else if let Item::Spec(s) = item {
+                for si in &s.items {
+                    match si {
+                        SpecItem::Adr(a) if contains_offset(a.span, offset) => {
+                            if let Some(adr) = gate.adr(&a.id.name) {
+                                let mut md = format!(
+                                    "**`adr {}`** — {} (`{}`)",
+                                    adr.id, adr.title, adr.status
+                                );
+                                if let Some(st) = &adr.statement {
+                                    md.push_str(&format!("\n\n**Statement:** {st}"));
+                                }
+                                if let Some(rat) = &adr.rationale {
+                                    md.push_str(&format!("\n\n**Rationale:** {rat}"));
+                                }
+                                for r in &adr.rejected {
+                                    md.push_str(&format!(
+                                        "\n- **Rejected `{}`:** {}",
+                                        r.slug, r.reason
+                                    ));
+                                }
+                                return hover_md(&src, a.id.span, md);
+                            }
+                        }
+                        SpecItem::Component(c) if contains_offset(c.span, offset) => {
+                            if let Some(comp) = gate.component(&c.id.name) {
+                                let mut md = format!(
+                                    "**`component {}`**{}",
+                                    comp.id,
+                                    comp.title
+                                        .as_deref()
+                                        .map(|t| format!(" — {t}"))
+                                        .unwrap_or_default()
+                                );
+                                if comp.internal {
+                                    md.push_str(" *(internal)*");
+                                }
+                                if !comp.owns.is_empty() {
+                                    md.push_str(&format!(
+                                        "\n\n- **Owns:** `{}`",
+                                        comp.owns.include.join("`, `")
+                                    ));
+                                }
+                                if !comp.uses.is_empty() {
+                                    md.push_str(&format!("\n- **Uses:** {}", comp.uses.join(", ")));
+                                }
+                                if !comp.forbids.is_empty() {
+                                    let f: Vec<&str> =
+                                        comp.forbids.iter().map(|x| x.target.as_str()).collect();
+                                    md.push_str(&format!("\n- **Forbids:** {}", f.join(", ")));
+                                }
+                                return hover_md(&src, c.id.span, md);
+                            }
+                        }
+                        SpecItem::Waive(w) if contains_offset(w.span, offset) => {
+                            let exp = w
+                                .expires
+                                .as_ref()
+                                .map(|e| format!("\n- **Expires:** `{}`", e.value))
+                                .unwrap_or_default();
+                            return hover_md(
+                                &src,
+                                w.target.span,
+                                format!(
+                                    "**`waive \"{}\"`**\n\n- **Reason:** {}{exp}",
+                                    w.target.value, w.reason.value
+                                ),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
         Value::Null
     }
 

@@ -79,7 +79,7 @@ enum Cmd {
     Watch(cli_ext::WatchArgs),
     /// Run read-only repository & toolchain health diagnostics.
     Doctor(cli_ext::DoctorArgs),
-    /// Read offline reference guides (overview, onboarding, components, decisions, models, workflow, rules).
+    /// Read offline reference guides (overview, onboarding, components, decisions, models, index, workflow, rules).
     Doc(cli_ext::DocArgs),
     /// Launch the live local Workbench UI & read-only JSON API.
     Serve(cli_ext::ServeArgs),
@@ -201,7 +201,7 @@ struct TraceArgs {
 struct CheckArgs {
     #[command(flatten)]
     spec: SpecArgs,
-    /// Output format: human, agent, json, github or sarif.
+    /// Output format: human, agent, json, github, sarif or ndjson.
     #[arg(long, short, default_value = "human", value_parser = parse_format)]
     format: Format,
     /// Git ref to diff against (overrides the spec's `base`).
@@ -219,6 +219,15 @@ struct CheckArgs {
     /// Downgrade changes to protected files to warnings (for humans editing the gate).
     #[arg(long)]
     allow_ruler_changes: bool,
+    /// Fail on warnings and expired/unused waivers too (recommended in CI).
+    #[arg(long)]
+    strict: bool,
+    /// Report only newly introduced static failures relative to `--base`.
+    #[arg(long)]
+    only_new: bool,
+    /// Skip slow exec checks (`run`, `cases`, `forall`, conformance) for instant static feedback.
+    #[arg(long)]
+    static_only: bool,
 }
 
 #[derive(Args)]
@@ -262,7 +271,7 @@ struct InitArgs {
     /// Also install Claude Code hooks into .claude/settings.json.
     #[arg(long)]
     claude: bool,
-    /// Install AI coding assistant Agent Skills (meta-spec, meta-verify, meta-debug, meta-bind).
+    /// Install AI coding assistant Agent Skills (meta-spec, meta-verify, meta-debug, meta-bind, meta-arch, meta-index).
     #[arg(long)]
     skills: bool,
     /// Target directory for --skills (default: .claude/skills).
@@ -288,6 +297,14 @@ enum HookCmd {
         #[arg(long, default_value = DEFAULT_SPEC)]
         spec: PathBuf,
     },
+    /// PostToolUse hook: run fast static & architecture checks after every edit (`--only-new`).
+    ClaudePostToolUse {
+        #[arg(long, default_value = DEFAULT_SPEC)]
+        spec: PathBuf,
+        /// Base Git ref for `--only-new` filtering.
+        #[arg(long)]
+        base: Option<String>,
+    },
     /// SessionStart hook: inject `meta map` system orientation into the agent context.
     ClaudeSessionStart {
         #[arg(long, default_value = DEFAULT_SPEC)]
@@ -299,11 +316,22 @@ enum HookCmd {
         target: String,
         #[arg(long, default_value = DEFAULT_SPEC)]
         spec: PathBuf,
+        #[arg(long)]
+        root: Option<PathBuf>,
     },
     /// Uninstall meta-lang hooks (`claude-code`, `git-pre-commit`, `all`).
     Uninstall {
         #[arg(value_parser = ["claude-code", "git-pre-commit", "all"])]
         target: String,
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+    /// Show installation status of Claude Code and Git hooks.
+    Status {
+        #[arg(long)]
+        root: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -349,12 +377,18 @@ fn main() -> ExitCode {
         Cmd::Init(a) => cmd_init(a, color_out),
         Cmd::Hook(HookCmd::ClaudeStop { spec, max_blocks }) => cmd_claude_stop(&spec, max_blocks),
         Cmd::Hook(HookCmd::ClaudeGuard { spec }) => cmd_claude_guard(&spec),
-        Cmd::Hook(HookCmd::ClaudeSessionStart { spec }) => cli_ext::cmd_claude_session_start(&spec),
-        Cmd::Hook(HookCmd::Install { target, spec }) => {
-            cli_ext::cmd_hook_install(&target, &spec, color_out, color_err)
+        Cmd::Hook(HookCmd::ClaudePostToolUse { spec, base }) => {
+            cli_ext::cmd_claude_post_tool_use(&spec, base)
         }
-        Cmd::Hook(HookCmd::Uninstall { target }) => {
-            cli_ext::cmd_hook_uninstall(&target, color_out, color_err)
+        Cmd::Hook(HookCmd::ClaudeSessionStart { spec }) => cli_ext::cmd_claude_session_start(&spec),
+        Cmd::Hook(HookCmd::Install { target, spec, root }) => {
+            cli_ext::cmd_hook_install(&target, &spec, root.as_deref(), color_out, color_err)
+        }
+        Cmd::Hook(HookCmd::Uninstall { target, root }) => {
+            cli_ext::cmd_hook_uninstall(&target, root.as_deref(), color_out, color_err)
+        }
+        Cmd::Hook(HookCmd::Status { root, json }) => {
+            cli_ext::cmd_hook_status(root.as_deref(), json, color_out)
         }
     };
     ExitCode::from(code)
@@ -766,6 +800,9 @@ fn cmd_check(a: CheckArgs, color_out: bool, color_err: bool) -> u8 {
         only: a.only,
         fail_fast: a.fail_fast,
         allow_ruler_changes: a.allow_ruler_changes,
+        strict: a.strict,
+        only_new: a.only_new,
+        skip_exec: a.static_only,
     };
     let rep = engine::run(&gate, &opts);
     let text = report::render(
@@ -1112,6 +1149,9 @@ fn cmd_claude_stop(spec: &Path, max_blocks: u32) -> u8 {
             only: vec![],
             fail_fast: false,
             allow_ruler_changes: false,
+            strict: false,
+            only_new: false,
+            skip_exec: false,
         },
     );
     if rep.passed {

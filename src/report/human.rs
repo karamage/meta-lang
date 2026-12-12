@@ -75,6 +75,19 @@ pub fn render(report: &Report, opts: &RenderOptions) -> String {
         }
     }
 
+    if !report.expired_waivers.is_empty() {
+        out.push_str(&format!(
+            "\n  {}\n",
+            paint(
+                &format!("{} expired waiver(s):", report.expired_waivers.len()),
+                Tone::Error,
+                c
+            )
+        ));
+        for w in &report.expired_waivers {
+            out.push_str(&format!("    {} {w}\n", paint("✗", Tone::Error, c)));
+        }
+    }
     if !report.unused_waivers.is_empty() {
         out.push_str(&format!(
             "\n  {}\n",

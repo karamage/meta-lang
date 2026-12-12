@@ -315,6 +315,10 @@ fn workbench_server_api_security_and_static_export() {
     let html = std::fs::read_to_string(&out_html).unwrap();
     assert!(html.contains("META-LANG WORKBENCH"));
     assert!(html.contains("PURE_DOMAIN"));
+    assert!(
+        !html.contains(&r.path().display().to_string()),
+        "static workbench export must not leak local filesystem paths"
+    );
 
     // 2. HTTP API routing + security guards (tested hermetically without port binding)
     let cfg = ServeConfig {
@@ -359,4 +363,316 @@ fn workbench_server_api_security_and_static_export() {
         &cfg,
     );
     assert_eq!(code, 404);
+}
+
+#[test]
+fn grouped_rust_imports_caught_and_cfg_test_ignored() {
+    let r = setup_sample_repo();
+    assert_eq!(r.meta(&["lock"]).code(), 0);
+    r.commit();
+
+    // Test-only import inside #[cfg(test)] must NOT violate `forbids infra`.
+    r.write(
+        "src/domain/fee.rs",
+        "pub fn compute_fee(amount: i64) -> i64 {\n  // @meta-label fee-guard\n  if amount < 0 { return 0; }\n  amount / 10\n}\n#[cfg(test)]\nmod tests {\n  use crate::infra::db::save;\n}\n",
+    );
+    let ok = r.meta(&["check"]);
+    assert_eq!(ok.code(), 0, "cfg(test) should be ignored:\n{}", ok.all());
+
+    // Grouped Rust import `use crate::{infra::db};` MUST be caught!
+    r.write(
+        "src/domain/fee.rs",
+        "use crate::{infra::db};\npub fn compute_fee(amount: i64) -> i64 {\n  // @meta-label fee-guard\n  if amount < 0 { return 0; }\n  amount / 10\n}\n",
+    );
+    let fail = r.meta(&["check", "--format", "agent"]);
+    assert_eq!(
+        fail.code(),
+        1,
+        "grouped use must be caught:\n{}",
+        fail.all()
+    );
+    assert!(fail.stdout().contains("PURE_DOMAIN"), "{}", fail.stdout());
+}
+
+#[test]
+fn component_internal_visibility_and_verifier_lock_tampering() {
+    let r = Repo::new();
+    r.write(
+        "src/pkg/api.rs",
+        "use crate::pkg::secret::token;\npub fn call() { let _ = token(); }\n",
+    );
+    r.write("src/pkg/secret.rs", "pub fn token() -> i32 { 42 }\n");
+    r.write(
+        "src/app/main.rs",
+        "use crate::pkg::api::call;\npub fn run() { call(); }\n",
+    );
+    r.write(
+        "tests/pkg_test.rs",
+        "#[test] fn ok() { assert_eq!(1, 1); }\n",
+    );
+    r.write(
+        "gate.meta",
+        r#"spec vis {
+  tier standard
+
+  component pkg {
+    owns "src/pkg/api.rs"
+    verified_by "tests/pkg_test.rs"
+  }
+
+  component secret {
+    parent pkg
+    internal
+    owns "src/pkg/secret.rs"
+  }
+
+  component app {
+    owns "src/app/**"
+    uses pkg
+  }
+}
+"#,
+    );
+    assert_eq!(r.meta(&["lock"]).code(), 0);
+    r.commit();
+    assert_eq!(r.meta(&["check"]).code(), 0);
+
+    // 1. External component `app` importing `internal` component `secret` must FAIL.
+    r.write(
+        "src/app/main.rs",
+        "use crate::pkg::secret::token;\npub fn run() { let _ = token(); }\n",
+    );
+    let vis_fail = r.meta(&["check", "--format", "agent"]);
+    assert_eq!(vis_fail.code(), 1, "{}", vis_fail.all());
+    assert!(
+        vis_fail.stdout().contains("private to `pkg`"),
+        "{}",
+        vis_fail.stdout()
+    );
+
+    // Restore app/main.rs
+    r.write(
+        "src/app/main.rs",
+        "use crate::pkg::api::call;\npub fn run() { call(); }\n",
+    );
+    assert_eq!(r.meta(&["check"]).code(), 0);
+
+    // 2. Weakening bound verifier `tests/pkg_test.rs` must FAIL `meta check` via `meta.lock`!
+    r.write("tests/pkg_test.rs", "#[test] fn ok() {}\n");
+    let ver_fail = r.meta(&["check", "--format", "agent"]);
+    assert_eq!(ver_fail.code(), 1, "{}", ver_fail.all());
+    assert!(
+        ver_fail.stdout().contains("bound verifier"),
+        "{}",
+        ver_fail.stdout()
+    );
+}
+
+#[test]
+fn waiver_calendar_validation_and_runtime_expiration() {
+    let r = Repo::new();
+    r.write("src/a.rs", "use crate::b::x;\npub fn a() { x(); }\n");
+    r.write("src/b.rs", "pub fn x() {}\n");
+
+    // Invalid calendar date (Feb 31) rejected at compile time (E0610)
+    r.write(
+        "gate.meta",
+        r#"spec w {
+  component a { owns "src/a.rs" forbids b }
+  component b { owns "src/b.rs" }
+  waive "a" { reason "bad date" expires "2027-02-31" }
+}
+"#,
+    );
+    let bad_date = r.meta(&["check"]);
+    assert_eq!(bad_date.code(), 2, "{}", bad_date.all());
+    assert!(bad_date.all().contains("E0610"), "{}", bad_date.all());
+
+    // Expired waiver must NOT suppress failure
+    r.write(
+        "gate.meta",
+        r#"spec w {
+  component a { owns "src/a.rs" forbids b }
+  component b { owns "src/b.rs" }
+  waive "a" { reason "legacy migration" expires "2020-01-01" }
+}
+"#,
+    );
+    r.commit();
+    let expired = r.meta(&["check", "--format", "agent"]);
+    assert_eq!(
+        expired.code(),
+        1,
+        "expired waiver must fail:\n{}",
+        expired.all()
+    );
+    assert!(
+        expired.stdout().contains("expired on 2020-01-01"),
+        "{}",
+        expired.stdout()
+    );
+
+    // Future waiver suppresses failure (warn), but `--strict` still fails on warnings
+    r.write(
+        "gate.meta",
+        r#"spec w {
+  component a { owns "src/a.rs" forbids b }
+  component b { owns "src/b.rs" }
+  waive "a" { reason "active migration" expires "2099-12-31" }
+}
+"#,
+    );
+    r.commit();
+    assert_eq!(r.meta(&["check"]).code(), 0);
+    assert_eq!(r.meta(&["check", "--strict"]).code(), 1);
+}
+
+#[test]
+fn check_only_new_ndjson_piping_scan_anchors_and_deep_diff() {
+    let r = setup_sample_repo();
+    assert_eq!(r.meta(&["lock"]).code(), 0);
+    r.commit();
+
+    // 1. `meta scan --anchors` returns paste-ready lock snippets
+    let anc = r.meta(&["scan", "--anchors", "--path", "src/domain"]);
+    assert_eq!(anc.code(), 0, "{}", anc.all());
+    assert!(
+        anc.stdout()
+            .contains("lock symbol \"compute_fee\" in \"src/domain/fee.rs\""),
+        "{}",
+        anc.stdout()
+    );
+    assert!(
+        anc.stdout().contains("lock label \"fee-guard\""),
+        "{}",
+        anc.stdout()
+    );
+
+    // 2. Introduce a boundary violation and verify `--format ndjson` + `--only-new`
+    r.write(
+        "src/domain/fee.rs",
+        "use crate::infra::db::save;\npub fn compute_fee(amount: i64) -> i64 {\n  // @meta-label fee-guard\n  if amount < 0 { return 0; }\n  amount / 10\n}\n",
+    );
+    let nd = r.meta(&["check", "--format", "ndjson", "--only-new"]);
+    assert_eq!(nd.code(), 1, "{}", nd.all());
+    assert!(
+        nd.stdout().contains("\"file\":\"src/domain/fee.rs\""),
+        "{}",
+        nd.stdout()
+    );
+
+    // Pipe NDJSON directly into `meta contract - --stdin-format json`
+    let nd_out = nd.stdout();
+    let piped = r.meta_stdin(&["contract", "-", "--stdin-format", "json"], Some(&nd_out));
+    assert_eq!(piped.code(), 0, "{}", piped.all());
+    assert!(
+        piped
+            .stdout()
+            .contains("# Edit contract: src/domain/fee.rs"),
+        "{}",
+        piped.stdout()
+    );
+
+    // 3. `meta inspect --snippets` slices around the actual locked symbol
+    let insp = r.meta(&["inspect", "domain", "--snippets"]);
+    assert_eq!(insp.code(), 0, "{}", insp.all());
+    assert!(insp.stdout().contains("compute_fee"), "{}", insp.stdout());
+
+    // 4. Deep `meta diff` detects removed `lock symbol` & removed ADR `reject`
+    let orig = std::fs::read_to_string(r.path().join("gate.meta")).unwrap();
+    let weakened = orig
+        .replace("lock symbol \"compute_fee\" in \"src/domain/fee.rs\"", "")
+        .replace(
+            "reject active_record \"ActiveRecord couples domain entities to database pools.\"",
+            "",
+        );
+    r.write("gate.meta", &weakened);
+    let d = r.meta(&[
+        "diff",
+        "--base",
+        "HEAD",
+        "--fail-on-breaking",
+        "--pr-comment",
+    ]);
+    assert_eq!(d.code(), 1, "{}", d.all());
+    assert!(
+        d.stdout().contains("<!-- meta-pr-review -->"),
+        "{}",
+        d.stdout()
+    );
+    assert!(d.stdout().contains("lock_symbol"), "{}", d.stdout());
+    assert!(
+        d.stdout().contains("removed rejected alternative"),
+        "{}",
+        d.stdout()
+    );
+}
+
+#[test]
+fn hooks_post_tool_use_status_and_mcp_tools_catalogue() {
+    let r = setup_sample_repo();
+    assert_eq!(r.meta(&["lock"]).code(), 0);
+    r.commit();
+
+    // Install hooks and check `meta hook status --json`
+    assert_eq!(r.meta(&["hook", "install", "all"]).code(), 0);
+    let st = r.meta(&["hook", "status", "--json"]);
+    assert_eq!(st.code(), 0, "{}", st.all());
+    assert!(
+        st.stdout().contains("\"claude_post_tool_use\": true"),
+        "{}",
+        st.stdout()
+    );
+    assert!(
+        st.stdout().contains("\"git_pre_commit\": true"),
+        "{}",
+        st.stdout()
+    );
+
+    // Pre-commit hook uses staged snapshot (`checkout-index`)
+    let pre = std::fs::read_to_string(r.path().join(".git/hooks/pre-commit")).unwrap();
+    assert!(pre.contains("checkout-index"), "{pre}");
+
+    // PostToolUse hook blocks when a new violation is introduced
+    r.write(
+        "src/domain/fee.rs",
+        "use crate::infra::db::save;\npub fn compute_fee(amount: i64) -> i64 {\n  // @meta-label fee-guard\n  if amount < 0 { return 0; }\n  amount / 10\n}\n",
+    );
+    let ptu = r.meta_stdin(
+        &["hook", "claude-post-tool-use", "--spec", "gate.meta"],
+        Some(r#"{"session_id":"test-sess-1"}"#),
+    );
+    assert_eq!(ptu.code(), 0, "{}", ptu.all());
+    assert!(
+        ptu.stdout().contains("\"decision\":\"block\""),
+        "{}",
+        ptu.stdout()
+    );
+
+    // Second call with same error stays silent (no spam)
+    let ptu2 = r.meta_stdin(
+        &["hook", "claude-post-tool-use", "--spec", "gate.meta"],
+        Some(r#"{"session_id":"test-sess-1"}"#),
+    );
+    assert_eq!(ptu2.code(), 0);
+    assert!(ptu2.stdout().trim().is_empty(), "{}", ptu2.stdout());
+
+    // Fixing the violation emits a resolution message
+    r.write(
+        "src/domain/fee.rs",
+        "pub fn compute_fee(amount: i64) -> i64 {\n  // @meta-label fee-guard\n  if amount < 0 { return 0; }\n  amount / 10\n}\n",
+    );
+    let ptu3 = r.meta_stdin(
+        &["hook", "claude-post-tool-use", "--spec", "gate.meta"],
+        Some(r#"{"session_id":"test-sess-1"}"#),
+    );
+    assert_eq!(ptu3.code(), 0);
+    assert!(ptu3.stdout().contains("resolved"), "{}", ptu3.stdout());
+
+    // MCP catalogue exposes all 15 tools
+    let tools = r.meta(&["mcp", "tools"]);
+    assert_eq!(tools.code(), 0);
+    for expected in ["meta_reconcile", "meta_scan", "meta_diff", "meta_history"] {
+        assert!(tools.stdout().contains(expected), "missing {expected}");
+    }
 }

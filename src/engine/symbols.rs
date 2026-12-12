@@ -153,7 +153,7 @@ pub fn hash_code_tokens(code: &str, ext: &str) -> String {
     lock::hash_bytes(&buf)
 }
 
-fn strip_comments(src: &str, ext: &str) -> String {
+pub fn strip_comments(src: &str, ext: &str) -> String {
     let hash_comments = matches!(
         ext,
         "py" | "pyi" | "sh" | "bash" | "zsh" | "rb" | "yaml" | "yml" | "toml"
@@ -209,8 +209,8 @@ fn strip_comments(src: &str, ext: &str) -> String {
     out
 }
 
-/// Extract declarations (functions, structs/classes, traits/interfaces, enums,
-/// type aliases) and normalized signatures from a source file.
+/// Extract declarations (functions, methods, structs/classes, traits/interfaces,
+/// enums, type aliases) and normalized signatures from a source file.
 pub fn extract_symbols(path: &str, text: &str) -> Vec<SymbolInfo> {
     let ext = path.rsplit('.').next().unwrap_or("");
     let lines: Vec<&str> = text.lines().collect();
@@ -223,21 +223,68 @@ pub fn extract_symbols(path: &str, text: &str) -> Vec<SymbolInfo> {
         "py" | "pyi" => extract_python(path, &lines, &mut out),
         "go" => extract_go(path, &lines, &mut out),
         "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" => extract_c(path, &lines, &mut out),
+        "java" | "kt" | "kts" | "scala" => extract_jvm(path, &lines, &mut out),
         _ => {}
     }
     out
 }
 
+/// Collect a declaration header across up to 24 lines, tracking `(...)`, `<...>`,
+/// `[...]` and string literals so `{` inside TS object-type parameters or `where`
+/// clauses does not prematurely truncate the signature.
 fn collect_header(lines: &[&str], start: usize, stop_chars: &[char]) -> String {
     let mut buf = String::new();
-    let max_end = (start + 12).min(lines.len());
+    let max_end = (start + 24).min(lines.len());
+    let mut paren: i32 = 0;
+    let mut bracket: i32 = 0;
+    let mut angle: i32 = 0;
+    let mut in_str: Option<char> = None;
+
     for line in &lines[start..max_end] {
-        let trimmed = line.trim();
-        for ch in trimmed.chars() {
-            if stop_chars.contains(&ch) {
+        let chars: Vec<char> = line.trim().chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let ch = chars[i];
+            if let Some(q) = in_str {
+                buf.push(ch);
+                if ch == '\\' && i + 1 < chars.len() {
+                    i += 1;
+                    buf.push(chars[i]);
+                } else if ch == q {
+                    in_str = None;
+                }
+                i += 1;
+                continue;
+            }
+            if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                break;
+            }
+            if ch == '"' || ch == '\'' {
+                in_str = Some(ch);
+                buf.push(ch);
+                i += 1;
+                continue;
+            }
+            if paren == 0 && bracket == 0 && angle == 0 && stop_chars.contains(&ch) {
                 return buf;
             }
+            match ch {
+                '(' => paren += 1,
+                ')' => paren = (paren - 1).max(0),
+                '[' => bracket += 1,
+                ']' => bracket = (bracket - 1).max(0),
+                '<' => angle += 1,
+                '>' => {
+                    // Don't treat `->` or `=>` as closing `<`
+                    let prev = i.checked_sub(1).map(|p| chars[p]);
+                    if !matches!(prev, Some('-') | Some('=')) {
+                        angle = (angle - 1).max(0);
+                    }
+                }
+                _ => {}
+            }
             buf.push(ch);
+            i += 1;
         }
         buf.push(' ');
     }
@@ -266,61 +313,157 @@ fn push_sym(
     });
 }
 
+fn count_code_braces(line: &str, ext: &str) -> (i32, i32) {
+    let stripped = strip_comments(line, ext);
+    let mut opens = 0i32;
+    let mut closes = 0i32;
+    let mut in_str: Option<char> = None;
+    let chars: Vec<char> = stripped.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = in_str {
+            if c == '\\' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' || (c == '\'' && ext != "rs") || c == '`' {
+            in_str = Some(c);
+            i += 1;
+            continue;
+        }
+        if c == '{' {
+            opens += 1;
+        } else if c == '}' {
+            closes += 1;
+        }
+        i += 1;
+    }
+    (opens, closes)
+}
+
 fn extract_rust(path: &str, lines: &[&str], out: &mut Vec<SymbolInfo>) {
     static DECL: OnceLock<Regex> = OnceLock::new();
+    static IMPL: OnceLock<Regex> = OnceLock::new();
     let decl = re(
         &DECL,
         r"^\s*(pub(?:\([^)]*\))?\s+)?(?:(?:async|unsafe|const|extern(?:\s+\x22[^\x22]*\x22)?)\s+)*(fn|struct|enum|trait|type)\s+([A-Za-z_][A-Za-z0-9_]*)",
     );
+    let impl_re = re(
+        &IMPL,
+        r"^\s*(?:unsafe\s+)?impl(?:<[^>]*>)?\s+(?:[A-Za-z_][A-Za-z0-9_:<>]*\s+for\s+)?([A-Za-z_][A-Za-z0-9_]*)",
+    );
     let mut in_cfg_test = false;
+    let mut cfg_saw_brace = false;
     let mut cfg_depth: i32 = 0;
+    let mut brace_depth: i32 = 0;
+    // Stack of `(impl_type_name, depth_at_impl_entry)`
+    let mut impl_stack: Vec<(String, i32)> = Vec::new();
+
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
+        let (opens, closes) = count_code_braces(line, "rs");
         if trimmed.starts_with("#[cfg(test)]") {
             in_cfg_test = true;
+            cfg_saw_brace = false;
             cfg_depth = 0;
             continue;
         }
         if in_cfg_test {
-            cfg_depth += trimmed.chars().filter(|&c| c == '{').count() as i32;
-            cfg_depth -= trimmed.chars().filter(|&c| c == '}').count() as i32;
-            if cfg_depth <= 0 && trimmed.contains('}') {
+            if trimmed.starts_with("#[") || trimmed.is_empty() {
+                continue;
+            }
+            if opens > 0 {
+                cfg_saw_brace = true;
+            }
+            cfg_depth += opens - closes;
+            if (cfg_saw_brace && cfg_depth <= 0) || (!cfg_saw_brace && trimmed.ends_with(';')) {
                 in_cfg_test = false;
             }
             continue;
         }
+
+        if let Some(cap) = impl_re.captures(line) {
+            let ty = cap[1].to_string();
+            impl_stack.push((ty, brace_depth));
+        }
+
         if let Some(cap) = decl.captures(line) {
             let vis = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
             let public = vis == "pub";
-            let kind = match cap.get(2).map(|m| m.as_str()).unwrap_or("") {
-                "fn" => "fn",
-                "struct" => "struct",
-                "enum" => "enum",
-                "trait" => "trait",
-                _ => "type",
+            let raw_kind = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+            let base_name = cap[3].to_string();
+            let (name, kind) = if raw_kind == "fn" {
+                if let Some((ty, entry_d)) = impl_stack.last() {
+                    if brace_depth > *entry_d {
+                        (format!("{ty}::{base_name}"), "method")
+                    } else {
+                        (base_name, "fn")
+                    }
+                } else {
+                    (base_name, "fn")
+                }
+            } else {
+                let k = match raw_kind {
+                    "struct" => "struct",
+                    "enum" => "enum",
+                    "trait" => "trait",
+                    _ => "type",
+                };
+                (base_name, k)
             };
-            let name = cap[3].to_string();
             let raw = collect_header(lines, idx, &['{', ';']);
             push_sym(out, path, name, kind, public, idx + 1, &raw);
+        }
+
+        brace_depth = (brace_depth + opens - closes).max(0);
+        while let Some(&(_, entry_d)) = impl_stack.last() {
+            if brace_depth <= entry_d && closes > 0 {
+                impl_stack.pop();
+            } else {
+                break;
+            }
         }
     }
 }
 
 fn extract_ts_js(path: &str, lines: &[&str], out: &mut Vec<SymbolInfo>) {
     static DECL: OnceLock<Regex> = OnceLock::new();
+    static CONST_FN: OnceLock<Regex> = OnceLock::new();
+    static METHOD: OnceLock<Regex> = OnceLock::new();
+    static TEST_BLOCK: OnceLock<Regex> = OnceLock::new();
     let decl = re(
         &DECL,
         r"^\s*(export\s+(?:default\s+)?)?(?:(?:declare|async|abstract)\s+)*(function\*?|class|interface|type|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)",
     );
-    static CONST_FN: OnceLock<Regex> = OnceLock::new();
     let const_fn = re(
         &CONST_FN,
         r"^\s*(export\s+)?const\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?\(",
     );
+    let method_re = re(
+        &METHOD,
+        r"^\s*(?:(?:public|private|protected|static|readonly|async|override|get|set)\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\(",
+    );
+    let test_re = re(
+        &TEST_BLOCK,
+        r#"^\s*(?:describe|it|test|Deno\.test)\s*\(\s*['"]([^'"]+)['"]"#,
+    );
+
+    let mut brace_depth: i32 = 0;
+    let mut class_stack: Vec<(String, i32)> = Vec::new();
+
     for (idx, line) in lines.iter().enumerate() {
+        let (opens, closes) = count_code_braces(line, "ts");
         if let Some(cap) = decl.captures(line) {
             let public = cap.get(1).is_some();
-            let kind = match cap.get(2).map(|m| m.as_str()).unwrap_or("") {
+            let raw_kind = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+            let kind = match raw_kind {
                 "function" | "function*" => "fn",
                 "class" => "class",
                 "interface" => "interface",
@@ -328,6 +471,9 @@ fn extract_ts_js(path: &str, lines: &[&str], out: &mut Vec<SymbolInfo>) {
                 _ => "type",
             };
             let name = cap[3].to_string();
+            if kind == "class" {
+                class_stack.push((name.clone(), brace_depth));
+            }
             let raw = collect_header(lines, idx, &['{', ';']);
             push_sym(out, path, name, kind, public, idx + 1, &raw);
         } else if let Some(cap) = const_fn.captures(line) {
@@ -335,6 +481,95 @@ fn extract_ts_js(path: &str, lines: &[&str], out: &mut Vec<SymbolInfo>) {
             let name = cap[2].to_string();
             let raw = collect_header(lines, idx, &['{', ';']);
             push_sym(out, path, name, "fn", public, idx + 1, &raw);
+        } else if let Some((cls, entry_d)) = class_stack.last() {
+            if brace_depth == *entry_d + 1 {
+                if let Some(cap) = method_re.captures(line) {
+                    let mname = &cap[1];
+                    if !matches!(
+                        mname,
+                        "if" | "for" | "while" | "switch" | "catch" | "return" | "constructor"
+                    ) {
+                        let public = !line.trim().starts_with("private")
+                            && !line.trim().starts_with("protected")
+                            && !mname.starts_with('#');
+                        let raw = collect_header(lines, idx, &['{', ';']);
+                        push_sym(
+                            out,
+                            path,
+                            format!("{cls}::{mname}"),
+                            "method",
+                            public,
+                            idx + 1,
+                            &raw,
+                        );
+                    }
+                }
+            }
+        } else if let Some(cap) = test_re.captures(line) {
+            let slug: String = cap[1]
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect();
+            let raw = line.trim();
+            push_sym(out, path, slug, "test", false, idx + 1, raw);
+        }
+        brace_depth = (brace_depth + opens - closes).max(0);
+        while let Some(&(_, entry_d)) = class_stack.last() {
+            if brace_depth <= entry_d && closes > 0 {
+                class_stack.pop();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn extract_jvm(path: &str, lines: &[&str], out: &mut Vec<SymbolInfo>) {
+    static TYPE_RE: OnceLock<Regex> = OnceLock::new();
+    static KT_FN: OnceLock<Regex> = OnceLock::new();
+    static JAVA_METHOD: OnceLock<Regex> = OnceLock::new();
+    let type_re = re(
+        &TYPE_RE,
+        r"^\s*(?:(?:public|private|protected|internal|abstract|final|sealed|data|open|static)\s+)*(class|interface|enum|record|object|trait)\s+([A-Za-z_][A-Za-z0-9_]*)",
+    );
+    let kt_fn = re(
+        &KT_FN,
+        r"^\s*(?:(?:public|private|protected|internal|suspend|inline|override|open|final)\s+)*fun\s+(?:<[^>]*>\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+    );
+    let java_m = re(
+        &JAVA_METHOD,
+        r"^\s*(public|private|protected)\s+(?:(?:static|final|synchronized|abstract|default|native)\s+)*(?:<[^>]*>\s+)?[A-Za-z_][A-Za-z0-9_<>\[\].,\s?]*\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+    );
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
+            continue;
+        }
+        if let Some(cap) = type_re.captures(line) {
+            let public = !trimmed.starts_with("private") && !trimmed.starts_with("protected");
+            let kind = match &cap[1] {
+                "interface" | "trait" => "interface",
+                "enum" => "enum",
+                _ => "class",
+            };
+            let raw = collect_header(lines, idx, &['{', ';']);
+            push_sym(out, path, cap[2].to_string(), kind, public, idx + 1, &raw);
+        } else if let Some(cap) = kt_fn.captures(line) {
+            let public = !trimmed.starts_with("private") && !trimmed.starts_with("protected");
+            let raw = collect_header(lines, idx, &['{', '=']);
+            push_sym(out, path, cap[1].to_string(), "fn", public, idx + 1, &raw);
+        } else if let Some(cap) = java_m.captures(line) {
+            let public = &cap[1] == "public";
+            let raw = collect_header(lines, idx, &['{', ';']);
+            push_sym(
+                out,
+                path,
+                cap[2].to_string(),
+                "method",
+                public,
+                idx + 1,
+                &raw,
+            );
         }
     }
 }
@@ -473,14 +708,16 @@ pub fn extract_labels(path: &str, text: &str) -> Vec<LabelInfo> {
             continue;
         }
 
-        // Check for explicit `@meta-label end` closing marker
+        // Check for explicit `@meta-label end` closing marker.
+        // Stop searching if another opening `@meta-label <other>` appears first
+        // so an unclosed label never swallows a later label's `end`.
         let mut end_idx = None;
         for (j, next_line) in lines.iter().enumerate().skip(idx + 1) {
             if let Some(c2) = label_re.captures(next_line) {
                 if &c2[1] == "end" {
                     end_idx = Some(j);
-                    break;
                 }
+                break;
             }
         }
 
@@ -494,7 +731,7 @@ pub fn extract_labels(path: &str, text: &str) -> Vec<LabelInfo> {
                 lines[s..=e.min(lines.len().saturating_sub(1))].join("\n"),
             )
         } else {
-            let (s, e) = brace_scope(&lines, idx);
+            let (s, e) = brace_scope(&lines, idx, ext);
             let joined = lines[s..=e.min(lines.len().saturating_sub(1))].join("\n");
             let body = match joined.find('{') {
                 Some(pos) => joined[pos..].to_string(),
@@ -514,16 +751,14 @@ pub fn extract_labels(path: &str, text: &str) -> Vec<LabelInfo> {
     out
 }
 
-fn brace_scope(lines: &[&str], idx: usize) -> (usize, usize) {
+fn brace_scope(lines: &[&str], idx: usize, ext: &str) -> (usize, usize) {
     // Walk backward to see if we're already inside an open `{` block; if so,
     // cover that enclosing block; otherwise cover the next balanced `{ ... }`
-    // declaration (or next non-empty statement).
+    // declaration (or next non-empty statement). Ignore braces in comments/strings.
     let mut depth: i32 = 0;
     let mut enclosing_start = None;
     for j in (0..idx).rev() {
-        let l = lines[j];
-        let closes = l.chars().filter(|&c| c == '}').count() as i32;
-        let opens = l.chars().filter(|&c| c == '{').count() as i32;
+        let (opens, closes) = count_code_braces(lines[j], ext);
         depth += closes - opens;
         if depth < 0 {
             enclosing_start = Some(j);
@@ -534,14 +769,11 @@ fn brace_scope(lines: &[&str], idx: usize) -> (usize, usize) {
     let mut bal: i32 = 0;
     let mut saw_open = false;
     for (j, l) in lines.iter().enumerate().skip(start) {
-        for ch in l.chars() {
-            if ch == '{' {
-                bal += 1;
-                saw_open = true;
-            } else if ch == '}' {
-                bal -= 1;
-            }
+        let (opens, closes) = count_code_braces(l, ext);
+        if opens > 0 {
+            saw_open = true;
         }
+        bal += opens - closes;
         if saw_open && bal <= 0 {
             return (start, j);
         }

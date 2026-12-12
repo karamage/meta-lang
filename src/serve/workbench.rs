@@ -229,6 +229,7 @@ code, pre { font-family: var(--mono); }
     </div>
     <div class="top-actions">
       <button class="btn" id="btn-jump">Jump… ⌘K</button>
+      <button class="btn" id="btn-live" title="Toggle 5-second live polling">Auto: off</button>
       <button class="btn" id="btn-refresh">Refresh</button>
       <button class="btn" id="btn-theme">Theme</button>
     </div>
@@ -243,6 +244,7 @@ code, pre { font-family: var(--mono); }
         <div class="nav-item" data-view="contract" data-facet="arch"><span>Edit Contract</span><span class="badge" id="cnt-files">0</span></div>
         <div class="nav-item" data-view="index" data-facet="gate"><span>Cognition Index</span><span class="badge" id="cnt-index">—</span></div>
         <div class="nav-item" data-view="reconcile" data-facet="arch"><span>Reconcile &amp; Scan</span><span class="badge" id="cnt-cov">—</span></div>
+        <div class="nav-item" data-view="diff" data-facet="adr"><span>Contract Diff</span><span class="badge" id="cnt-diff">git</span></div>
         <div class="nav-item" data-view="adrs" data-facet="adr"><span>Decisions (ADRs)</span><span class="badge" id="cnt-adrs">0</span></div>
         <div class="nav-item" data-view="spec" data-facet="gate"><span>Spec (.meta)</span><span class="badge">src</span></div>
       </nav>
@@ -276,6 +278,8 @@ const S = {
   specHighlightLine: null,
   liveContract: null,
   liveSource: null,
+  diffBase: 'HEAD',
+  autoTimer: null,
 };
 
 function esc(s) {
@@ -286,6 +290,7 @@ async function loadSnapshot() {
   if (window.__META_SNAPSHOT__) {
     S.data = window.__META_SNAPSHOT__;
     document.getElementById('btn-refresh').style.display = 'none';
+    document.getElementById('btn-live').style.display = 'none';
   } else {
     const res = await fetch('/api/snapshot');
     S.data = await res.json();
@@ -381,6 +386,7 @@ function renderView() {
   else if (S.view === 'contract') { m.innerHTML = viewContract(); loadLiveContract(); }
   else if (S.view === 'index') m.innerHTML = viewIndex();
   else if (S.view === 'reconcile') m.innerHTML = viewReconcile();
+  else if (S.view === 'diff') { m.innerHTML = viewDiff(); loadLiveDiff(); }
   else if (S.view === 'adrs') m.innerHTML = viewAdrs();
   else if (S.view === 'spec') m.innerHTML = viewSpec();
 }
@@ -408,8 +414,39 @@ function viewMap() {
         <div class="card-head"><span>Inspector</span><span class="sub">${esc(S.selectedComp || 'layers')}</span></div>
         <div class="card-body">${renderCompInspector()}</div>
       </div>
-    </div>`;
+    </div>
+    ${comps.length >= 2 ? renderBoundaryMatrix(comps, d.reconcile?.failing_forbids || []) : ''}`;
   return html;
+}
+
+function renderBoundaryMatrix(comps, failingForbids) {
+  const shown = comps.slice(0, 16);
+  const violSet = new Set(failingForbids.map(e => `${e.from}->${e.to}`));
+  let head = '<th>From \\ To</th>' + shown.map(c => `<th title="${esc(c.id)}">${esc(c.id.slice(0,8))}</th>`).join('');
+  let body = '';
+  for (const r of shown) {
+    const useSet = new Set(r.uses || []);
+    const forbSet = new Set((r.forbids || []).map(f => f[0]));
+    body += `<tr><td><a href="javascript:void(0)" onclick="pickComp('${esc(r.id)}')"><b>${esc(r.id)}</b></a></td>`;
+    for (const c of shown) {
+      if (r.id === c.id) {
+        body += `<td style="text-align:center;color:var(--ink-muted)">·</td>`;
+      } else if (violSet.has(`${r.id}->${c.id}`)) {
+        body += `<td style="text-align:center;background:rgba(217,72,59,0.22);color:var(--forbid);font-weight:700" title="VIOLATION: ${esc(r.id)} imports forbidden ${esc(c.id)}">!!</td>`;
+      } else if (forbSet.has(c.id)) {
+        body += `<td style="text-align:center;color:var(--forbid)" title="${esc(r.id)} forbids ${esc(c.id)}">✕</td>`;
+      } else if (useSet.has(c.id)) {
+        body += `<td style="text-align:center;color:var(--facet-arch)" title="${esc(r.id)} uses ${esc(c.id)}">→</td>`;
+      } else {
+        body += `<td style="text-align:center;color:var(--hairline)"> </td>`;
+      }
+    }
+    body += '</tr>';
+  }
+  return `<div class="card">
+    <div class="card-head"><span>Boundary Matrix (${shown.length}×${shown.length})</span><span class="sub">→ uses · ✕ forbids · !! live violation</span></div>
+    <div class="card-body" style="overflow-x:auto;padding:0"><table class="tbl"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>
+  </div>`;
 }
 
 function renderArchSvg(comps, layers) {
@@ -584,10 +621,24 @@ function resetTrace() { S.machineTrace = [S.data.machines[S.selectedMachine]?.gr
 
 function viewCheck() {
   const c = S.data.check;
+  const r = S.data.reconcile;
+  const spct = r && r.total_public_symbols ? Math.round((r.modeled_public_symbols / r.total_public_symbols) * 100) : 100;
   let html = `<div class="h1">Gate Health Check <span class="pill ${c.passed?'pass':'fail'}">${c.passed?'PASSED':'FAILED'}</span></div>
+    <div class="kpi-row">
+      <div class="kpi gate"><div class="kpi-label">Passed</div><div class="kpi-val">${c.counts.pass}</div></div>
+      <div class="kpi forbid"><div class="kpi-label">Failed</div><div class="kpi-val">${c.counts.fail}</div></div>
+      <div class="kpi adr"><div class="kpi-label">Warnings</div><div class="kpi-val">${c.counts.warn}</div></div>
+      <div class="kpi arch"><div class="kpi-label">Symbol Coverage</div><div class="kpi-val">${spct}%</div><div class="meter"><i style="width:${spct}%"></i></div></div>
+    </div>
     <div style="display:flex;gap:6px">
       ${['all','fail','warn','pass'].map(f=>`<button class="btn-light ${S.checkFilter===f?'active':''}" onclick="S.checkFilter='${f}';renderView()">${f.toUpperCase()}</button>`).join('')}
     </div>`;
+  if ((c.expired_waivers && c.expired_waivers.length) || (c.unused_waivers && c.unused_waivers.length)) {
+    html += `<div class="card"><div class="card-head"><span>Waiver Audit</span></div><div class="card-body">`;
+    for (const w of c.expired_waivers || []) html += `<div style="color:var(--forbid);font:12px var(--mono)">✗ EXPIRED: ${esc(w)}</div>`;
+    for (const w of c.unused_waivers || []) html += `<div style="color:var(--warn);font:12px var(--mono)">! UNUSED: ${esc(w)}</div>`;
+    html += `</div></div>`;
+  }
   for (const r of c.requirements) {
     const checks = r.checks.filter(ch => S.checkFilter === 'all' || ch.status === S.checkFilter);
     if (!checks.length) continue;
@@ -756,6 +807,47 @@ function viewReconcile() {
     </div></div>`;
 }
 
+function viewDiff() {
+  return `<div class="h1">Semantic Contract Diff <span class="sub">vs Git base revision</span></div>
+    <div style="display:flex;gap:8px;align-items:center">
+      <input id="diff-base" class="btn-light" style="width:180px;text-align:left" value="${esc(S.diffBase)}" onchange="S.diffBase=this.value;loadLiveDiff()">
+      <button class="btn-light" onclick="S.diffBase=document.getElementById('diff-base').value||'HEAD';loadLiveDiff()">Compare</button>
+      <span class="sub">Try <code>HEAD</code>, <code>HEAD~1</code>, or <code>origin/main</code></span>
+    </div>
+    <div id="diff-pane"><div class="card"><div class="card-body sub">Loading contract diff…</div></div></div>`;
+}
+
+async function loadLiveDiff() {
+  const el = document.getElementById('diff-pane');
+  if (!el) return;
+  if (!S.data.live) {
+    el.innerHTML = `<div class="card"><div class="card-body sub">Live Git revision diff is available when running <code>meta serve</code> locally, or via <code>meta diff --base origin/main --pr-comment</code> in CI.</div></div>`;
+    return;
+  }
+  const res = await fetch('/api/diff?base=' + encodeURIComponent(S.diffBase || 'HEAD'));
+  const d = await res.json();
+  if (d.error) {
+    el.innerHTML = `<div class="card"><div class="card-body" style="color:var(--forbid);font:12px var(--mono)">${esc(d.error)}</div></div>`;
+    return;
+  }
+  let h = `<div class="kpi-row">
+    <div class="kpi forbid"><div class="kpi-label">Breaking</div><div class="kpi-val">${d.breaking_count}</div></div>
+    <div class="kpi adr"><div class="kpi-label">Review Required</div><div class="kpi-val">${d.review_count}</div></div>
+    <div class="kpi gate"><div class="kpi-label">Non-Breaking</div><div class="kpi-val">${d.non_breaking_count}</div></div>
+  </div>`;
+  if (!d.items.length) {
+    h += `<div class="card"><div class="card-body sub">No spec or lockfile differences between <code>${esc(d.base)}</code> and <code>${esc(d.head)}</code>.</div></div>`;
+  } else {
+    h += `<div class="card"><div class="card-head"><span>Changes (${d.base} → ${d.head})</span></div><div class="card-body" style="padding:0"><table class="tbl"><thead><tr><th>Severity</th><th>Category</th><th>Change</th></tr></thead><tbody>`;
+    for (const it of d.items) {
+      const cls = it.tier === 'breaking' ? 'forbid' : (it.tier === 'review_required' ? 'warn' : 'ok');
+      h += `<tr><td><span class="tag ${cls}">${esc(it.tier)}</span></td><td><code>${esc(it.category)}</code></td><td>${esc(it.message)}</td></tr>`;
+    }
+    h += `</tbody></table></div></div>`;
+  }
+  el.innerHTML = h;
+}
+
 function viewAdrs() {
   const adrs = S.data.adrs;
   let html = `<div class="h1">Architectural Decision Records <span class="sub">${adrs.length} recorded</span></div>`;
@@ -813,6 +905,17 @@ function renderJumpList(q) {
 document.querySelectorAll('.nav-item').forEach(el => el.addEventListener('click', () => go(el.dataset.view)));
 document.getElementById('btn-jump').addEventListener('click', openJump);
 document.getElementById('btn-refresh').addEventListener('click', loadSnapshot);
+document.getElementById('btn-live').addEventListener('click', () => {
+  const btn = document.getElementById('btn-live');
+  if (S.autoTimer) {
+    clearInterval(S.autoTimer);
+    S.autoTimer = null;
+    btn.textContent = 'Auto: off';
+  } else {
+    S.autoTimer = setInterval(loadSnapshot, 5000);
+    btn.textContent = 'Auto: 5s';
+  }
+});
 document.getElementById('btn-theme').addEventListener('click', () => {
   const next = document.documentElement.dataset.theme === 'dark' ? '' : 'dark';
   document.documentElement.dataset.theme = next;

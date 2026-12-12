@@ -7,7 +7,7 @@ use std::process::Command;
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::driver;
 use crate::engine::{self, Options, Status};
@@ -182,24 +182,59 @@ fn generate_smart_spec(root: &Path, project: init::Project, scan_rep: &scan::Sca
     if candidates.len() >= 2 {
         if let Some(pos) = base.rfind('}') {
             let mut extra = String::from("\n  // Auto-discovered module groups from `meta scan`.\n  // Add `forbids <comp> per <ADR>` to lock in architectural boundaries.\n");
+            let mut leaf_counts: BTreeMap<String, usize> = BTreeMap::new();
             for g in &candidates {
-                let cid = g
-                    .group
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&g.group)
-                    .replace(|c: char| !c.is_ascii_alphanumeric() && c != '_', "_");
-                if !cid.is_empty() {
-                    extra.push_str(&format!(
-                        "  component {cid} {{\n    owns \"{}/**\"\n  }}\n",
-                        g.group
-                    ));
+                let leaf = sanitize_component_id(g.group.rsplit('/').next().unwrap_or(&g.group));
+                *leaf_counts.entry(leaf).or_default() += 1;
+            }
+            let mut used_ids = std::collections::BTreeSet::new();
+            for g in &candidates {
+                let leaf = sanitize_component_id(g.group.rsplit('/').next().unwrap_or(&g.group));
+                let mut cid = if leaf_counts.get(&leaf).copied().unwrap_or(0) > 1 {
+                    sanitize_component_id(&g.group)
+                } else {
+                    leaf
+                };
+                if cid.is_empty() {
+                    continue;
                 }
+                let base_cid = cid.clone();
+                let mut n = 2usize;
+                while !used_ids.insert(cid.clone()) {
+                    cid = format!("{base_cid}_{n}");
+                    n += 1;
+                }
+                extra.push_str(&format!(
+                    "  component {cid} {{\n    owns \"{}/**\"\n  }}\n",
+                    g.group
+                ));
             }
             base.insert_str(pos, &extra);
         }
     }
     base
+}
+
+fn sanitize_component_id(raw: &str) -> String {
+    let mut s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while s.contains("__") {
+        s = s.replace("__", "_");
+    }
+    let s = s.trim_matches('_').to_string();
+    if s.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        format!("c_{s}")
+    } else {
+        s
+    }
 }
 
 fn detect_agent_cues(root: &Path) -> Vec<String> {
@@ -215,6 +250,12 @@ fn detect_agent_cues(root: &Path) -> Vec<String> {
     }
     if root.join("AGENTS.md").exists() || root.join(".codex").exists() {
         cues.push("codex".into());
+    }
+    if root.join("opencode.json").exists() || root.join(".opencode").exists() {
+        cues.push("opencode".into());
+    }
+    if root.join(".github/copilot-instructions.md").exists() {
+        cues.push("copilot".into());
     }
     cues
 }
@@ -344,16 +385,40 @@ pub fn run_doctor(spec: &Path, root_override: Option<&Path>) -> DoctorReport {
         }
     }
 
-    // 4. Claude Code hooks
+    // 4. Expired waivers check
+    if let Some(gate) = &compiled_gate {
+        let today = engine::arch::today_iso();
+        let expired: Vec<&str> = gate
+            .waivers
+            .iter()
+            .filter(|w| w.expires.as_deref().is_some_and(|e| e < today.as_str()))
+            .map(|w| w.target.as_str())
+            .collect();
+        if !expired.is_empty() {
+            checks.push(DoctorItem {
+                name: "waivers",
+                status: "fail",
+                detail: format!(
+                    "{} expired waiver(s): {}",
+                    expired.len(),
+                    expired.join(", ")
+                ),
+            });
+        }
+    }
+
+    // 5. Claude Code hooks
     let claude_settings = root.join(".claude/settings.json");
-    let has_claude_hooks = std::fs::read_to_string(&claude_settings)
-        .ok()
-        .is_some_and(|t| t.contains("meta hook"));
+    let claude_text = std::fs::read_to_string(&claude_settings).unwrap_or_default();
+    let has_claude_hooks = claude_text.contains("meta hook");
+    let has_post_tool = claude_text.contains("claude-post-tool-use");
     checks.push(DoctorItem {
         name: "claude-hooks",
         status: if has_claude_hooks { "ok" } else { "warn" },
-        detail: if has_claude_hooks {
-            ".claude/settings.json wired to `meta hook`".into()
+        detail: if has_claude_hooks && has_post_tool {
+            ".claude/settings.json wired to SessionStart, PreToolUse, PostToolUse & Stop".into()
+        } else if has_claude_hooks {
+            ".claude/settings.json wired to `meta hook` (run `meta hook install claude-code` to add PostToolUse)".into()
         } else {
             "not installed (run `meta hook install claude-code`)".into()
         },
@@ -467,11 +532,8 @@ pub fn run_doctor(spec: &Path, root_override: Option<&Path>) -> DoctorReport {
         },
     });
 
-    // 9. `meta` on PATH
-    let on_path = Command::new("which")
-        .arg("meta")
-        .output()
-        .is_ok_and(|o| o.status.success());
+    // 9. `meta` on PATH (cross-platform, no external `which`)
+    let on_path = binary_on_path("meta");
     checks.push(DoctorItem {
         name: "path",
         status: if on_path { "ok" } else { "warn" },
@@ -521,21 +583,24 @@ pub struct WatchEvent {
     pub resolved_failures: Vec<String>,
 }
 
-pub fn run_watch(
-    spec: &Path,
-    root_override: Option<&Path>,
-    base: Option<String>,
-    interval_ms: u64,
-    ndjson: bool,
-    max_events: Option<usize>,
-    color: bool,
-) -> Result<(), String> {
-    let mut last_stamp = BTreeMap::new();
+pub struct WatchOptions<'a> {
+    pub spec: &'a Path,
+    pub root_override: Option<&'a Path>,
+    pub base: Option<String>,
+    pub interval_ms: u64,
+    pub ndjson: bool,
+    pub static_only: bool,
+    pub max_events: Option<usize>,
+    pub color: bool,
+}
+
+pub fn run_watch(opts: &WatchOptions<'_>) -> Result<(), String> {
+    let mut last_stamp = (String::new(), BTreeMap::new());
     let mut prev_failures: Vec<String> = Vec::new();
     let mut emitted = 0usize;
 
     loop {
-        let loaded = driver::load(spec, root_override)?;
+        let loaded = driver::load(opts.spec, opts.root_override)?;
         let stamp = workspace_stamp(&loaded.root);
         if emitted == 0 || stamp != last_stamp {
             last_stamp = stamp;
@@ -547,10 +612,13 @@ pub fn run_watch(
                     &Options {
                         root: loaded.root.clone(),
                         spec_rel: loaded.spec_rel.clone(),
-                        base: base.clone(),
+                        base: opts.base.clone(),
                         only: Vec::new(),
                         fail_fast: false,
                         allow_ruler_changes: false,
+                        strict: false,
+                        only_new: false,
+                        skip_exec: opts.static_only,
                     },
                 );
                 rep.requirements
@@ -590,35 +658,48 @@ pub fn run_watch(
                 added_failures: added,
                 resolved_failures: resolved,
             };
-            if ndjson {
+            if opts.ndjson {
                 println!("{}", serde_json::to_string(&ev).expect("json"));
             } else {
                 let badge = if ev.passed {
-                    paint("CLEAN", Tone::Ok, color)
+                    paint("CLEAN", Tone::Ok, opts.color)
                 } else {
-                    paint(&format!("BLOCKED ({})", ev.fail_count), Tone::Error, color)
+                    paint(
+                        &format!("BLOCKED ({})", ev.fail_count),
+                        Tone::Error,
+                        opts.color,
+                    )
                 };
                 println!("[{}] {badge}", ev.event);
                 for f in &ev.added_failures {
-                    println!("  {} {f}", paint("+", Tone::Error, color));
+                    println!("  {} {f}", paint("+", Tone::Error, opts.color));
                 }
                 for f in &ev.resolved_failures {
-                    println!("  {} resolved: {f}", paint("✓", Tone::Ok, color));
+                    println!("  {} resolved: {f}", paint("✓", Tone::Ok, opts.color));
                 }
             }
 
             prev_failures = cur_failures;
             emitted += 1;
-            if max_events.is_some_and(|m| emitted >= m) {
+            if opts.max_events.is_some_and(|m| emitted >= m) {
                 break;
             }
         }
-        std::thread::sleep(Duration::from_millis(interval_ms.max(50)));
+        std::thread::sleep(Duration::from_millis(opts.interval_ms.max(50)));
     }
     Ok(())
 }
 
-fn workspace_stamp(root: &Path) -> BTreeMap<String, (u64, u64)> {
+fn workspace_stamp(root: &Path) -> (String, BTreeMap<String, (u64, u128)>) {
+    let head = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
     let ws = engine::workspace::Workspace::scan(root, "HEAD");
     let mut map = BTreeMap::new();
     for rel in &ws.files {
@@ -627,12 +708,79 @@ fn workspace_stamp(root: &Path) -> BTreeMap<String, (u64, u64)> {
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
+                .map(|d| d.as_nanos())
                 .unwrap_or(0);
             map.insert(rel.clone(), (md.len(), mtime));
         }
     }
-    map
+    (head, map)
+}
+
+fn binary_on_path(bin: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| {
+        let found = dir.join(bin).is_file();
+        #[cfg(windows)]
+        let found = found || dir.join(format!("{bin}.exe")).is_file();
+        found
+    })
+}
+
+/// Resolve the repo-local Git hooks directory, refusing to touch a shared
+/// `core.hooksPath` pointing outside `root`.
+fn resolve_git_hooks_dir(root: &Path) -> Result<PathBuf, String> {
+    if !root.join(".git").exists() {
+        return Err("not a git repository; cannot manage git-pre-commit hook".into());
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["config", "--get", "core.hooksPath"])
+        .output();
+    if let Ok(o) = out {
+        if o.status.success() {
+            let configured = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if !configured.is_empty() {
+                let p = PathBuf::from(&configured);
+                let resolved = if p.is_absolute() { p } else { root.join(&p) };
+                let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+                let canon_dir = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
+                if !canon_dir.starts_with(&canon_root) {
+                    return Err(format!(
+                        "refusing to modify external core.hooksPath `{configured}` outside repository root"
+                    ));
+                }
+                return Ok(resolved);
+            }
+        }
+    }
+    Ok(root.join(".git/hooks"))
+}
+
+#[derive(Debug, Serialize)]
+pub struct HookStatusReport {
+    pub claude_session_start: bool,
+    pub claude_guard: bool,
+    pub claude_post_tool_use: bool,
+    pub claude_stop: bool,
+    pub git_pre_commit: bool,
+}
+
+pub fn hook_status(root: &Path) -> HookStatusReport {
+    let settings = std::fs::read_to_string(root.join(".claude/settings.json")).unwrap_or_default();
+    let pre_commit = resolve_git_hooks_dir(root)
+        .ok()
+        .and_then(|d| std::fs::read_to_string(d.join("pre-commit")).ok())
+        .is_some_and(|t| t.contains(PRE_COMMIT_START));
+    HookStatusReport {
+        claude_session_start: settings.contains("claude-session-start"),
+        claude_guard: settings.contains("claude-guard"),
+        claude_post_tool_use: settings.contains("claude-post-tool-use"),
+        claude_stop: settings.contains("claude-stop"),
+        git_pre_commit: pre_commit,
+    }
 }
 
 // ============================================================================
@@ -644,9 +792,8 @@ pub fn install_hooks(root: &Path, target: &str, spec_rel: &str) -> Result<Vec<St
     if matches!(target, "claude-code" | "all") {
         let settings = root.join(".claude/settings.json");
         init::install_claude_hooks(&settings, spec_rel)?;
-        install_claude_session_start(&settings, spec_rel)?;
         actions.push(format!(
-            "installed Claude Code hooks (SessionStart, PreToolUse, Stop) in {}",
+            "installed Claude Code hooks (SessionStart, PreToolUse, PostToolUse, Stop) in {}",
             settings.display()
         ));
         let skill_dir = root.join(".claude/skills");
@@ -660,16 +807,27 @@ pub fn install_hooks(root: &Path, target: &str, spec_rel: &str) -> Result<Vec<St
         }
     }
     if matches!(target, "git-pre-commit" | "all") {
-        let hook_path = root.join(".git/hooks/pre-commit");
-        if !root.join(".git").exists() {
-            return Err("not a git repository; cannot install git-pre-commit hook".into());
-        }
-        if let Some(p) = hook_path.parent() {
-            std::fs::create_dir_all(p).map_err(|e| format!("cannot create hooks dir: {e}"))?;
-        }
+        let hooks_dir = resolve_git_hooks_dir(root)?;
+        let hook_path = hooks_dir.join("pre-commit");
+        std::fs::create_dir_all(&hooks_dir).map_err(|e| format!("cannot create hooks dir: {e}"))?;
         let existing = std::fs::read_to_string(&hook_path).unwrap_or_else(|_| "#!/bin/sh\n".into());
-        let block =
-            format!("{PRE_COMMIT_START}\nmeta check {spec_rel} || exit 1\n{PRE_COMMIT_END}\n");
+        // Staged-index snapshot execution: checks out the exact staged Git index
+        // into an isolated temp dir (with EOL/smudge filters disabled) so unstaged
+        // worktree edits cannot hide staged violations or cause false failures.
+        let block = format!(
+            "{PRE_COMMIT_START}\n\
+             _meta_snap=$(mktemp -d \"${{TMPDIR:-/tmp}}/meta-pre-commit.XXXXXX\")\n\
+             trap 'rm -rf \"$_meta_snap\"' EXIT\n\
+             git -c core.autocrlf=false checkout-index -a -f --prefix=\"$_meta_snap/\" || exit 1\n\
+             if [ -f \"$_meta_snap/{spec_rel}\" ]; then\n\
+               _meta_allow=\"\"\n\
+               if [ \"$(git config --bool --get meta.architect 2>/dev/null)\" = \"true\" ]; then\n\
+                 _meta_allow=\"--allow-ruler-changes --strict\"\n\
+               fi\n\
+               meta check $_meta_allow --root \"$_meta_snap\" \"$_meta_snap/{spec_rel}\" || exit 1\n\
+             fi\n\
+             {PRE_COMMIT_END}\n"
+        );
         let updated = if existing.contains(PRE_COMMIT_START) {
             replace_managed_block(&existing, &block)
         } else {
@@ -684,7 +842,7 @@ pub fn install_hooks(root: &Path, target: &str, spec_rel: &str) -> Result<Vec<St
             let _ = std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755));
         }
         actions.push(format!(
-            "installed git pre-commit hook in {}",
+            "installed staged-snapshot git pre-commit hook in {}",
             hook_path.display()
         ));
     }
@@ -694,7 +852,8 @@ pub fn install_hooks(root: &Path, target: &str, spec_rel: &str) -> Result<Vec<St
 pub fn uninstall_hooks(root: &Path, target: &str) -> Result<Vec<String>, String> {
     let mut actions = Vec::new();
     if matches!(target, "git-pre-commit" | "all") {
-        let hook_path = root.join(".git/hooks/pre-commit");
+        let hooks_dir = resolve_git_hooks_dir(root)?;
+        let hook_path = hooks_dir.join("pre-commit");
         if let Ok(existing) = std::fs::read_to_string(&hook_path) {
             if existing.contains(PRE_COMMIT_START) {
                 let updated = replace_managed_block(&existing, "");
@@ -709,7 +868,7 @@ pub fn uninstall_hooks(root: &Path, target: &str) -> Result<Vec<String>, String>
         if let Ok(text) = std::fs::read_to_string(&settings) {
             if let Ok(mut root_val) = serde_json::from_str::<Value>(&text) {
                 if let Some(hooks) = root_val.get_mut("hooks").and_then(Value::as_object_mut) {
-                    for event in ["SessionStart", "PreToolUse", "Stop"] {
+                    for event in ["SessionStart", "PreToolUse", "PostToolUse", "Stop"] {
                         if let Some(arr) = hooks.get_mut(event).and_then(Value::as_array_mut) {
                             arr.retain(|entry| !entry.to_string().contains("meta hook"));
                         }
@@ -723,37 +882,6 @@ pub fn uninstall_hooks(root: &Path, target: &str) -> Result<Vec<String>, String>
         }
     }
     Ok(actions)
-}
-
-fn install_claude_session_start(settings_path: &Path, spec_rel: &str) -> Result<(), String> {
-    let text = std::fs::read_to_string(settings_path).unwrap_or_else(|_| "{}".into());
-    let mut root: Value =
-        serde_json::from_str(&text).map_err(|e| format!("invalid settings.json: {e}"))?;
-    let hooks = root
-        .as_object_mut()
-        .ok_or("settings.json must be an object")?
-        .entry("hooks")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or("hooks must be an object")?;
-    let cmd = format!("meta hook claude-session-start --spec {spec_rel}");
-    let arr = hooks
-        .entry("SessionStart")
-        .or_insert_with(|| json!([]))
-        .as_array_mut()
-        .ok_or("SessionStart must be an array")?;
-    if !arr
-        .iter()
-        .any(|e| e.to_string().contains("claude-session-start"))
-    {
-        arr.push(json!({
-            "hooks": [{ "type": "command", "command": cmd }]
-        }));
-        let out = serde_json::to_string_pretty(&root).expect("json") + "\n";
-        std::fs::write(settings_path, out)
-            .map_err(|e| format!("cannot write {}: {e}", settings_path.display()))?;
-    }
-    Ok(())
 }
 
 fn replace_managed_block(existing: &str, replacement: &str) -> String {

@@ -113,6 +113,8 @@ pub struct Component {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
     pub external: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub internal: bool,
     pub owns: FileSet,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub packages: Vec<String>,
@@ -252,11 +254,15 @@ impl Check {
             }
             CheckKind::NoImport { .. }
             | CheckKind::Layers { .. }
-            | CheckKind::ComponentForbid { .. } => {
+            | CheckKind::ComponentForbid { .. }
+            | CheckKind::ComponentVisibility { .. } => {
                 "Remove this import. Depend on an interface defined on the allowed side of the boundary instead.".into()
             }
             CheckKind::LockSymbol { symbol, .. } => format!(
                 "Restore the locked signature of `{symbol}`, or if the contract intentionally changed, ask a human to review and run `meta lock`."
+            ),
+            CheckKind::LockVerifier { path, .. } => format!(
+                "Restore the bound verifier `{path}` without weakening it, or if the test intentionally changed, ask a human to review and run `meta lock`."
             ),
             CheckKind::LockLabel { tag } => format!(
                 "Restore the code inside `@meta-label {tag}`, or if the change is intentional, ask a human to review and run `meta lock`."
@@ -451,12 +457,22 @@ pub enum CheckKind {
         target_packages: Vec<String>,
         reason: Option<String>,
     },
+    ComponentVisibility {
+        component: String,
+        parent: String,
+        allowed_files: FileSet,
+        target_files: FileSet,
+    },
     LockSymbol {
         symbol: String,
         file: Option<String>,
     },
     LockLabel {
         tag: String,
+    },
+    LockVerifier {
+        component: String,
+        path: String,
     },
     Json {
         path: String,
@@ -504,8 +520,10 @@ impl CheckKind {
             CheckKind::Indexed { .. } => "indexed",
             CheckKind::Layers { .. } => "layers",
             CheckKind::ComponentForbid { .. } => "component_forbid",
+            CheckKind::ComponentVisibility { .. } => "component_visibility",
             CheckKind::LockSymbol { .. } => "lock_symbol",
             CheckKind::LockLabel { .. } => "lock_label",
+            CheckKind::LockVerifier { .. } => "lock_verifier",
             CheckKind::Json { .. } => "json",
             CheckKind::AddedLines { .. } => "added_lines",
             CheckKind::Each { .. } => "each",

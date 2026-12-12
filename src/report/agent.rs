@@ -181,6 +181,12 @@ fn warnings(out: &mut String, report: &Report) {
             ));
         }
     }
+    if !report.expired_waivers.is_empty() {
+        out.push_str("\nExpired waivers (no longer suppress failures; remove or fix):\n");
+        for w in &report.expired_waivers {
+            out.push_str(&format!("- {w}\n"));
+        }
+    }
     if !report.unused_waivers.is_empty() {
         out.push_str("\nUnused waivers (consider removing):\n");
         for w in &report.unused_waivers {

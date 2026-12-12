@@ -23,6 +23,7 @@ fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
 pub fn extract(path: &str, text: &str) -> Vec<Import> {
     let ext = path.rsplit('.').next().unwrap_or("");
     let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let cleaned = mask_comments_for_imports(ext, text);
     let mut found: Vec<(usize, String)> = Vec::new();
     match ext {
         "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" | "vue" | "svelte"
@@ -40,7 +41,7 @@ pub fn extract(path: &str, text: &str) -> Vec<Import> {
                 r#"\b(?:require|import)\s*\(\s*['"]([^'"\n]+)['"]\s*\)"#,
             );
             for r in [from, bare, call] {
-                for c in r.captures_iter(text) {
+                for c in r.captures_iter(&cleaned) {
                     let m = c.get(1).expect("group 1");
                     found.push((m.start(), m.as_str().to_string()));
                 }
@@ -54,11 +55,11 @@ pub fn extract(path: &str, text: &str) -> Vec<Import> {
                 &IMPORT,
                 r"(?m)^\s*import\s+([\w.]+(?:\s+as\s+\w+)?(?:\s*,\s*[\w.]+(?:\s+as\s+\w+)?)*)",
             );
-            for c in from.captures_iter(text) {
+            for c in from.captures_iter(&cleaned) {
                 let m = c.get(1).expect("group 1");
                 found.push((m.start(), m.as_str().to_string()));
             }
-            for c in import.captures_iter(text) {
+            for c in import.captures_iter(&cleaned) {
                 let m = c.get(1).expect("group 1");
                 for part in m.as_str().split(',') {
                     let name = part.split_whitespace().next().unwrap_or("");
@@ -69,18 +70,13 @@ pub fn extract(path: &str, text: &str) -> Vec<Import> {
             }
         }
         "rs" => {
-            static USE: OnceLock<Regex> = OnceLock::new();
+            let no_tests = mask_rust_cfg_test(&cleaned);
+            extract_rust_uses(&no_tests, &mut found);
             static EXTERN: OnceLock<Regex> = OnceLock::new();
-            let use_ = re(
-                &USE,
-                r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+((?:::)?[\w]+(?:::[\w]+)*)",
-            );
-            let ext = re(&EXTERN, r"(?m)^\s*extern\s+crate\s+(\w+)");
-            for r in [use_, ext] {
-                for c in r.captures_iter(text) {
-                    let m = c.get(1).expect("group 1");
-                    found.push((m.start(), m.as_str().trim_start_matches("::").to_string()));
-                }
+            let ext_re = re(&EXTERN, r"(?m)^\s*extern\s+crate\s+(\w+)");
+            for c in ext_re.captures_iter(&no_tests) {
+                let m = c.get(1).expect("group 1");
+                found.push((m.start(), m.as_str().to_string()));
             }
         }
         "go" => {
@@ -90,11 +86,11 @@ pub fn extract(path: &str, text: &str) -> Vec<Import> {
             let single = re(&SINGLE, r#"(?m)^\s*import\s+(?:[\w.]+\s+)?"([^"]+)""#);
             let block = re(&BLOCK, r"(?ms)^\s*import\s*\((.*?)\)");
             let item = re(&ITEM, r#""([^"]+)""#);
-            for c in single.captures_iter(text) {
+            for c in single.captures_iter(&cleaned) {
                 let m = c.get(1).expect("group 1");
                 found.push((m.start(), m.as_str().to_string()));
             }
-            for c in block.captures_iter(text) {
+            for c in block.captures_iter(&cleaned) {
                 let body = c.get(1).expect("group 1");
                 for i in item.captures_iter(body.as_str()) {
                     let m = i.get(1).expect("group 1");
@@ -105,7 +101,7 @@ pub fn extract(path: &str, text: &str) -> Vec<Import> {
         "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" => {
             static INC: OnceLock<Regex> = OnceLock::new();
             let inc = re(&INC, r#"(?m)^\s*#\s*include\s*([<"][^>"\n]+[>"])"#);
-            for c in inc.captures_iter(text) {
+            for c in inc.captures_iter(&cleaned) {
                 let m = c.get(1).expect("group 1");
                 found.push((m.start(), m.as_str().to_string()));
             }
@@ -113,7 +109,7 @@ pub fn extract(path: &str, text: &str) -> Vec<Import> {
         "java" | "kt" | "kts" | "scala" => {
             static IMPORT: OnceLock<Regex> = OnceLock::new();
             let import = re(&IMPORT, r"(?m)^\s*import\s+(?:static\s+)?([\w.]+)");
-            for c in import.captures_iter(text) {
+            for c in import.captures_iter(&cleaned) {
                 let m = c.get(1).expect("group 1");
                 found.push((m.start(), m.as_str().to_string()));
             }
@@ -139,6 +135,296 @@ pub fn extract(path: &str, text: &str) -> Vec<Import> {
             }
         })
         .collect()
+}
+
+/// Replace comments with spaces while keeping byte offsets and newlines identical,
+/// so regex matches never fire on commented-out imports and line numbers stay exact.
+fn mask_comments_for_imports(ext: &str, text: &str) -> String {
+    let hash_comments = matches!(ext, "py" | "pyi");
+    let bytes = text.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut i = 0;
+    let n = bytes.len();
+    while i < n {
+        let b = bytes[i];
+        // Rust raw strings r#"..."# (mask interior so fake `use` statements inside test fixtures don't trigger)
+        if ext == "rs" && b == b'r' && i + 1 < n && (bytes[i + 1] == b'#' || bytes[i + 1] == b'"') {
+            let mut hashes = 0usize;
+            let mut j = i + 1;
+            while j < n && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < n && bytes[j] == b'"' {
+                j += 1;
+                while j < n {
+                    if bytes[j] == b'"' {
+                        let mut h = 0usize;
+                        while h < hashes && j + 1 + h < n && bytes[j + 1 + h] == b'#' {
+                            h += 1;
+                        }
+                        if h == hashes {
+                            j += 1 + hashes;
+                            break;
+                        }
+                    }
+                    if out[j] != b'\n' {
+                        out[j] = b' ';
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+        // Quoted strings: preserve for languages whose imports are quoted, keep intact so `//` inside URLs isn't a comment
+        if b == b'"' || (b == b'\'' && ext != "rs") || (b == b'`' && ext != "rs") {
+            let q = b;
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                // In Rust regular strings, mask interior so `use crate::...` inside test strings isn't parsed as an import.
+                if ext == "rs" && out[i] != b'\n' {
+                    out[i] = b' ';
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if hash_comments && b == b'#' {
+            while i < n && bytes[i] != b'\n' {
+                out[i] = b' ';
+                i += 1;
+            }
+            continue;
+        }
+        if !hash_comments && b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+            while i < n && bytes[i] != b'\n' {
+                out[i] = b' ';
+                i += 1;
+            }
+            continue;
+        }
+        if !hash_comments && b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            out[i] = b' ';
+            out[i + 1] = b' ';
+            i += 2;
+            let mut depth = 1usize;
+            while i < n && depth > 0 {
+                if ext == "rs" && bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    out[i] = b' ';
+                    out[i + 1] = b' ';
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    out[i] = b' ';
+                    out[i + 1] = b' ';
+                    i += 2;
+                } else {
+                    if out[i] != b'\n' {
+                        out[i] = b' ';
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
+/// Mask `#[cfg(test)]` items (both `mod tests { ... }` blocks and single-item
+/// `#[cfg(test)] use ...;` / `fn ...`) with spaces, preserving byte offsets and newlines.
+fn mask_rust_cfg_test(cleaned: &str) -> String {
+    let bytes = cleaned.as_bytes();
+    let mut out = bytes.to_vec();
+    let n = bytes.len();
+    let mut i = 0;
+    while i < n {
+        if bytes[i..].starts_with(b"#[cfg(test)]") {
+            let mut j = i + b"#[cfg(test)]".len();
+            // Skip whitespace and any stacked attributes `#[...]`
+            loop {
+                while j < n && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j + 1 < n && bytes[j] == b'#' && bytes[j + 1] == b'[' {
+                    let mut adepth = 0i32;
+                    while j < n {
+                        if bytes[j] == b'[' {
+                            adepth += 1;
+                        } else if bytes[j] == b']' {
+                            adepth -= 1;
+                            if adepth <= 0 {
+                                j += 1;
+                                break;
+                            }
+                        }
+                        j += 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            // Scan to either `;` at depth 0 or matching `{ ... }`
+            let mut depth = 0i32;
+            let mut saw_brace = false;
+            while j < n {
+                match bytes[j] {
+                    b'{' => {
+                        depth += 1;
+                        saw_brace = true;
+                    }
+                    b'}' => {
+                        depth -= 1;
+                        if saw_brace && depth <= 0 {
+                            j += 1;
+                            break;
+                        }
+                    }
+                    b';' if !saw_brace && depth == 0 => {
+                        j += 1;
+                        break;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            for b in &mut out[i..j.min(n)] {
+                if *b != b'\n' {
+                    *b = b' ';
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| cleaned.to_string())
+}
+
+/// Parse Rust `use` statements (including multi-line and nested brace groups
+/// like `use crate::{a, b::{self, c as d}};`) and emit every concrete path
+/// with its exact byte offset in `src`.
+fn extract_rust_uses(src: &str, found: &mut Vec<(usize, String)>) {
+    static USE_START: OnceLock<Regex> = OnceLock::new();
+    let use_start = re(&USE_START, r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+");
+    let bytes = src.as_bytes();
+    for m in use_start.find_iter(src) {
+        let start = m.end();
+        // Find terminating `;`
+        let mut end = start;
+        let mut depth = 0i32;
+        while end < bytes.len() {
+            match bytes[end] {
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                b';' if depth <= 0 => break,
+                _ => {}
+            }
+            end += 1;
+        }
+        if end > start {
+            expand_rust_use_tree(&src[start..end], start, "", found);
+        }
+    }
+}
+
+fn expand_rust_use_tree(
+    tree: &str,
+    base_offset: usize,
+    prefix: &str,
+    found: &mut Vec<(usize, String)>,
+) {
+    // Split `tree` by top-level commas (outside `{ ... }`)
+    let bytes = tree.as_bytes();
+    let mut seg_start = 0usize;
+    let mut depth = 0i32;
+    for (idx, &b) in bytes.iter().enumerate() {
+        match b {
+            b'{' => depth += 1,
+            b'}' => depth -= 1,
+            b',' if depth == 0 => {
+                expand_rust_use_item(
+                    &tree[seg_start..idx],
+                    base_offset + seg_start,
+                    prefix,
+                    found,
+                );
+                seg_start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    expand_rust_use_item(&tree[seg_start..], base_offset + seg_start, prefix, found);
+}
+
+fn expand_rust_use_item(
+    raw_item: &str,
+    offset: usize,
+    prefix: &str,
+    found: &mut Vec<(usize, String)>,
+) {
+    let lead = raw_item.len() - raw_item.trim_start().len();
+    let item = raw_item.trim();
+    if item.is_empty() {
+        return;
+    }
+    let item_offset = offset + lead;
+    // Check if this item contains a `{ ... }` group
+    if let Some(open) = item.find('{') {
+        if let Some(close) = item.rfind('}') {
+            let head = item[..open]
+                .trim()
+                .trim_end_matches("::")
+                .trim_start_matches("::");
+            let next_prefix = join_rust_path(prefix, head);
+            expand_rust_use_tree(
+                &item[open + 1..close],
+                item_offset + open + 1,
+                &next_prefix,
+                found,
+            );
+            return;
+        }
+    }
+    // Leaf item: strip `as Alias`, trim leading `::`
+    let leaf = item
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_start_matches("::");
+    if leaf.is_empty() {
+        return;
+    }
+    let full = if leaf == "self" || leaf == "*" {
+        prefix.to_string()
+    } else {
+        join_rust_path(prefix, leaf)
+    };
+    if !full.is_empty() {
+        found.push((item_offset, full));
+    }
+}
+
+fn join_rust_path(prefix: &str, part: &str) -> String {
+    let part = part.trim_matches(':');
+    if prefix.is_empty() {
+        part.to_string()
+    } else if part.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix}::{part}")
+    }
 }
 
 fn normalize(ext: &str, dir: &str, raw: &str) -> Vec<String> {
@@ -168,7 +454,15 @@ fn normalize(ext: &str, dir: &str, raw: &str) -> Vec<String> {
             out.push(raw.to_string());
         }
         "rs" => {
-            out.push(raw.replace("::", "/"));
+            let slash = raw.replace("::", "/");
+            out.push(slash.clone());
+            // For `crate::infra::db::Pool`, also offer parent module `crate/infra/db`
+            // so symbol imports match component files/globs cleanly.
+            if let Some((parent, _)) = slash.rsplit_once('/') {
+                if !parent.is_empty() && parent != "crate" {
+                    out.push(parent.to_string());
+                }
+            }
             out.push(raw.to_string());
         }
         "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" => {
@@ -267,6 +561,14 @@ pub fn external_package(path: &str, raw: &str) -> Option<String> {
             .strip_prefix('<')
             .and_then(|s| s.strip_suffix('>'))
             .map(str::to_string),
+        "java" | "kt" | "kts" | "scala" => {
+            let parts: Vec<&str> = raw.split('.').collect();
+            if parts.len() >= 2 && !matches!(parts[0], "java" | "javax" | "kotlin" | "scala") {
+                Some(parts[..parts.len().min(3)].join("."))
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -326,11 +628,45 @@ mod tests {
     fn rust_imports() {
         let src =
             "use crate::infra::db::{Pool, Conn};\npub(crate) use std::fmt;\nextern crate serde;\n";
-        let c: Vec<_> = extract("src/domain/mod.rs", src)
-            .into_iter()
-            .map(|i| i.candidates[0].clone())
-            .collect();
-        assert_eq!(c, vec!["crate/infra/db", "std/fmt", "serde"]);
+        let imps = extract("src/domain/mod.rs", src);
+        let raws: Vec<&str> = imps.iter().map(|i| i.raw.as_str()).collect();
+        assert_eq!(
+            raws,
+            vec![
+                "crate::infra::db::Pool",
+                "crate::infra::db::Conn",
+                "std::fmt",
+                "serde"
+            ]
+        );
+        assert!(imps[0].candidates.contains(&"crate/infra/db".to_string()));
+    }
+
+    #[test]
+    fn rust_grouped_use_comments_and_cfg_test() {
+        let src = r#"
+// use crate::serve::secret;
+/* use crate::evil::bad; */
+use crate::{
+    engine::{self, arch as a},
+    intel::scan::run,
+};
+#[cfg(test)]
+mod tests {
+    use crate::serve::only_in_tests;
+}
+#[cfg(test)]
+use crate::serve::single_test_import;
+"#;
+        let raws = raws("src/lib.rs", src);
+        assert_eq!(
+            raws,
+            vec![
+                "crate::engine",
+                "crate::engine::arch",
+                "crate::intel::scan::run"
+            ]
+        );
     }
 
     #[test]

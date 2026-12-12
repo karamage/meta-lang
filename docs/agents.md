@@ -35,7 +35,7 @@ Passing runs print a single line, so loops stay cheap.
 
 ## AI Coding Assistant Skills (`meta init --skills`)
 
-Install four [Agent Skills](https://agentskills.io) (`SKILL.md` format, compatible with Claude Code, Cursor, Gemini CLI, and Codex) directly into `.claude/skills/`:
+Install all six [Agent Skills](https://agentskills.io) (`SKILL.md` format, compatible with Claude Code, Cursor, Gemini CLI, and Codex) directly into `.claude/skills/`:
 
 ```sh
 meta init --skills
@@ -47,7 +47,8 @@ meta init --skills
 | `meta-verify` | Running `meta verify`, `meta sim`, `meta trace`, or `--emit html` |
 | `meta-debug` | Interpreting E05xx counterexamples, lassos, deadlocks, and SLA failures |
 | `meta-bind` | Scaffolding adapters (`--emit scaffold-py\|ts\|go\|rust`) and wiring `bind json` |
-| `meta-arch` | Navigating `meta map`, `meta contract <file>`, `meta scan`, `meta reconcile`, ADRs & `meta serve` |
+| `meta-arch` | Navigating `meta map`, `meta contract <file>`, `meta scan --anchors`, `meta reconcile`, ADRs & `meta serve` |
+| `meta-index` | Authoring and refreshing grounded Cognition Index (`meta.index`) lines via `meta index plan` / `set` |
 
 ## Agentic Engineering Loop (Orient → Contract → Edit → Verify)
 
@@ -61,15 +62,16 @@ meta init --skills
 ## Hooks (`claude-code` & `git-pre-commit`)
 
 ```sh
-meta hook install claude-code     # SessionStart (`meta map`), PreToolUse (`claude-guard`), Stop (`claude-stop`)
-meta hook install git-pre-commit  # Managed repo-local Git pre-commit hook
+meta hook install claude-code     # SessionStart (`meta map`), PreToolUse (`claude-guard`), PostToolUse (`--only-new`), Stop (`claude-stop`)
+meta hook install git-pre-commit  # Staged-index snapshot Git pre-commit hook (unstaged edits cannot mask staged violations)
+meta hook status                  # Inspect installed Claude Code and Git hooks
 meta mcp install claude-code      # Register `meta mcp` in .mcp.json (also cursor, vscode, codex, all)
-meta doctor                       # Read-only health check of Git, spec, lock, hooks, skills, index, MCP & PATH
+meta doctor                       # Read-only health check of Git, spec, lock, waivers, hooks, skills, index, MCP & PATH
 ```
 
 ### MCP
 
-`meta mcp` is a stdio MCP server with 11 tools: `meta_map`, `meta_contract`, `meta_check`, `meta_verify`, `meta_inspect`, `meta_index_overview` (chunked whole-index delivery: follow `next_cursor` with the same `index_sha`; a change mid-delivery restarts at chunk 0), `meta_index_plan`, `meta_index_update` (all-or-nothing batch), `meta_index_search`, `meta_index_impact` and `meta_index_status`. Each tool runs the `meta` binary itself, so results match the CLI, CI and the Stop hook exactly. The SessionStart hook also injects the whole index when it fits in 8,000 tokens.
+`meta mcp` is a stdio MCP server with 15 tools: `meta_map`, `meta_contract`, `meta_check` (supports `strict`, `only_new`, `static_only`), `meta_verify`, `meta_inspect` (supports `snippets`), `meta_reconcile`, `meta_scan` (supports `anchors`), `meta_diff`, `meta_history`, `meta_index_overview` (chunked whole-index delivery: follow `next_cursor` with the same `index_sha`; a change mid-delivery restarts at chunk 0), `meta_index_plan`, `meta_index_update` (all-or-nothing batch), `meta_index_search`, `meta_index_impact` and `meta_index_status`. Each tool runs the `meta` binary itself, so results match the CLI, CI and the Stop hook exactly. The SessionStart hook also injects the whole index when it fits in 8,000 tokens.
 
 ## Claude Code
 
