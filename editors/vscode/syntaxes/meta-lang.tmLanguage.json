@@ -102,7 +102,7 @@
         },
         {
           "name": "keyword.operator.meta-lang",
-          "match": "\\b(must|not|and|or|implies|iff|contain|contains|matches|equals|import|imports|acyclic|have|at|most|in|except|exists|absent|has_key|is|empty|timeout|env|stdin|where|cwd)\\b"
+          "match": "\\b(must|not|and|or|implies|iff|contain|contains|matches|equals|import|imports|acyclic|indexed|be|have|at|most|in|except|exists|absent|has_key|is|empty|timeout|env|stdin|where|cwd)\\b"
         },
         {
           "name": "keyword.operator.symbol.meta-lang",

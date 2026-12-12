@@ -23,6 +23,7 @@
   <a href="#beyond-agentsmd--harness-engineering">Beyond AGENTS.md (Harness)</a> ·
   <a href="#architecture--formal-proof-one-file">Architecture + Proof</a> ·
   <a href="#two-bugs-one-file">Model Checking &amp; Conformance</a> ·
+  <a href="#cognition-index-the-system-knowledge-your-agent-forgets-kept-true-by-the-gate">Cognition Index &amp; MCP</a> ·
   <a href="#agentic-engineering-loop">Agent Loop</a> ·
   <a href="#spec-studio-a-live-editor-for-meta-specs">Spec Studio</a> ·
   <a href="#how-it-compares">Comparison</a> ·
@@ -78,8 +79,64 @@ Prose instruction files like **`AGENTS.md`**, **`CLAUDE.md`**, and `.cursorrules
 | **Agents re-propose rejected ideas** across sessions | `adr` records `rationale` and `reject <slug> "..."`; failures explicitly warn *"Do not re-propose already-rejected alternatives."* |
 | **Agents weaken tests** to make CI green | `protect` + SHA-256 `meta.lock` + `PreToolUse` `claude-guard` make the test ruler tamper-proof. |
 | **Spec contradictions go unnoticed** | `meta verify` formally model-checks decision tables, concurrency races, deadlocks, LTL liveness, and Markov SLAs before any code runs. |
+| **Agents re-learn the codebase every session** | The **Cognition Index** (`meta.index`) keeps one agent-written line per file, bound to the source hash: edit a file and its line goes stale until the agent re-reads it and rewrites it, or the gate fails. Served over **MCP** (`meta mcp`). |
 
 Keep a short **`AGENTS.md`** pointing your coding agent to **`meta map`**, **`meta contract <file>`**, and **`meta check --format agent`** — and let `meta-lang` enforce the actual **verification harness** mechanically.
+
+---
+
+## Cognition Index: the system knowledge your agent forgets, kept true by the gate
+
+Every new session, a coding agent re-reads the same files to rediscover what each one is for. `meta.index` writes that understanding down once: **one dense line per file**, authored by the agent from the actual source, versioned in Git, and read at the start of every session. This is meta-lang's own index (84 files, 44,143 lines of Rust in ~6,200 tokens, **63× compression**):
+
+```text
+== src/engine/ ==
+cognition.rs [DA9L] @a9a6e1f7d9b5 F: Cognition Index format and machine contract: parse, canonical render, hash binding, grounding of A and R, audit and atomic batch apply | R: src/engine/cognition_check.rs, src/intel/index.rs, src/engine/symbols.rs | A: parse, audit, apply, validate_entry, content_hash, Entry, Index, SourceFacts, write_atomic | S: Field limits are owned by the binary and cannot be widened from the file; hashes normalize CRLF; apply is all-or-nothing with CAS on both the source hash and the index bytes; the index never indexes itself
+mod.rs [AQ9L] @a7e7debd9cd5 F: Executes a Gate in ruler, static and exec phases and assembles the Report with governing ADRs and hints | R: src/ir.rs, src/lock.rs, src/engine/arch.rs, src/report/mod.rs | A: run, Report, CheckReport, Options, Status, Finding | S: A tampered ruler skips exec checks; results are reported in spec order even though static checks run in parallel; findings are capped at 50 per check; run is a locked symbol
+```
+
+**F** is the file's responsibility, **R** what must be read with it to change it safely, **A** what callers depend on, and **S** what you cannot infer from the code but must not break. `[AQ9L]` is Layer · Domain · Importance · Scale. `@a7e7debd9cd5` is the SHA-256 of the source the line describes.
+
+A prose summary rots silently. This one cannot, because meta-lang checks it like code:
+
+| Drift | Caught when | What the agent is told |
+|---|---|---|
+| **stale** | the file changed after its line was written | re-read it and rewrite the line (`meta index plan` gives the evidence) |
+| **missing** | a file in scope has no line | write one |
+| **invalid** | an `A` name the file neither declares nor uses, an `R` path that does not exist, a tag outside the dictionary, `S` over budget | fix the entry; **hallucinated APIs never enter the index** |
+| **orphan** | the file was deleted | `meta index rm` |
+
+Turn it on with one line in `gate.meta`; the Claude Code Stop hook then keeps the agent working until its knowledge of the code is current:
+
+```meta
+req COGNITION "Every Rust source file has a fresh, grounded Cognition Index entry" {
+  files "src/**/*.rs" must be indexed
+}
+```
+
+```console
+$ meta check --format agent          # after the agent edited src/store.rs
+    rule: files "src/**/*.rs" must be indexed
+    problem: cognition index drift: 1 stale
+    - src/store.rs: stale entry: source changed since it was described (@923db4bb2dd4 -> @72f80334d3de)
+$ meta index plan                    # evidence: source_sha, public symbols, imports, importers, current line
+$ meta index set src/store.rs --sha 72f80334d3de --tags PM8 \
+    --f "Owns the on-disk key store handle" --a Store,open,MAX_KEYS \
+    --s "Paths are stored verbatim; never canonicalize them"
+$ meta index impact src/store.rs     # who lists it in R, who imports it, which components consume it
+```
+
+Writes are all-or-nothing, compare-and-swap on the source hash you read and on the index file, and atomic. `meta contract <file>` now shows the file's line and the files that depend on it; `meta map` and the SessionStart hook deliver the whole index (chunked with cursors when it is large); the Workbench has a filterable **Cognition Index** view.
+
+### MCP server
+
+```sh
+meta mcp install claude-code   # or cursor, vscode, codex, all — writes `meta` on PATH, so the config is safe to commit
+```
+
+`meta mcp` exposes 11 tools over stdio: `meta_map`, `meta_contract`, `meta_check`, `meta_verify`, `meta_inspect`, and `meta_index_overview` / `_plan` / `_update` / `_search` / `_impact` / `_status`. Every tool runs the same `meta` binary, so an agent calling `meta_check` gets exactly the verdict CI and the Stop hook get.
+
+The Cognition Index adapts the per-file FRAS idea of [AOCI-CODE](https://github.com/aoci-spec/aoci-code) to meta-lang's deterministic gate: AOCI governs a model-written map through MCP workflows (and also indexes database schemas); meta-lang adds symbol and path grounding, a one-line gate, and ties each line to the components, ADRs, and contracts already in your spec.
 
 ---
 
@@ -233,11 +290,12 @@ Coding agents work best when orientation is fast, boundaries are machine-checked
 | Phase | Command | What it does |
 |---|---|---|
 | **1. Discover (brownfield)** | `meta scan` | Zero-config repo scan: manifests, module groups, Tarjan cycles, one-way edges, external deps, Git churn hotspots (`commits × LOC`), and **hidden temporal coupling** (co-change without imports). |
-| **2. Onboard** | `meta setup` | Scans the repo, generates a component-aware `gate.meta`, installs 5 Agent Skills (`meta-spec`, `meta-verify`, `meta-debug`, `meta-bind`, `meta-arch`), and prints a ready-to-paste reflexion-loop prompt. |
-| **3. Orient** | `meta map [--mermaid]` | Zero-source-read system map of components, boundaries, layers, ADRs, verified formal models, and protected ruler files. |
+| **2. Onboard** | `meta setup` | Scans the repo, generates a component-aware `gate.meta`, installs 6 Agent Skills (`meta-spec`, `meta-verify`, `meta-debug`, `meta-bind`, `meta-arch`, `meta-index`), and prints a ready-to-paste reflexion-loop prompt. |
+| **3. Orient** | `meta map [--mermaid]`<br>`meta index show` | Zero-source-read system map of components, boundaries, layers, ADRs, verified formal models, and protected ruler files, plus the whole Cognition Index. |
 | **4. Before editing** | `meta contract <file>` | Per-file edit contract: owning component & layer, forbidden imports, governing ADRs + `rejected_alternatives`, locked symbols/`@meta-label` states, and verify command. |
 | **5. Deep dive** | `meta inspect <id> --max-tokens 2500`<br>`meta history <id>` | Token-budgeted entity neighborhood inspector (with deterministic shedding & omitted ledger) and ADR + Git provenance history. |
 | **6. Reconcile** | `meta reconcile` | Compares declared `component`s against live source imports & Git co-change: file & public symbol coverage, agreements, divergences, absences, cohesion, and Robert Martin instability. |
+| **6½. Remember** | `meta index plan` → `meta index set` | Refresh the Cognition Index lines of the files you changed; `must be indexed` makes it part of the gate. |
 | **7. Verify & Gate** | `meta check --format agent`<br>`meta watch [--ndjson]` | Deterministic verification & execution gate (with ADR rationales, rejected alternatives, and tamper-proof `meta.lock`) or live continuous watcher. |
 | **8. Review & Explore** | `meta diff --base origin/main --pr-comment`<br>`meta serve` | Semantic contract diff with breaking-change classification + collapsible GitHub PR comments, and the zero-dependency live local Workbench UI. |
 
@@ -246,7 +304,8 @@ Coding agents work best when orientation is fast, boundaries are machine-checked
 ```sh
 meta hook install claude-code     # SessionStart (injects `meta map`), PreToolUse (ruler guard), Stop (quality gate)
 meta hook install git-pre-commit  # Managed repo-local Git pre-commit gate
-meta doctor                       # Read-only check of Git, spec, meta.lock, hooks, skills & PATH
+meta mcp install claude-code      # Register the MCP server (.mcp.json; also cursor, vscode, codex)
+meta doctor                       # Read-only check of Git, spec, meta.lock, hooks, skills, index, MCP & PATH
 meta doc                          # Built-in offline reference guides for humans and agents
 ```
 
@@ -297,6 +356,8 @@ Every save goes through a reviewable multi-file diff and an automatic snapshot. 
 | Tests real code against verified models (`bind` + trace shrinking + scaffolds) | | ✓ | | | ✓ |
 | Built-in live local Workbench (`serve`) + offline HTML export | | | ✓ (needs Node) | | ✓ (pure Rust) |
 | Agent Skills, Claude Code & Git hooks, LSP, offline `doc` | | ✓ | ✓ | partly | ✓ |
+| Agent-authored per-file index, hash-bound & grounded against real symbols (`meta.index`) | | | | | ✓ |
+| MCP server sharing the CLI's gate (`meta mcp`) | | | | | ✓ |
 
 When you need unbounded proofs or external solvers, `meta compile --emit tla` and `--emit smt2` export your models for TLC, Apalache, z3, or cvc5 (verified against TLC on all 144 fairness/temporal combinations in [`scripts/tlc-crosscheck.py`](scripts/tlc-crosscheck.py)).
 
@@ -315,15 +376,17 @@ cargo install --locked --git https://github.com/karamage/meta-lang meta-lang
 Inside any repository:
 
 ```sh
-meta setup                           # scan repo, scaffold gate.meta, install 5 Agent Skills & handoff prompt
+meta setup                           # scan repo, scaffold gate.meta, install 6 Agent Skills & handoff prompt
 meta verify                          # model-check formal types, laws, decision tables & state machines
 meta reconcile                       # check component coverage, divergences, cohesion & hidden co-change
+meta index plan                      # what the agent should describe in meta.index (then `meta index set`)
+meta mcp install claude-code         # expose map, contract, check & the index to your agent over MCP
 meta check --allow-ruler-changes     # run the gate while iterating on the spec
 meta lock                            # pin spec, protected files, locked symbols & @meta-label sections
 meta serve                           # open the live local Workbench at http://127.0.0.1:5273
 ```
 
-Exit codes for `meta check`: `0` (passed), `1` (failed), `2` (spec or usage error). This repository holds its own `meta` binary to that contract — plus 15 components, 2 ADRs, locked symbols, and a `@meta-label ruler-guard` — in [`gate.meta`](gate.meta).
+Exit codes for `meta check`: `0` (passed), `1` (failed), `2` (spec or usage error). This repository holds its own `meta` binary to that contract — plus 15 components, 4 ADRs, locked symbols, a `@meta-label ruler-guard`, and a fully indexed [`meta.index`](meta.index) — in [`gate.meta`](gate.meta).
 
 ---
 

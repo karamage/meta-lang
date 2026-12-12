@@ -4,6 +4,7 @@
 
 pub mod contract;
 pub mod diff;
+pub mod index;
 pub mod query;
 pub mod reconcile;
 pub mod scan;

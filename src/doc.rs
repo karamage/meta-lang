@@ -36,6 +36,11 @@ pub const TOPICS: &[DocTopic] = &[
         body: DOC_MODELS,
     },
     DocTopic {
+        slug: "index",
+        title: "Cognition Index: Agent-Authored, Hash-Bound System Knowledge",
+        body: DOC_INDEX,
+    },
+    DocTopic {
         slug: "workflow",
         title: "Day-to-Day Agent Loop, Trust Model & CI Gate",
         body: DOC_WORKFLOW,
@@ -229,6 +234,7 @@ const DOC_RULES: &str = r#"# Checks & Rules Reference
 - `files <glob> must have at most <N> lines`
 - `files <glob> must not import <target>, ...`
 - `files <glob> must have acyclic imports`
+- `files <glob> must be indexed [in "meta.index"]` (Cognition Index: fresh, grounded entry per file)
 - `layers ["low/**", "mid/**", "high/**"]`
 - `component <id> { owns ...; uses ...; forbids ... per <ADR>; lock symbol ...; lock label ...; verified_by ... }`
 - `added lines in <glob> must not contain <pattern>` (built-ins: `ESCAPE_HATCHES`, `TEST_SKIPS`, `DEBUG_LEFTOVERS`, `SECRETS`)
@@ -243,4 +249,43 @@ const DOC_RULES: &str = r#"# Checks & Rules Reference
 - `run "<cmd>" [timeout 2m] [expect ...]`
 - `cases "<cmd> {arg}" { | arg | stdout | exit | ... }`
 - `forall x in int(0, 100) runs 50 { run "..." }`
+"#;
+
+const DOC_INDEX: &str = r#"# Cognition Index (`meta.index`)
+
+One dense line per file, written by the coding agent from the actual source,
+so any agent in any later session knows the system before it starts searching:
+
+```text
+== src/engine/ ==
+mod.rs [KQ9L] @3fa9c1d2e4b5 F: Runs compiled gate checks in ruler, static, exec phases | R: src/ir.rs, src/lock.rs | A: run, Report | S: A tampered ruler skips exec checks
+```
+
+`[KQ9L]` = Layer, Domain, Importance (1-9), Scale (computed from the line
+count). `@3fa9c1d2e4b5` is the SHA-256 of the source the entry describes.
+
+## What meta checks (the machine contract)
+- **stale**: the source changed since the entry was written
+- **missing**: a file in scope has no entry
+- **invalid**: tags outside the dictionary, an `R` path that does not exist,
+  an `A` identifier the file neither declares nor uses, `S` over budget
+- **orphan**: the file no longer exists
+
+Gate it: `files "src/**" except "src/generated/**" must be indexed`.
+A Claude Code Stop hook then keeps the agent working until the index is true.
+
+## Commands
+- `meta index init` / `status` / `plan [files]` / `stats`
+- `meta index set <file> --sha <h> --tags KG7 --f .. --r .. --a .. --s ..`
+- `meta index apply batch.json` (all-or-nothing), `confirm`, `rm`
+- `meta index show [--max-tokens N --cursor K]` (chunked whole-index delivery)
+- `meta index search <terms>`, `meta index impact <file>`, `meta index fmt`
+- MCP: `meta mcp` exposes `meta_index_overview`, `meta_index_plan`,
+  `meta_index_update`, `meta_index_search`, `meta_index_impact`,
+  `meta_index_status` next to `meta_map`, `meta_contract`, `meta_check`.
+
+## Authority
+The model owns meaning; meta owns structure, grounding, freshness, and atomic
+writes. A green index means every entry is fresh and grounded, not that every
+sentence is true: review index diffs like code.
 "#;

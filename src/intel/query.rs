@@ -23,6 +23,22 @@ pub struct SystemMap {
     pub adrs: Vec<MapAdr>,
     pub formal_models: Vec<MapModel>,
     pub requirements: Vec<MapReq>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cognition: Option<MapCognition>,
+}
+
+/// Cognition Index coverage shown on the map.
+#[derive(Debug, Clone, Serialize)]
+pub struct MapCognition {
+    pub index: String,
+    pub entries: usize,
+    pub in_scope: usize,
+    pub fresh: usize,
+    pub stale: usize,
+    pub missing: usize,
+    pub invalid: usize,
+    pub index_tokens: usize,
+    pub compression: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -160,7 +176,28 @@ pub fn build_map(gate: &Gate, spec_rel: &str, root: &Path) -> SystemMap {
         adrs,
         formal_models,
         requirements,
+        cognition: map_cognition(gate, root),
     }
+}
+
+fn map_cognition(gate: &Gate, root: &Path) -> Option<MapCognition> {
+    let scope = crate::intel::index::resolve_scope(Some(gate), None);
+    if scope.implicit && !root.join(&scope.index).exists() {
+        return None;
+    }
+    let ws = crate::engine::workspace::Workspace::scan(root, "HEAD");
+    let (s, _, _) = crate::intel::index::stats(&ws, &scope);
+    Some(MapCognition {
+        index: s.index,
+        entries: s.entries,
+        in_scope: s.in_scope,
+        fresh: s.fresh,
+        stale: s.stale,
+        missing: s.missing,
+        invalid: s.invalid,
+        index_tokens: s.index_tokens,
+        compression: s.compression,
+    })
 }
 
 pub fn render_map_markdown(m: &SystemMap) -> String {
@@ -256,6 +293,13 @@ pub fn render_map_markdown(m: &SystemMap) -> String {
                 fm.kind, fm.name, fm.verdict
             ));
         }
+    }
+
+    if let Some(c) = &m.cognition {
+        out.push_str(&format!(
+            "\n## Cognition Index (`{}`)\n- {} entries, {} fresh of {} in scope; {} stale, {} missing, {} invalid\n- ~{} tokens ({:.1}x compression of the covered source). Read it with `meta index show` (or MCP `meta_index_overview`) before searching the code.\n",
+            c.index, c.entries, c.fresh, c.in_scope, c.stale, c.missing, c.invalid, c.index_tokens, c.compression
+        ));
     }
 
     if !m.requirements.is_empty() {

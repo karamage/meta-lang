@@ -996,6 +996,9 @@ pub enum FilesAssert {
     MaxLines(i64, Span),
     NotImport(Vec<Value>),
     AcyclicImports,
+    /// `must be indexed [in "meta.index"]`: every file has a fresh, valid
+    /// Cognition Index entry.
+    Indexed(Option<Value>),
 }
 
 #[derive(Clone, Debug, PartialEq)]

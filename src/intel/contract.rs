@@ -59,6 +59,8 @@ pub struct FileContract {
     pub locked_anchors: Vec<LockedAnchorState>,
     pub verifiers: Vec<String>,
     pub adrs: Vec<ContractAdr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cognition: Option<crate::intel::index::ContractCognition>,
     pub verify_command: String,
 }
 
@@ -298,6 +300,7 @@ pub fn build(gate: &Gate, spec_rel: &str, root: &Path, raw_file: &str) -> FileCo
         format!("meta check {spec_rel} --only {}", req_ids.join(","))
     };
 
+    let cognition = crate::intel::index::contract_view(&ws, gate, &file);
     FileContract {
         file,
         exists,
@@ -311,6 +314,7 @@ pub fn build(gate: &Gate, spec_rel: &str, root: &Path, raw_file: &str) -> FileCo
         locked_anchors,
         verifiers,
         adrs,
+        cognition,
         verify_command,
     }
 }
@@ -402,6 +406,30 @@ pub fn render_markdown(c: &FileContract) -> String {
                 out.push_str(&format!("  - *Rejected `{}`:* {}\n", r.slug, r.reason));
             }
         }
+    }
+
+    if let Some(cg) = &c.cognition {
+        out.push_str(&format!(
+            "\n## Cognition entry ({}, `{}`)\n",
+            cg.state, cg.index
+        ));
+        match &cg.entry {
+            Some(e) => out.push_str(&format!("`{e}`\n")),
+            None => out.push_str("(no entry yet)\n"),
+        }
+        for e in &cg.errors {
+            out.push_str(&format!("- fix: {e}\n"));
+        }
+        if !cg.dependents.is_empty() {
+            out.push_str(&format!(
+                "- Re-check after editing (they list this file in R): {}\n",
+                cg.dependents.join(", ")
+            ));
+        }
+        out.push_str(&format!(
+            "- After editing, update the entry: `meta index plan {}` then `meta index set {} ...`\n",
+            c.file, c.file
+        ));
     }
 
     out.push_str("\n## Verify after editing\n");

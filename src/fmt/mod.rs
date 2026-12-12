@@ -1062,6 +1062,10 @@ impl<'a> Printer<'a> {
                     FilesAssert::MaxLines(n, _) => format!("must have at most {n} lines"),
                     FilesAssert::NotImport(vs) => format!("must not import {}", self.values(vs)),
                     FilesAssert::AcyclicImports => "must have acyclic imports".to_string(),
+                    FilesAssert::Indexed(None) => "must be indexed".to_string(),
+                    FilesAssert::Indexed(Some(v)) => {
+                        format!("must be indexed in {}", self.value(v))
+                    }
                 };
                 self.out.push_str(&format!("files {s} {tail}"));
             }

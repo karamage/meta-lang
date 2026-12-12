@@ -31,6 +31,22 @@ spec meta-lang {
     governs syntax, sema, verify, ir, compile, lock, engine, report, emit, intel, serve, LAYERS
   }
 
+  adr COGNITION_INDEX "Agent-authored Cognition Index with machine-grounded validation" {
+    statement "Keep one model-written line per source file in meta.index (F/R/A/S + tags), bound to the source hash and validated against the workspace."
+    rationale "Agents re-learn the codebase every session; a dense, Git-versioned index carries that knowledge forward, and grounding A/R against real symbols and files stops hallucinated entries from entering it."
+    reject generated_summaries "Deriving F/S from ASTs, paths, or templates produces structure without meaning and duplicates what scan already knows."
+    reject vector_store_rag "An embedding store needs a service or runtime, breaks ZERO_RUNTIME, and cannot be reviewed in a diff."
+    reject separate_baseline_file "A side baseline of hashes drifts from the entries it certifies; the inline @hash keeps one source of truth."
+    governs engine, intel, COGNITION
+  }
+
+  adr MCP_PARITY "MCP tools run the same CLI kernel" {
+    statement "Every `meta mcp` tool executes the `meta` binary itself, so MCP and CLI share one implementation and one exit-code contract."
+    rationale "An agent calling meta_check must see exactly what CI and the Stop hook see; a second in-process code path would drift."
+    reject in_process_reimplementation "Duplicating command logic inside the server doubles the surface that must stay correct."
+    governs cli
+  }
+
   component style "Terminal Styling" {
     owns "src/style.rs"
     forbids diag, syntax, sema, verify, ir, compile, lock, engine, report, emit, intel, serve per LAYERED_COMPILER
@@ -126,8 +142,8 @@ spec meta-lang {
   }
 
   component cli "CLI Entrypoint, Driver, Formatter, LSP & Ops" {
-    doc "Top-level CLI binary, driver, canonical formatter, built-in LSP, offline docs, skills, and setup/watch/doctor."
-    owns "src/main.rs", "src/cli_ext.rs", "src/lib.rs", "src/driver.rs", "src/fmt/**", "src/lsp.rs", "src/init.rs", "src/skills.rs", "src/doc.rs", "src/ops.rs"
+    doc "Top-level CLI binary, driver, canonical formatter, built-in LSP and MCP servers, offline docs, skills, and setup/watch/doctor."
+    owns "src/main.rs", "src/cli_ext.rs", "src/cli_index.rs", "src/lib.rs", "src/driver.rs", "src/fmt/**", "src/lsp.rs", "src/mcp.rs", "src/index_ops.rs", "src/init.rs", "src/skills.rs", "src/doc.rs", "src/ops.rs"
     uses style, diag, syntax, sema, verify, ir, compile, lock, engine, report, emit, intel, serve, hook
   }
 
@@ -185,6 +201,11 @@ spec meta-lang {
       "src/serve/**",
     ]
     files rust must have acyclic imports
+  }
+
+  req COGNITION "Every Rust source file has a fresh, grounded Cognition Index entry" per COGNITION_INDEX {
+    doc "After changing a file, re-read it and refresh its line in meta.index (`meta index plan`, then `meta index set`)."
+    files rust must be indexed
   }
 
   req EDITOR "The VS Code extension stays wired to .meta files" {

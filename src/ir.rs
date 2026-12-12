@@ -12,6 +12,9 @@ use crate::sema::SemanticModel;
 use crate::syntax::ast::BindProtocol;
 use crate::verify::{DecisionVector, ProofCertificate, VerifiedDecision, VerifiedMachine};
 
+/// Default location of the Cognition Index, relative to the gate root.
+pub const DEFAULT_INDEX: &str = "meta.index";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Tier {
@@ -261,6 +264,9 @@ impl Check {
             CheckKind::AcyclicImports { .. } => {
                 "Break the dependency cycle by extracting shared types or inverting one edge.".into()
             }
+            CheckKind::Indexed { index, .. } => format!(
+                "Re-read each listed file and rewrite its entry in `{index}`: `meta index plan` prints the evidence (hash, symbols, imports, dependents) and `meta index set <file> --tags .. --f ..` (or the MCP tool `meta_index_update`) writes it. Describe the code as it is now; never re-stamp an entry you have not re-read."
+            ),
             CheckKind::Json { path, .. } => {
                 format!("Update `{path}` so every structured JSON contract rule holds.")
             }
@@ -429,6 +435,11 @@ pub enum CheckKind {
     AcyclicImports {
         files: FileSet,
     },
+    /// Every selected file has a fresh, valid entry in the Cognition Index.
+    Indexed {
+        files: FileSet,
+        index: String,
+    },
     Layers {
         layers: Vec<LayerSpec>,
     },
@@ -490,6 +501,7 @@ impl CheckKind {
             CheckKind::MaxLines { .. } => "max_lines",
             CheckKind::NoImport { .. } => "no_import",
             CheckKind::AcyclicImports { .. } => "acyclic_imports",
+            CheckKind::Indexed { .. } => "indexed",
             CheckKind::Layers { .. } => "layers",
             CheckKind::ComponentForbid { .. } => "component_forbid",
             CheckKind::LockSymbol { .. } => "lock_symbol",

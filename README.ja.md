@@ -78,8 +78,52 @@
 | **セッションを跨ぐと却下済みの案をエージェントが再提案する** | `adr` に `rationale` と `reject`（却下済み代替案）を記録し、違反時に再提案禁止を明示。 |
 | **テストを通すためにエージェントがテスト側を改ざんする** | `protect`＋SHA-256 `meta.lock`＋`PreToolUse` ガード（`claude-guard`）で物差し自体を保護。 |
 | **仕様そのものの抜け漏れ・競合に気づけない** | `meta verify` が実装前に決定表・並行競合・デッドロック・LTL 活性・Markov SLA を形式証明。 |
+| **セッションごとにエージェントがコードベースを読み直す** | **Cognition Index**（`meta.index`）がファイルごとにエージェント自身が書いた 1 行を保持し、ソースのハッシュに束縛。ファイルを編集すると、読み直して書き直すまでその行は stale となりゲートが落ちる。**MCP**（`meta mcp`）でも配信。 |
 
 **`AGENTS.md`** には「編集前に `meta contract <file>`、編集後に `meta check --format agent` を実行する」という最小限の導線だけを書き、実際のルール強制と検証は `meta-lang` の**決定論的ハーネス**に任せる構成が最適です。
+
+---
+
+## Cognition Index: エージェントが毎回忘れる「システムの理解」を、ゲートで正しく保つ
+
+コーディングエージェントは新しいセッションのたびに同じファイルを読み直し、各ファイルの役割を調べ直します。`meta.index` はその理解を一度だけ書き残す仕組みです。**ファイルごとに 1 行**、エージェントが実際のソースから書き、Git でバージョン管理し、毎セッションの最初に読みます。以下は meta-lang 自身のインデックスです（84 ファイル・44,143 行の Rust を約 6,200 トークンで記述、**圧縮率 63 倍**）。
+
+```text
+== src/engine/ ==
+mod.rs [AQ9L] @a7e7debd9cd5 F: Executes a Gate in ruler, static and exec phases and assembles the Report with governing ADRs and hints | R: src/ir.rs, src/lock.rs, src/engine/arch.rs, src/report/mod.rs | A: run, Report, CheckReport, Options, Status, Finding | S: A tampered ruler skips exec checks; results are reported in spec order even though static checks run in parallel; findings are capped at 50 per check; run is a locked symbol
+```
+
+**F** はファイルの責務、**R** は安全に変更するために一緒に読むべきファイル、**A** は呼び出し側が依存する API、**S** はコードから推測できないが壊してはいけない制約です。`[AQ9L]` はレイヤー・ドメイン・重要度・規模、`@a7e7debd9cd5` は記述対象ソースの SHA-256 です。
+
+自然言語の要約は気づかないうちに古くなりますが、この行は meta-lang がコードと同じように検査します。
+
+| ドリフト | 検出条件 | エージェントへの指示 |
+|---|---|---|
+| **stale** | 行を書いた後にファイルが変更された | 読み直して行を書き直す（根拠は `meta index plan` が出力） |
+| **missing** | 対象範囲のファイルに行がない | 行を書く |
+| **invalid** | ファイル内で宣言も使用もされていない `A` の名前、存在しない `R` のパス、辞書にないタグ、上限超過の `S` | エントリを直す。**存在しない API はインデックスに入らない** |
+| **orphan** | ファイルが削除された | `meta index rm` |
+
+`gate.meta` に 1 行足すだけで有効になります。Claude Code の Stop フックが、コードの理解が最新になるまでエージェントの作業を続けさせます。
+
+```meta
+req COGNITION "Every Rust source file has a fresh, grounded Cognition Index entry" {
+  files "src/**/*.rs" must be indexed
+}
+```
+
+```sh
+meta index plan                      # 根拠つき作業キュー（source_sha・公開シンボル・import・被 import・現在の行）
+meta index set src/store.rs --sha 72f80334d3de --tags PM8 --f "..." --a Store,open --s "..."
+meta index impact src/store.rs       # R で参照しているファイル・import 元・利用コンポーネント
+meta mcp install claude-code         # MCP サーバーを .mcp.json に登録（cursor / vscode / codex も可）
+```
+
+書き込みは全件成功か全件失敗のどちらかで、読んだソースのハッシュとインデックスファイル自体の両方に対する compare-and-swap、一時ファイルからの rename による原子的な置き換えで行います。`meta contract <file>` はそのファイルの行と依存元を表示し、`meta map` と SessionStart フックはインデックス全体を配信します（大きい場合はカーソル付きで分割）。Workbench には絞り込み可能な **Cognition Index** ビューがあります。
+
+`meta mcp` は stdio で 11 個のツール（`meta_map`・`meta_contract`・`meta_check`・`meta_verify`・`meta_inspect`・`meta_index_overview` / `_plan` / `_update` / `_search` / `_impact` / `_status`）を公開します。すべてのツールは同じ `meta` バイナリを実行するので、`meta_check` の判定は CI や Stop フックの判定と一致します。
+
+Cognition Index は [AOCI-CODE](https://github.com/aoci-spec/aoci-code) のファイル単位 FRAS の考え方を、meta-lang の決定論的ゲートに合わせて取り込んだものです。AOCI はモデルが書いたマップを MCP ワークフローで管理し、データベーススキーマも索引化します。meta-lang はシンボルとパスによる裏付け検査と 1 行のゲートを加え、各行を仕様内のコンポーネント・ADR・コントラクトと結び付けます。
 
 ---
 
@@ -167,18 +211,20 @@ ESCROW_BUG=1 meta check examples/escrow/escrow.meta
 | フェーズ | コマンド | 役割 |
 |---|---|---|
 | **1. 既存コード分析** | `meta scan` | 設定ゼロでリポジトリを解析。モジュール群・循環依存・片方向境界・外部依存・Git 変更ホットスポット・**インポートなしの隠れた共変更（co-change）**を抽出。 |
-| **2. 初期導入** | `meta setup` | スキャン結果から `gate.meta` を生成し、5 つの Agent Skills（`meta-spec`, `meta-verify`, `meta-debug`, `meta-bind`, `meta-arch`）を導入、引き継ぎプロンプトを出力。 |
+| **2. 初期導入** | `meta setup` | スキャン結果から `gate.meta` を生成し、6 つの Agent Skills（`meta-spec`, `meta-verify`, `meta-debug`, `meta-bind`, `meta-arch`, `meta-index`）を導入、引き継ぎプロンプトを出力。 |
 | **3. 全体把握** | `meta map [--mermaid]` | ソースを読まずにシステム全体のコンポーネント・境界・ADR・形式モデル一覧を把握。 |
 | **4. 編集前確認** | `meta contract <file>` | 編集対象ファイルの禁止インポート・ロック済みシグネチャ・`@meta-label`・関連 ADR・検証コマンドを表示。 |
 | **5. 詳細調査** | `meta inspect <id> --max-tokens 2500`<br>`meta history <id>` | トークン予算内でエンティティ詳細と省略項目一覧を取得、さらに ADR と Git 履歴を確認。 |
 | **6. 実態突合** | `meta reconcile` | 宣言した `component` と実際のインポート・Git 共変更を突合し、カバレッジ・逸脱・凝集度・不安定度を報告。 |
+| **6½. 理解の更新** | `meta index plan` → `meta index set` | 変更したファイルの Cognition Index の行を書き直す。`must be indexed` でゲートの一部になる。 |
 | **7. ゲート実行** | `meta check --format agent`<br>`meta watch [--ndjson]` | 決定論的ゲート検証（またはファイル変更監視によるライブ検証）。 |
 | **8. レビュー＆可視化** | `meta diff --base origin/main --pr-comment`<br>`meta serve` | 破壊的変更を分類する仕様差分＆PR コメント出力と、ローカル Workbench UI の起動。 |
 
 ```sh
 meta hook install claude-code     # SessionStart (`meta map` 注入) / PreToolUse (改ざん防止) / Stop (ゲート強制)
 meta hook install git-pre-commit  # Git pre-commit フックを安全に導入
-meta doctor                       # Git・仕様・meta.lock・フック・Skills・PATH の健全性診断
+meta mcp install claude-code      # MCP サーバーを登録（.mcp.json。cursor / vscode / codex も可）
+meta doctor                       # Git・仕様・meta.lock・フック・Skills・インデックス・MCP・PATH の健全性診断
 meta doc                          # オフライン内蔵リファレンス
 ```
 
@@ -216,6 +262,8 @@ meta doc                          # オフライン内蔵リファレンス
 | 検証済みモデルに対する実コード適合テスト（自動縮小＆雛形生成） | | ✓ | | | ✓ |
 | 組み込みローカル Workbench（`serve`）＆静的 HTML 出力 | | | ✓（Node必須） | | ✓（純Rust） |
 | Agent Skills・Claude Code / Git フック・LSP・内蔵 `doc` | | ✓ | ✓ | 一部 | ✓ |
+| エージェントが書くファイル単位のインデックス（ハッシュ束縛・実シンボルで検証）`meta.index` | | | | | ✓ |
+| CLI と同じゲートを共有する MCP サーバー（`meta mcp`） | | | | | ✓ |
 
 ---
 
@@ -233,6 +281,8 @@ cargo install --locked --git https://github.com/karamage/meta-lang meta-lang
 meta setup                           # リポジトリ解析・gate.meta 生成・Agent Skills 導入
 meta verify                          # 型・法則・決定表・状態機械をミリ秒で形式検証
 meta reconcile                       # コンポーネント被覆率・逸脱・隠れた共変更を確認
+meta index plan                      # meta.index に書くべきファイルと根拠を表示（続けて `meta index set`）
+meta mcp install claude-code         # map・contract・check・インデックスを MCP でエージェントに公開
 meta check --allow-ruler-changes     # 仕様編集中にゲートを実行
 meta lock                            # 仕様・保護ファイル・ロック済みシグネチャ＆ラベルを固定
 meta serve                           # ローカル Workbench を http://127.0.0.1:5273 で起動

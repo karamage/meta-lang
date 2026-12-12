@@ -241,6 +241,7 @@ code, pre { font-family: var(--mono); }
         <div class="nav-item" data-view="models" data-facet="model"><span>Formal Models</span><span class="badge" id="cnt-models">0</span></div>
         <div class="nav-item" data-view="check" data-facet="gate"><span>Health Check</span><span class="badge" id="cnt-check">0</span></div>
         <div class="nav-item" data-view="contract" data-facet="arch"><span>Edit Contract</span><span class="badge" id="cnt-files">0</span></div>
+        <div class="nav-item" data-view="index" data-facet="gate"><span>Cognition Index</span><span class="badge" id="cnt-index">—</span></div>
         <div class="nav-item" data-view="reconcile" data-facet="arch"><span>Reconcile &amp; Scan</span><span class="badge" id="cnt-cov">—</span></div>
         <div class="nav-item" data-view="adrs" data-facet="adr"><span>Decisions (ADRs)</span><span class="badge" id="cnt-adrs">0</span></div>
         <div class="nav-item" data-view="spec" data-facet="gate"><span>Spec (.meta)</span><span class="badge">src</span></div>
@@ -313,6 +314,13 @@ function renderChrome() {
   const pct = d.reconcile.total_source_files ? Math.round((d.reconcile.modeled_files / d.reconcile.total_source_files) * 100) + '%' : '—';
   document.getElementById('cnt-cov').textContent = pct;
   document.getElementById('cnt-adrs').textContent = d.adrs.length;
+  const ci = document.getElementById('cnt-index');
+  if (d.cognition) {
+    const st = d.cognition.stats;
+    const drift = st.stale + st.missing + st.invalid + st.orphan;
+    ci.textContent = drift ? `${drift} drift` : `${st.fresh} ok`;
+    ci.className = 'badge' + (drift ? ' bad' : '');
+  } else { ci.textContent = 'off'; }
 }
 
 function renderExplorer() {
@@ -371,6 +379,7 @@ function renderView() {
   else if (S.view === 'models') m.innerHTML = viewModels();
   else if (S.view === 'check') m.innerHTML = viewCheck();
   else if (S.view === 'contract') { m.innerHTML = viewContract(); loadLiveContract(); }
+  else if (S.view === 'index') m.innerHTML = viewIndex();
   else if (S.view === 'reconcile') m.innerHTML = viewReconcile();
   else if (S.view === 'adrs') m.innerHTML = viewAdrs();
   else if (S.view === 'spec') m.innerHTML = viewSpec();
@@ -666,6 +675,53 @@ async function loadLiveContract() {
   } else if (sp) {
     sp.innerHTML = `<div class="card-body sub">Live source viewer available in \`meta serve\` local mode.</div>`;
   }
+}
+
+function viewIndex() {
+  const c = S.data.cognition;
+  let html = `<div class="h1">Cognition Index <span class="sub">one agent-authored line per file · hash-bound · grounded</span></div>`;
+  if (!c) return html + `<div class="card"><div class="card-body sub">No Cognition Index yet. Add <code>files "src/**" must be indexed</code> to the spec, then run <code>meta index plan</code> and let your agent write the entries (<code>meta index set</code> or the MCP tool <code>meta_index_update</code>).</div></div>`;
+  const st = c.stats;
+  const pct = st.in_scope ? Math.round((st.fresh / Math.max(st.in_scope, st.entries)) * 100) : 0;
+  const q = (S.indexQuery || '').toLowerCase();
+  const only = S.indexState || 'all';
+  const rows = c.entries.filter(e => (only === 'all' || e.state === only) &&
+    (!q || (e.path + ' ' + e.f + ' ' + e.a.join(' ') + ' ' + (e.s || '') + ' ' + e.r.join(' ')).toLowerCase().includes(q)));
+  html += `<div class="kpi-row">
+    <div class="kpi gate"><div class="kpi-label">Fresh</div><div class="kpi-val">${st.fresh}/${Math.max(st.in_scope, st.entries)}</div><div class="meter"><i style="width:${pct}%"></i></div></div>
+    <div class="kpi forbid"><div class="kpi-label">Stale · Missing</div><div class="kpi-val">${st.stale} · ${st.missing}</div></div>
+    <div class="kpi adr"><div class="kpi-label">Invalid · Orphan</div><div class="kpi-val">${st.invalid} · ${st.orphan}</div></div>
+    <div class="kpi arch"><div class="kpi-label">Covered Source</div><div class="kpi-val">${st.covered_lines.toLocaleString()} <span class="sub">lines</span></div></div>
+    <div class="kpi model"><div class="kpi-label">Index Size</div><div class="kpi-val">~${st.index_tokens.toLocaleString()} <span class="sub">tok</span></div></div>
+    <div class="kpi"><div class="kpi-label">Compression</div><div class="kpi-val">${st.compression.toFixed(1)}×</div></div>
+  </div>`;
+  const chip = (k, label) => `<button class="btn-light${only===k?' active':''}" onclick="S.indexState='${k}';renderView()">${label}</button>`;
+  html += `<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+    ${chip('all','All')}${chip('fresh','Fresh')}${chip('stale','Stale')}${chip('invalid','Invalid')}
+    <input id="index-q" class="btn-light" style="flex:1;min-width:220px;text-align:left" placeholder="Filter by path, responsibility, API, constraint…" value="${esc(S.indexQuery||'')}" oninput="S.indexQuery=this.value;renderView();setTimeout(()=>{const i=document.getElementById('index-q');if(i){i.focus();i.setSelectionRange(i.value.length,i.value.length);}},0)">
+    <span class="sub">${rows.length} shown · ${esc(st.index)}</span></div>`;
+  if (c.missing.length && (only === 'all')) {
+    html += `<div class="card"><div class="card-head"><span>Missing entries (${c.missing.length})</span><span class="sub">meta index plan</span></div><div class="card-body">${c.missing.slice(0,60).map(m=>`<span class="tag forbid">${esc(m)}</span>`).join('')}${c.missing.length>60?` <span class="sub">+${c.missing.length-60} more</span>`:''}</div></div>`;
+  }
+  const stateTag = e => e.state === 'fresh' ? '<span class="tag ok">fresh</span>' : e.state === 'stale' ? '<span class="tag forbid">stale</span>' : '<span class="tag warn">invalid</span>';
+  const groups = {};
+  for (const e of rows) { const d = e.path.includes('/') ? e.path.slice(0, e.path.lastIndexOf('/') + 1) : './'; (groups[d] = groups[d] || []).push(e); }
+  for (const dir of Object.keys(groups).sort()) {
+    html += `<div class="card"><div class="card-head"><span>${esc(dir)}</span><span class="sub">${groups[dir].length}</span></div><div class="card-body" style="padding:0">
+      <table class="tbl"><thead><tr><th style="width:22%">File</th><th style="width:7%">Tags</th><th>F · R · A · S</th><th style="width:7%">State</th></tr></thead><tbody>
+      ${groups[dir].map(e => `<tr>
+        <td><a href="javascript:void(0)" onclick="S.selectedFile='${esc(e.path)}';go('contract')"><b>${esc(e.path.slice(dir === './' ? 0 : dir.length))}</b></a><div class="sub">@${esc(e.hash)}</div></td>
+        <td><span class="tag model" title="${esc(e.layer)} · ${esc(e.domain)} · importance ${e.importance}">${esc(e.tags)}</span></td>
+        <td><div>${esc(e.f)}</div>
+          ${e.r.length ? `<div class="sub" style="margin-top:3px">R ${e.r.map(r=>`<a href="javascript:void(0)" onclick="S.indexQuery='${esc(r)}';renderView()">${esc(r)}</a>`).join(', ')}</div>` : ''}
+          ${e.a.length ? `<div style="margin-top:3px">${e.a.map(a=>`<span class="tag">${esc(a)}</span>`).join('')}</div>` : ''}
+          ${e.s ? `<div style="margin-top:4px;border-left:3px solid var(--facet-adr);padding-left:7px"><b>S</b> ${esc(e.s)}</div>` : ''}
+          ${e.errors.map(x=>`<div class="sub" style="color:var(--forbid)">✕ ${esc(x)}</div>`).join('')}
+        </td>
+        <td>${stateTag(e)}</td></tr>`).join('')}
+      </tbody></table></div></div>`;
+  }
+  return html;
 }
 
 function viewReconcile() {

@@ -2,6 +2,26 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.1.3] - 2026-12-12
+
+The Cognition Index and an MCP server, after a study of [AOCI-CODE](https://github.com/aoci-spec/aoci-code): agents now keep a persistent, Git-versioned, one-line-per-file description of the codebase that the gate keeps true.
+
+### Cognition Index (`meta.index`)
+- **Format:** one line per file, `name [LDIS] @sha256:12 F: ... | R: ... | A: ... | S: ...` (function, read-together relations, API, non-obvious constraints), grouped by `== dir/ ==` sections and rendered canonically. Tag dictionary and `S` budgets live in the index header; field limits belong to the binary.
+- **Machine contract:** entries are bound to the CRLF-normalized SHA-256 of their source (**stale** on change), every `R` path must exist, every `A` identifier must be declared in or used by the file's code (hallucinated APIs are rejected), tags must come from the dictionary, the scale tag is computed from the line count, and `S` is budgeted by importance. Drift is reported as stale / missing / invalid / orphan.
+- **Gate:** `files <glob> must be indexed [in "<path>"]` (new check kind `indexed`).
+- **`meta index`:** `init`, `status`, `plan` (work queue with `source_sha`, public symbols, imports, importers, owning component and current entry; stale first, then by fan-in), `set`, `apply` (JSON batch), `confirm`, `rm`, `show` (token-budgeted chunks with cursors and an index identity), `impact` (reverse closure over `R`, importers, consumer components), `search`, `stats` (coverage and compression), `fmt`.
+- **Safe writes:** all-or-nothing batches, compare-and-swap on the source hash the author read and on the index file, atomic temp-file rename.
+- **Integration:** `meta contract` shows the file's entry, its state, and the files that list it in `R`; `meta map` reports index coverage; the Claude Code SessionStart hook injects the whole index when it fits in 8,000 tokens; `meta doctor` reports index drift; the Workbench (`meta serve`, `--emit workbench`) has a filterable Cognition Index view and `/api/index`.
+- New Agent Skill `meta-index`, offline guide `meta doc index`, and the `indexed` keyword in the VS Code grammar.
+
+### MCP server (`meta mcp`)
+- stdio JSON-RPC server (protocol 2025-06-18, 2025-03-26, 2024-11-05) with 11 tools: `meta_map`, `meta_contract`, `meta_check`, `meta_verify`, `meta_inspect`, `meta_index_overview`, `meta_index_plan`, `meta_index_update`, `meta_index_search`, `meta_index_impact`, `meta_index_status`. Every tool runs the `meta` binary itself, so MCP, CLI, CI and hooks share one verdict.
+- `meta mcp install <claude-code|cursor|vscode|codex|all>` merges a server entry into the project's MCP config using `meta` on PATH, so the file is portable and safe to commit (`--absolute` pins this binary instead). `meta mcp tools` lists the catalogue.
+
+### Self-hosting
+- `gate.meta` gains the `COGNITION_INDEX` and `MCP_PARITY` ADRs (with rejected alternatives) and `req COGNITION`; this repository ships a fully indexed [`meta.index`](meta.index): 84 files, 44,143 lines, ~6,200 tokens (63x compression).
+
 ## [0.1.2] - 2026-12-11
 
 Source-bound architecture modeling, Architectural Decision Records (`adr`) with rejected alternatives, formatter-invariant signature & `@meta-label` locking, brownfield codebase intelligence, and a zero-dependency live local Workbench (`meta serve`), inspired by [AEL](https://github.com/0xff-ai/ael).
