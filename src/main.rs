@@ -1,4 +1,5 @@
 mod cli_ext;
+mod cli_index;
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -64,6 +65,8 @@ enum Cmd {
     Map(cli_ext::MapArgs),
     /// Print per-file edit obligations (forbidden imports, locked symbols, ADRs, verifiers) before editing.
     Contract(cli_ext::ContractArgs),
+    /// Cognition Index: agent-authored, hash-bound, grounded one-line-per-file system knowledge.
+    Index(cli_index::IndexArgs),
     /// Inspect any component, ADR, requirement, or formal model within a token budget.
     Inspect(cli_ext::InspectArgs),
     /// Show decision rationale, rejected alternatives, and Git provenance for an entity.
@@ -82,6 +85,8 @@ enum Cmd {
     Serve(cli_ext::ServeArgs),
     /// Start the built-in Language Server Protocol (JSON-RPC 2.0) server over stdio.
     Lsp,
+    /// Start the Model Context Protocol server over stdio, or `meta mcp install <host>` to register it.
+    Mcp(McpArgs),
     /// Pin the spec, protected files, locked symbols, and `@meta-label` sections in meta.lock.
     Lock(LockArgs),
     /// Format .meta files canonically.
@@ -91,6 +96,32 @@ enum Cmd {
     /// Agent & Git hook integrations (Claude Code, git pre-commit).
     #[command(subcommand)]
     Hook(HookCmd),
+}
+
+#[derive(Args)]
+struct McpArgs {
+    /// Spec the tools operate on.
+    #[arg(long, default_value = DEFAULT_SPEC, global = true)]
+    spec: PathBuf,
+    /// Repository root (default: the spec's directory).
+    #[arg(long, global = true)]
+    root: Option<PathBuf>,
+    #[command(subcommand)]
+    action: Option<McpAction>,
+}
+
+#[derive(Subcommand)]
+enum McpAction {
+    /// Register the server in project MCP config: claude-code (.mcp.json), cursor, vscode, codex, or all.
+    Install {
+        #[arg(value_parser = meta_lang::mcp::INSTALL_TARGETS)]
+        target: String,
+        /// Use this binary's absolute path instead of `meta` on PATH (not portable across machines).
+        #[arg(long)]
+        absolute: bool,
+    },
+    /// List the tools the server exposes.
+    Tools,
 }
 
 #[derive(Args)]
@@ -299,6 +330,7 @@ fn main() -> ExitCode {
         Cmd::Reconcile(a) => cli_ext::cmd_reconcile(a, color_out, color_err),
         Cmd::Map(a) => cli_ext::cmd_map(a, color_err),
         Cmd::Contract(a) => cli_ext::cmd_contract(a, color_err),
+        Cmd::Index(a) => cli_index::cmd_index(a, color_out, color_err),
         Cmd::Inspect(a) => cli_ext::cmd_inspect(a, color_err),
         Cmd::History(a) => cli_ext::cmd_history(a, color_err),
         Cmd::Diff(a) => cli_ext::cmd_diff(a, color_err),
@@ -311,6 +343,7 @@ fn main() -> ExitCode {
             Ok(()) => EXIT_PASS,
             Err(e) => fail(&format!("lsp error: {e}"), color_err),
         },
+        Cmd::Mcp(a) => cmd_mcp(a, color_out, color_err),
         Cmd::Lock(a) => cmd_lock(a, color_err),
         Cmd::Fmt(a) => cmd_fmt(a, color_err),
         Cmd::Init(a) => cmd_init(a, color_out),
@@ -325,6 +358,60 @@ fn main() -> ExitCode {
         }
     };
     ExitCode::from(code)
+}
+
+fn cmd_mcp(a: McpArgs, color_out: bool, color_err: bool) -> u8 {
+    use meta_lang::mcp;
+    match a.action {
+        None => match mcp::Server::new(&a.spec, a.root.as_deref()).serve_stdio() {
+            Ok(()) => EXIT_PASS,
+            Err(e) => fail(&format!("mcp error: {e}"), color_err),
+        },
+        Some(McpAction::Tools) => {
+            for t in mcp::tools() {
+                println!(
+                    "{:<22} {}",
+                    t["name"].as_str().unwrap_or(""),
+                    t["description"].as_str().unwrap_or("")
+                );
+            }
+            EXIT_PASS
+        }
+        Some(McpAction::Install { target, absolute }) => {
+            let root = a.root.clone().unwrap_or_else(|| {
+                a.spec
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."))
+            });
+            let command = if absolute {
+                std::env::current_exe()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| "meta".into())
+            } else {
+                "meta".to_string()
+            };
+            let spec_rel = a
+                .spec
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(DEFAULT_SPEC)
+                .to_string();
+            match mcp::install(&root, &target, &command, &spec_rel) {
+                Ok(lines) => {
+                    for l in lines {
+                        println!("{} {l}", paint("ok", Tone::Ok, color_out));
+                    }
+                    println!(
+                        "Restart the agent (or reload MCP servers) so it picks up `meta-lang`."
+                    );
+                    EXIT_PASS
+                }
+                Err(e) => fail(&e, color_err),
+            }
+        }
+    }
 }
 
 pub(crate) fn fail(msg: &str, color: bool) -> u8 {

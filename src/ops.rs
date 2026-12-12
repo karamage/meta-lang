@@ -102,7 +102,8 @@ pub fn run_setup(root: &Path, opts: &SetupOptions, color: bool) -> Result<SetupS
          2. Refine the `component` and `adr` blocks in `{spec_rel}` with real `uses`, `forbids ... per <ADR>`, and `rejected_alternatives`.\n\
          3. Run `meta reconcile` to verify component ownership coverage and eliminate unintended divergences.\n\
          4. Add a formal `decision` table or `machine` for our highest-risk stateful or branching logic, and run `meta verify`.\n\
-         5. Run `meta check --allow-ruler-changes` until green, then hand back to me so I can review via `meta serve` and run `meta lock`.",
+         5. Build the Cognition Index: add `files \"src/**\" must be indexed` (adjust the glob), then work through `meta index plan` and write one line per file with `meta index set` (read each file first; see the `meta-index` skill).\n\
+         6. Run `meta check --allow-ruler-changes` until green, then hand back to me so I can review via `meta serve` and run `meta lock`.",
         scan_rep.source_files,
         scan_rep.groups.len()
     );
@@ -386,7 +387,87 @@ pub fn run_doctor(spec: &Path, root_override: Option<&Path>) -> DoctorReport {
         },
     });
 
-    // 7. `meta` on PATH
+    // 7. Cognition Index
+    let scope = crate::intel::index::resolve_scope(compiled_gate.as_ref(), None);
+    if !scope.implicit || root.join(&scope.index).exists() {
+        let ws = engine::workspace::Workspace::scan(&root, "HEAD");
+        let a = crate::intel::index::audit(&ws, &scope);
+        let (status, detail) = if !a.exists {
+            (
+                "warn",
+                format!(
+                    "`{}` missing; run `meta index init` then `meta index plan`",
+                    scope.index
+                ),
+            )
+        } else if a.is_clean() {
+            (
+                "ok",
+                format!(
+                    "`{}` aligned: {} fresh entries, {:.1}x compression",
+                    scope.index,
+                    a.fresh.len(),
+                    a.coverage.compression()
+                ),
+            )
+        } else {
+            (
+                "warn",
+                format!(
+                    "`{}` drift: {} stale, {} missing, {} invalid, {} orphan (run `meta index plan`)",
+                    scope.index,
+                    a.stale.len(),
+                    a.missing.len(),
+                    a.invalid.len(),
+                    a.orphan.len()
+                ),
+            )
+        };
+        checks.push(DoctorItem {
+            name: "cognition-index",
+            status,
+            detail,
+        });
+    } else {
+        checks.push(DoctorItem {
+            name: "cognition-index",
+            status: "warn",
+            detail: "not set up (add `files \"src/**\" must be indexed`, then `meta index plan`)"
+                .into(),
+        });
+    }
+
+    // 8. MCP registration
+    let mcp_files = [
+        ".mcp.json",
+        ".cursor/mcp.json",
+        ".vscode/mcp.json",
+        ".codex/config.toml",
+    ];
+    let registered: Vec<&str> = mcp_files
+        .iter()
+        .copied()
+        .filter(|f| {
+            std::fs::read_to_string(root.join(f))
+                .ok()
+                .is_some_and(|t| t.contains(crate::mcp::SERVER_NAME))
+        })
+        .collect();
+    checks.push(DoctorItem {
+        name: "mcp",
+        status: if registered.is_empty() { "warn" } else { "ok" },
+        detail: if registered.is_empty() {
+            "MCP server not registered (run `meta mcp install claude-code`)".into()
+        } else {
+            format!(
+                "`{}` registered in {}",
+                crate::mcp::SERVER_NAME,
+                registered.join(", ")
+            )
+        },
+    });
+
+    // 9. `meta` on PATH
     let on_path = Command::new("which")
         .arg("meta")
         .output()

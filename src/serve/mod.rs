@@ -48,6 +48,85 @@ pub struct WorkbenchSnapshot {
     pub files: Vec<String>,
     pub contracts: std::collections::BTreeMap<String, contract::FileContract>,
     pub machines: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cognition: Option<CognitionSnapshot>,
+}
+
+/// The Cognition Index as the Workbench shows it.
+#[derive(Debug, Serialize)]
+pub struct CognitionSnapshot {
+    pub stats: crate::intel::index::Stats,
+    pub entries: Vec<CognitionRow>,
+    pub missing: Vec<String>,
+    pub orphan: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CognitionRow {
+    pub path: String,
+    pub tags: String,
+    pub layer: String,
+    pub domain: String,
+    pub importance: u8,
+    pub hash: String,
+    pub f: String,
+    pub r: Vec<String>,
+    pub a: Vec<String>,
+    pub s: Option<String>,
+    /// `fresh`, `stale` or `invalid`.
+    pub state: &'static str,
+    pub errors: Vec<String>,
+}
+
+pub fn cognition_snapshot(gate: &Gate, root: &Path) -> Option<CognitionSnapshot> {
+    use crate::intel::index;
+    let scope = index::resolve_scope(Some(gate), None);
+    if scope.implicit && !root.join(&scope.index).exists() {
+        return None;
+    }
+    let ws = engine::workspace::Workspace::scan(root, "HEAD");
+    let (stats, audit, idx) = index::stats(&ws, &scope);
+    let stale: std::collections::BTreeSet<&str> =
+        audit.stale.iter().map(|s| s.path.as_str()).collect();
+    let invalid: std::collections::BTreeMap<&str, &Vec<String>> = audit
+        .invalid
+        .iter()
+        .map(|i| (i.path.as_str(), &i.errors))
+        .collect();
+    let entries = idx
+        .entries
+        .values()
+        .filter(|e| !audit.orphan.iter().any(|o| o.path == e.path))
+        .map(|e| CognitionRow {
+            path: e.path.clone(),
+            tags: e.tags(),
+            layer: idx.dict.layer_name(e.layer).unwrap_or("?").to_string(),
+            domain: idx.dict.domain_name(e.domain).unwrap_or("?").to_string(),
+            importance: e.importance,
+            hash: e.hash.clone(),
+            f: e.f.clone(),
+            r: e.r.clone(),
+            a: e.a.clone(),
+            s: e.s.clone(),
+            state: if stale.contains(e.path.as_str()) {
+                "stale"
+            } else if invalid.contains_key(e.path.as_str()) {
+                "invalid"
+            } else {
+                "fresh"
+            },
+            errors: invalid
+                .get(e.path.as_str())
+                .map(|v| (*v).clone())
+                .unwrap_or_default(),
+        })
+        .collect();
+    Some(CognitionSnapshot {
+        stats,
+        entries,
+        missing: audit.missing.clone(),
+        orphan: audit.orphan.iter().map(|o| o.path.clone()).collect(),
+    })
 }
 
 /// Build a full self-contained Workbench snapshot (used by `/api/snapshot` and
@@ -126,6 +205,7 @@ pub fn build_snapshot(
         files,
         contracts,
         machines,
+        cognition: cognition_snapshot(gate, &loaded.root),
     }
 }
 
@@ -384,6 +464,13 @@ fn dispatch_api(path: &str, params: &[(String, String)], cfg: &ServeConfig) -> (
             let snap = build_snapshot(&loaded, &gate, true, full);
             (200, serde_json::to_string(&snap).expect("json"))
         }
+        "/api/index" => match cognition_snapshot(&gate, &loaded.root) {
+            Some(c) => (200, serde_json::to_string(&c).expect("json")),
+            None => (
+                404,
+                json!({ "error": "no Cognition Index (add `files <glob> must be indexed` or run `meta index init`)" }).to_string(),
+            ),
+        },
         "/api/map" => {
             let map = query::build_map(&gate, &loaded.spec_rel, &loaded.root);
             (200, serde_json::to_string(&map).expect("json"))

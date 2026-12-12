@@ -54,16 +54,22 @@ meta init --skills
 1. **Orient without reading source:** `meta map` (or install `meta hook install claude-code` so `SessionStart` injects `meta map` automatically).
 2. **Inspect per-file rules before editing:** `meta contract <file>` prints the owning component/layer, read-only `protect` status, forbidden imports, governing ADRs + `rejected_alternatives`, locked symbol/`@meta-label` status, and exact verify command.
 3. **Need deeper context?** Run `meta inspect <id> --max-tokens 2500` (deterministic token-budget shedding with an explicit omitted ledger) or `meta history <id>` (decision rationale + Git provenance).
-4. **Brownfield onboarding:** Run `meta setup` (scans the repo with `meta scan`, scaffolds `gate.meta`, installs all 5 Agent Skills, and prints a ready-to-paste reflexion-loop prompt), then iterate with `meta reconcile` until component coverage and boundaries match reality.
-5. **PR review & live exploration:** Run `meta diff --base origin/main --pr-comment --fail-on-breaking` in CI and `meta serve` locally to inspect the live Workbench UI.
+4. **Brownfield onboarding:** Run `meta setup` (scans the repo with `meta scan`, scaffolds `gate.meta`, installs all 6 Agent Skills, and prints a ready-to-paste reflexion-loop prompt), then iterate with `meta reconcile` until component coverage and boundaries match reality.
+5. **Keep the Cognition Index true:** after editing, `meta index plan` lists the stale and missing entries with their evidence (`source_sha`, public symbols, imports, importers); re-read each file and write its line with `meta index set` (or `meta index confirm` when it still holds). With `files <glob> must be indexed` in the gate, the Stop hook will not let the agent finish until it does.
+6. **PR review & live exploration:** Run `meta diff --base origin/main --pr-comment --fail-on-breaking` in CI and `meta serve` locally to inspect the live Workbench UI.
 
 ## Hooks (`claude-code` & `git-pre-commit`)
 
 ```sh
 meta hook install claude-code     # SessionStart (`meta map`), PreToolUse (`claude-guard`), Stop (`claude-stop`)
 meta hook install git-pre-commit  # Managed repo-local Git pre-commit hook
-meta doctor                       # Read-only health check of Git, spec, lock, hooks, skills & PATH
+meta mcp install claude-code      # Register `meta mcp` in .mcp.json (also cursor, vscode, codex, all)
+meta doctor                       # Read-only health check of Git, spec, lock, hooks, skills, index, MCP & PATH
 ```
+
+### MCP
+
+`meta mcp` is a stdio MCP server with 11 tools: `meta_map`, `meta_contract`, `meta_check`, `meta_verify`, `meta_inspect`, `meta_index_overview` (chunked whole-index delivery: follow `next_cursor` with the same `index_sha`; a change mid-delivery restarts at chunk 0), `meta_index_plan`, `meta_index_update` (all-or-nothing batch), `meta_index_search`, `meta_index_impact` and `meta_index_status`. Each tool runs the `meta` binary itself, so results match the CLI, CI and the Stop hook exactly. The SessionStart hook also injects the whole index when it fits in 8,000 tokens.
 
 ## Claude Code
 

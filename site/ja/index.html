@@ -973,6 +973,13 @@ meta check                           <span class="o-dim"># 以降、エージェ
   <li><code>Stop</code> → <code>meta hook claude-stop</code>：エージェントが作業を終えようとしたときにゲートを実行し、不合格ならエージェント向けレポートを返して作業を続けさせます。</li>
 </ul>
 
+<h3>Cognition Index と MCP</h3>
+<p>エージェントに、気づかないうちに古くなることのないコードベースの記憶を持たせます。仕様に 1 行追加します。</p>
+<div class="code"><div class="label">gate.meta</div><pre data-lang="meta">files "src/**" must be indexed</pre></div>
+<p>これで各ソースファイルには <code>meta.index</code> に 1 行のエントリ（役割、一緒に読むファイル、API、コードからは見えない制約）が必要になり、その行はファイルのハッシュに束縛されます。エージェントがファイルを編集するとエントリは stale になり、ファイルを読み直して行を書き直すまでゲートは失敗します。何を書けばよいかは <code>meta index plan</code> が示し、API 欄にファイル内に存在しない名前を書くと拒否されます。</p>
+<div class="code"><div class="label">shell</div><pre data-lang="sh">meta index plan                  # 書くべき内容を根拠つきで表示
+meta mcp install claude-code     # map・contract・check・インデックスを MCP で公開</pre></div>
+
 <h3>任意のエージェント</h3>
 <div class="code"><div class="label">shell</div><pre data-lang="sh">until meta check --format agent > feedback.txt; do
   your-agent --prompt "$(cat feedback.txt)"

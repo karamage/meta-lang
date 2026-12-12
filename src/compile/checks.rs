@@ -424,6 +424,23 @@ impl Cx<'_> {
                         let label = format!("files {sel_text} must have acyclic imports");
                         (label, CheckKind::AcyclicImports { files: files? })
                     }
+                    ast::FilesAssert::Indexed(target) => {
+                        let index = match target {
+                            Some(v) => self.path(v)?,
+                            None => crate::ir::DEFAULT_INDEX.to_string(),
+                        };
+                        let label = match target {
+                            Some(_) => format!("files {sel_text} must be indexed in {index:?}"),
+                            None => format!("files {sel_text} must be indexed"),
+                        };
+                        (
+                            label,
+                            CheckKind::Indexed {
+                                files: files?,
+                                index,
+                            },
+                        )
+                    }
                 }
             }
             K::Layers { layers } => {

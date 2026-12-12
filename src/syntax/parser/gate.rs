@@ -280,6 +280,14 @@ impl Parser<'_> {
                 );
                 None
             }
+        } else if self.eat_kw("be").is_some() {
+            self.expect_kw("indexed")?;
+            let target = if self.eat_kw("in").is_some() {
+                Some(self.parse_value()?)
+            } else {
+                None
+            };
+            Some(FilesAssert::Indexed(target))
         } else if self.eat_kw("have").is_some() {
             if self.eat_kw("acyclic").is_some() {
                 self.expect_kw("imports")?;
@@ -301,7 +309,7 @@ impl Parser<'_> {
                 Diagnostic::error(
                     "E0022",
                     format!(
-                        "expected `contain`, `not contain`, `not import`, `have acyclic imports` or `have at most N lines` after `must`, found {}",
+                        "expected `contain`, `not contain`, `not import`, `have acyclic imports`, `have at most N lines` or `be indexed` after `must`, found {}",
                         tok.kind.describe()
                     ),
                     tok.span,

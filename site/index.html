@@ -972,6 +972,13 @@ meta check                           <span class="o-dim"># from now on, agents a
   <li><code>Stop</code> → <code>meta hook claude-stop</code>: runs the gate when the agent tries to finish; on failure, it returns the agent report and keeps the agent working.</li>
 </ul>
 
+<h3>Cognition Index and MCP</h3>
+<p>Give agents a memory of the codebase that cannot silently go out of date. Add one line to the spec:</p>
+<div class="code"><div class="label">gate.meta</div><pre data-lang="meta">files "src/**" must be indexed</pre></div>
+<p>Now every source file needs a one-line entry in <code>meta.index</code> (what it does, what to read with it, its API, and the constraints that cannot be seen in the code), bound to the hash of the file. When the agent edits a file, its entry goes stale and the gate fails until the agent re-reads the file and rewrites the line. <code>meta index plan</code> shows what to write; names in the API field that do not exist in the file are rejected.</p>
+<div class="code"><div class="label">shell</div><pre data-lang="sh">meta index plan                  # what to describe, with evidence
+meta mcp install claude-code     # expose map, contract, check and the index over MCP</pre></div>
+
 <h3>Any agent</h3>
 <div class="code"><div class="label">shell</div><pre data-lang="sh">until meta check --format agent > feedback.txt; do
   your-agent --prompt "$(cat feedback.txt)"

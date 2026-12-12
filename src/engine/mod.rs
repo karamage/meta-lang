@@ -10,6 +10,8 @@
 //! Results are always reported in spec order, so output is deterministic.
 
 pub mod arch;
+pub mod cognition;
+mod cognition_check;
 pub mod conform;
 pub mod fs;
 pub mod git;
@@ -550,6 +552,9 @@ impl<'a> Ctx<'a> {
             CheckKind::NoImport { files, targets } => self.no_import(files, targets),
             CheckKind::AcyclicImports { files } => {
                 arch::check_acyclic_imports(self.ws, self.gate.tier, files)
+            }
+            CheckKind::Indexed { files, index } => {
+                cognition_check::check_indexed(self.ws, self.gate.tier, files, index)
             }
             CheckKind::Layers { layers } => arch::check_layers(self.ws, self.gate.tier, layers),
             CheckKind::ComponentForbid {

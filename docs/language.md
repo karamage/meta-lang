@@ -610,6 +610,22 @@ json "package.json" {
 
 `layers` lists layers from the bottom up; an import from a layer into any later layer is a violation, reported at the importing line. Cycles are found with Tarjan's strongly connected components and reported as the shortest cycle.
 
+### Cognition Index: `must be indexed`
+
+```meta
+files "src/**/*.rs" except "src/generated/**" must be indexed
+files "web/**/*.ts" must be indexed in "web/meta.index"
+```
+
+Every selected text file must have a fresh, valid entry in the Cognition Index (default `meta.index` at the gate root). An entry is one line per file:
+
+```text
+== src/engine/ ==
+mod.rs [AQ9L] @a7e7debd9cd5 F: <function> | R: <paths> | A: <identifiers> | S: <constraints or ->
+```
+
+The check fails on **stale** entries (the source's SHA-256 changed since the entry was written), **missing** entries, **invalid** entries (a tag outside the dictionary in the index header, an `R` path that does not exist, an `A` identifier the file neither declares nor uses in code, an `S` longer than the budget for its importance) and **orphan** entries (the file was deleted). The index file itself is never in scope. A vacuous selection warns, except at tier `critical` where it fails. Entries are written with `meta index set` / `meta index apply` or the MCP tool `meta_index_update`; see `meta doc index`.
+
 JSON selectors are JSON Pointers (`/a/0/b`) or dot paths (`.a.b[0]`). Operators: `exists`, `absent`, `== v`, `!= v`, `< n`, `<= n`, `> n`, `>= n`, `contains "s"`, `matches /re/`, `has_key "k"`, `not has_key "k"`.
 
 ## Command checks

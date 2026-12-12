@@ -517,16 +517,39 @@ pub fn cmd_claude_session_start(spec: &Path) -> u8 {
     };
     let map = query::build_map(&gate, &loaded.spec_rel, &loaded.root);
     let md = query::render_map_markdown(&map);
+    let index_block = session_index_block(&gate, &loaded.root);
     let payload = serde_json::json!({
         "hookSpecificOutput": {
             "hookEventName": "SessionStart",
             "additionalContext": format!(
-                "{md}\nBefore editing any file, run `meta contract <file>` to inspect its forbidden imports, locked symbols, and governing ADRs."
+                "{md}{index_block}\nBefore editing any file, run `meta contract <file>` to inspect its forbidden imports, locked symbols, governing ADRs, and Cognition Index entry. After editing, refresh the entries of the files you changed (`meta index plan`, then `meta index set`)."
             )
         }
     });
     println!("{payload}");
     EXIT_PASS
+}
+
+/// Deliver the whole Cognition Index at session start (and after compaction)
+/// when it fits the budget; otherwise point at the chunked reader.
+fn session_index_block(gate: &meta_lang::ir::Gate, root: &Path) -> String {
+    const BUDGET_TOKENS: usize = 8_000;
+    let scope = meta_lang::intel::index::resolve_scope(Some(gate), None);
+    let Ok(text) = std::fs::read_to_string(root.join(&scope.index)) else {
+        return String::new();
+    };
+    let tokens = meta_lang::intel::estimate_tokens(&text);
+    if tokens <= BUDGET_TOKENS {
+        format!(
+            "\n## Cognition Index (`{}`, ~{tokens} tokens, delivered in full)\n```text\n{}```\n",
+            scope.index, text
+        )
+    } else {
+        format!(
+            "\nThe Cognition Index `{}` (~{tokens} tokens) is too large to inject. Read all of it before working: `meta index show --max-tokens 12000 --cursor 0` and continue with each printed cursor (or MCP `meta_index_overview`).\n",
+            scope.index
+        )
+    }
 }
 
 pub fn cmd_hook_install(target: &str, spec: &Path, color_out: bool, color_err: bool) -> u8 {
