@@ -24,6 +24,7 @@
   <a href="#architecture--formal-proof-one-file">Architecture + Proof</a> ·
   <a href="#two-bugs-one-file">Model Checking &amp; Conformance</a> ·
   <a href="#agentic-engineering-loop">Agent Loop</a> ·
+  <a href="#spec-studio-a-live-editor-for-meta-specs">Spec Studio</a> ·
   <a href="#how-it-compares">Comparison</a> ·
   <a href="https://karamage.github.io/meta-lang/">Beginner's Guide</a>
 </p>
@@ -261,6 +262,24 @@ In CI, compare against the target branch so even committed ruler tampering is ca
 ```
 
 And post a structured contract diff on pull requests with `meta diff --base origin/main --pr-comment --fail-on-breaking`.
+
+---
+
+## Spec Studio: a live editor for `.meta` specs
+
+[**cc-harness-studio**](https://github.com/karamage/cc-harness-studio#7-spec-studio--a-live-editor-for-meta-lang-specifications) ships **Spec Studio**, a GUI editor that embeds the real meta-lang compiler and proves your spec while you type (~1–5 ms for typical specs).
+
+- **Proof on every keystroke**: decision tables are proved exhaustive & disjoint, state machines are model-checked, and `always` / `leads_to` / `reachable` properties are verified, with counterexamples inline.
+- **Decision tables as a spreadsheet**: edit cells in a grid that writes back canonical `meta fmt` source. A missing case becomes a one-click fix widened to the smallest closing range, and test vectors are synthesized from the proof.
+- **State-space explorer**: step through actions, random-walk, and replay synthesized conformance traces on the checked state graph.
+- **Architecture & ADR view, Quality Gate, agent contracts**: `component` boundaries, `forbids … per ADR` edges, rejected alternatives, and the exact edit contract a coding agent receives for any file.
+- **Export**: Markdown, TLA+, SMT-LIB2, agent prompt, GitHub Actions, Graphviz, scaffolds (TS/Python/Rust/Go), Gate IR JSON, and a self-contained HTML explorer.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/karamage/cc-harness-studio/main/docs/images/spec-tables.png" alt="Spec Studio: a meta-lang decision table edited as a grid, proved complete and consistent, with synthesized test vectors" width="880">
+</p>
+
+Every save goes through a reviewable multi-file diff and an automatic snapshot. Spec Studio runs as a native macOS app or a local Web Studio; see the [cc-harness-studio README](https://github.com/karamage/cc-harness-studio) for installation.
 
 ---
 

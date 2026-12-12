@@ -24,6 +24,7 @@
   <a href="#アーキテクチャと形式証明を-1-ファイルに">アーキテクチャ＋証明</a> ·
   <a href="#1-ファイルで-2-種類のバグを捕まえる">モデル検査＆適合テスト</a> ·
   <a href="#エージェント開発ループ">エージェント運用</a> ·
+  <a href="#spec-studio-meta-仕様のライブエディタ">Spec Studio</a> ·
   <a href="#他ツールとの比較">比較</a> ·
   <a href="https://karamage.github.io/meta-lang/ja/">入門ガイド</a>
 </p>
@@ -180,6 +181,24 @@ meta hook install git-pre-commit  # Git pre-commit フックを安全に導入
 meta doctor                       # Git・仕様・meta.lock・フック・Skills・PATH の健全性診断
 meta doc                          # オフライン内蔵リファレンス
 ```
+
+---
+
+## Spec Studio: `.meta` 仕様のライブエディタ
+
+[**cc-harness-studio**](https://github.com/karamage/cc-harness-studio#7-spec-studio--a-live-editor-for-meta-lang-specifications) には、meta-lang の仕様を GUI で書ける **Spec Studio** が入っています。本物の meta-lang コンパイラをプロセス内で動かし、入力のたびに仕様を検証します（一般的な仕様で 1〜5 ms 程度）。
+
+- **キー入力ごとの証明**: デシジョンテーブルの網羅性と排他性、状態機械のモデル検査、`always` / `leads_to` / `reachable` の時相性質を検証し、反例をエディタ上に表示します。
+- **スプレッドシート形式のデシジョンテーブル**: グリッドで編集した内容は `meta fmt` 準拠のソースに書き戻されます。抜けているケースは、それを埋める最小の範囲に広げた修正としてワンクリックで追加できます。証明からテストベクタも生成されます。
+- **状態空間エクスプローラ**: 検査済みの状態グラフ上でアクションを 1 つずつ実行したり、ランダムウォークや生成済みの適合トレースを再生したりできます。
+- **アーキテクチャ・ADR ビュー、Quality Gate、エージェント向け契約**: `component` の境界、`forbids … per ADR` の依存、却下された代替案、各ファイルについてコーディングエージェントが受け取る編集契約を一画面で確認できます。
+- **エクスポート**: Markdown、TLA+、SMT-LIB2、エージェント用プロンプト、GitHub Actions、Graphviz、雛形コード（TS/Python/Rust/Go）、Gate IR JSON、単体で動く HTML エクスプローラ。
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/karamage/cc-harness-studio/main/docs/images/spec-tables.png" alt="Spec Studio: グリッドで編集し、網羅性と無矛盾性を証明した meta-lang のデシジョンテーブル" width="880">
+</p>
+
+保存時は複数ファイルの差分レビューと自動スナップショットを経由します。Spec Studio は macOS ネイティブアプリまたはローカルの Web Studio として動きます。インストール方法は [cc-harness-studio の README](https://github.com/karamage/cc-harness-studio) を参照してください。
 
 ---
 
