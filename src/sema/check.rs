@@ -17,6 +17,7 @@ pub struct SemanticModel {
     pub aliases: BTreeMap<String, Ty>,
     pub type_spans: BTreeMap<String, Span>,
     pub fns: BTreeMap<String, FnSig>,
+    pub proof_exhaustive: bool,
     pub laws: Vec<(Option<String>, LawDecl)>,
     pub decisions: Vec<(Option<String>, DecisionDecl)>,
     pub machines: Vec<(Option<String>, MachineDecl)>,
@@ -103,6 +104,7 @@ pub fn analyze(file: &File, base_dir: Option<&Path>) -> Analyzed {
     let mut raw_types: Vec<TypeDecl> = Vec::new();
     let mut raw_fns: Vec<FnDecl> = Vec::new();
 
+    let mut contracts = Vec::new();
     for item in &expanded {
         match item {
             Item::Type(t) => raw_types.push(t.clone()),
@@ -111,6 +113,20 @@ pub fn analyze(file: &File, base_dir: Option<&Path>) -> Analyzed {
             Item::Spec(s) => {
                 for si in &s.items {
                     match si {
+                        SpecItem::Check(Check {
+                            kind: CheckKind::JsonContract(c),
+                            ..
+                        }) => contracts.push(c),
+                        SpecItem::ProofExhaustive(span) => {
+                            if checker.model.proof_exhaustive {
+                                checker.diags.push(Diagnostic::error(
+                                    "E0302",
+                                    "duplicate proof policy",
+                                    *span,
+                                ));
+                            }
+                            checker.model.proof_exhaustive = true;
+                        }
                         SpecItem::Type(t) => raw_types.push(t.clone()),
                         SpecItem::Fn(f) => raw_fns.push(f.clone()),
                         SpecItem::Law(l) => checker.model.laws.push((None, l.clone())),
@@ -120,6 +136,10 @@ pub fn analyze(file: &File, base_dir: Option<&Path>) -> Analyzed {
                             let rid = r.id.as_ref().map(|i| i.name.clone());
                             for ri in &r.items {
                                 match ri {
+                                    ReqItem::Check(Check {
+                                        kind: CheckKind::JsonContract(c),
+                                        ..
+                                    }) => contracts.push(c),
                                     ReqItem::Law(l) => {
                                         checker.model.laws.push((rid.clone(), l.clone()))
                                     }
@@ -150,19 +170,59 @@ pub fn analyze(file: &File, base_dir: Option<&Path>) -> Analyzed {
     // 5. Typecheck refinement predicates on types now that functions & types are known.
     checker.check_type_refinements(&raw_types);
 
+    for c in contracts {
+        checker.check_type_expr_refinements(&c.ty);
+        let ty = checker.resolve_type_expr(&c.ty);
+        let env = BTreeMap::from([(c.binding.name.clone(), ty)]);
+        for expr in &c.ensures {
+            let actual = checker.infer_expr(expr, &env);
+            checker.expect_ty(&Ty::Bool, &actual, expr.span(), "JSON 'ensure' condition");
+        }
+    }
+
     // 6. Typecheck laws, decision tables, and state machines.
+    // Lowering connects certificates to declarations by kind and name.
+    // Reject ambiguous identities before any proof or conformance plan exists.
+    let mut declared = BTreeSet::new();
     let laws = checker.model.laws.clone();
     for (_, law) in &laws {
+        if !declared.insert(("law", &law.name.name)) {
+            checker.diags.push(Diagnostic::error(
+                "E0224",
+                format!("duplicate law '{}'", law.name.name),
+                law.name.span,
+            ));
+        }
         checker.check_law(law);
     }
 
     let decisions = checker.model.decisions.clone();
     for (_, dec) in &decisions {
+        if !declared.insert(("decision", &dec.name.name))
+            || checker.model.fns.contains_key(&dec.name.name)
+            || BUILTIN_FNS.contains(&dec.name.name.as_str())
+        {
+            checker.diags.push(Diagnostic::error(
+                "E0224",
+                format!(
+                    "decision '{}' conflicts with another decision or function",
+                    dec.name.name
+                ),
+                dec.name.span,
+            ));
+        }
         checker.check_decision(dec);
     }
 
     let machines = checker.model.machines.clone();
     for (_, mac) in &machines {
+        if !declared.insert(("machine", &mac.name.name)) {
+            checker.diags.push(Diagnostic::error(
+                "E0224",
+                format!("duplicate machine '{}'", mac.name.name),
+                mac.name.span,
+            ));
+        }
         checker.check_machine(mac);
     }
 

@@ -122,7 +122,7 @@ fn run_vector(
     }
     let raw = strip_ansi(&out.stdout).trim().to_string();
     let ret_ty = &plan.verified.ret_ty;
-    let got = match serde_json::from_str::<serde_json::Value>(&raw) {
+    let got = match super::json_check::parse_document(&raw) {
         Ok(j) => Val::from_json(&j, ret_ty, model).or_else(|e| {
             // `{"result": value}` is accepted as an envelope.
             j.get("result")
@@ -414,7 +414,7 @@ fn execute_and_verify_trace(calls: &[RawCall], env: &TraceEnv<'_>) -> Result<(),
     }
 
     let resp: serde_json::Value =
-        serde_json::from_str(out.stdout.trim()).map_err(|e| TraceFailure {
+        super::json_check::parse_document(out.stdout.trim()).map_err(|e| TraceFailure {
             failed_step_idx: calls.len().saturating_sub(1),
             reason: format!("conformance driver returned invalid JSON: {e}"),
             rendered_steps: vec![format!("stdout: {}", out.stdout.trim())],
@@ -490,10 +490,72 @@ fn execute_and_verify_trace(calls: &[RawCall], env: &TraceEnv<'_>) -> Result<(),
             continue;
         };
 
+        let failure = |why: String| TraceFailure {
+            failed_step_idx: idx,
+            reason: format!("step {step_no} ({call_str}): {why}"),
+            rendered_steps: rendered.clone(),
+            cmd_output: Box::new(super::command_output(&actual_cmd, &out)),
+        };
         let sut_ok = step_json
             .get("ok")
-            .and_then(|b| b.as_bool())
-            .unwrap_or(false);
+            .and_then(|v| v.as_bool())
+            .ok_or_else(|| failure("expected a Boolean 'ok' field".into()))?;
+
+        // Diagnose an illegal acceptance or rejection before inspecting its state.
+        let atomic = (!act_decl.steps.is_empty())
+            .then(|| atomic_successors(act_decl, &cur_state, &call.args, model))
+            .transpose()
+            .map_err(&failure)?;
+        let guard_holds = match &atomic {
+            Some(nexts) => !nexts.is_empty(),
+            None => match &act_decl.require {
+                Some(req) => {
+                    eval_action_expr(req, &cur_state, &call.args, None, model).map_err(failure)?
+                        == Val::Bool(true)
+                }
+                None => true,
+            },
+        };
+        if !guard_holds && sut_ok {
+            let guard = act_decl
+                .require
+                .as_ref()
+                .map(pretty::expr_top)
+                .unwrap_or_default();
+
+            rendered.push(format!(
+                    "{step_no}. {call_str} -> accepted, but `require {guard}` is false here; expected a rejection"
+                ));
+            return Err(TraceFailure {
+                    failed_step_idx: idx,
+                    reason: format!(
+                        "step {step_no}: the implementation accepted `{call_str}` although `require {guard}` is false in {}",
+                        fmt_state(&cur_state)
+                    ),
+                    rendered_steps: rendered,
+                    cmd_output: Box::new(super::command_output(&actual_cmd, &out)),
+                });
+        }
+        // `require` holds: SUT must accept (`ok: true`) and return a valid post-state!
+        if guard_holds && !sut_ok {
+            let err_detail = step_json
+                .get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("ok: false");
+            rendered.push(format!(
+                "{step_no}. {call_str} -> rejected ({err_detail}), but its `require` holds; expected ok"
+            ));
+            return Err(TraceFailure {
+                failed_step_idx: idx,
+                reason: format!(
+                    "step {step_no}: the implementation rejected `{call_str}` ({err_detail}) although its `require` holds in {}",
+                    fmt_state(&cur_state)
+                ),
+                rendered_steps: rendered,
+                cmd_output: Box::new(super::command_output(&actual_cmd, &out)),
+            });
+        }
+
         let sut_state_opt = step_json
             .get("state")
             .map(|sj| Val::from_json(sj, &state_ty, model))
@@ -513,42 +575,7 @@ fn execute_and_verify_trace(calls: &[RawCall], env: &TraceEnv<'_>) -> Result<(),
                 _ => None,
             });
 
-        // The model's view of this call: actions with steps run them back to
-        // back (the sequential view of a multi-step action, branching on any
-        // `choose`); relational actions are judged by `require` and `ensure`.
-        let atomic = (!act_decl.steps.is_empty()).then(|| {
-            atomic_successors(act_decl, &cur_state, &call.args, model).unwrap_or_default()
-        });
-        let guard_holds = match &atomic {
-            Some(nexts) => !nexts.is_empty(),
-            None => match &act_decl.require {
-                Some(req_expr) => eval_action_expr(req_expr, &cur_state, &call.args, None, model)
-                    .map(|v| matches!(v, Val::Bool(true)))
-                    .unwrap_or(false),
-                None => true,
-            },
-        };
-
         if !guard_holds {
-            let guard = act_decl
-                .require
-                .as_ref()
-                .map(pretty::expr_top)
-                .unwrap_or_default();
-            if sut_ok {
-                rendered.push(format!(
-                    "{step_no}. {call_str} -> accepted, but `require {guard}` is false here; expected a rejection"
-                ));
-                return Err(TraceFailure {
-                    failed_step_idx: idx,
-                    reason: format!(
-                        "step {step_no}: the implementation accepted `{call_str}` although `require {guard}` is false in {}",
-                        fmt_state(&cur_state)
-                    ),
-                    rendered_steps: rendered,
-                    cmd_output: Box::new(super::command_output(&actual_cmd, &out)),
-                });
-            }
             if let Some(ref s_after) = sut_state_opt {
                 if s_after != &cur_state {
                     rendered.push(format!(
@@ -572,26 +599,6 @@ fn execute_and_verify_trace(calls: &[RawCall], env: &TraceEnv<'_>) -> Result<(),
             continue;
         }
 
-        // `require` holds: SUT must accept (`ok: true`) and return a valid post-state!
-        if !sut_ok {
-            let err_detail = step_json
-                .get("error")
-                .and_then(|e| e.as_str())
-                .unwrap_or("ok: false");
-            rendered.push(format!(
-                "{step_no}. {call_str} -> rejected ({err_detail}), but its `require` holds; expected ok"
-            ));
-            return Err(TraceFailure {
-                failed_step_idx: idx,
-                reason: format!(
-                    "step {step_no}: the implementation rejected `{call_str}` ({err_detail}) although its `require` holds in {}",
-                    fmt_state(&cur_state)
-                ),
-                rendered_steps: rendered,
-                cmd_output: Box::new(super::command_output(&actual_cmd, &out)),
-            });
-        }
-
         let Some(next_sut) = sut_state_opt else {
             rendered.push(format!(
                 "{step_no}. {call_str} -> missing `state` object on `ok: true` response"
@@ -604,31 +611,7 @@ fn execute_and_verify_trace(calls: &[RawCall], env: &TraceEnv<'_>) -> Result<(),
             });
         };
 
-        // 1. Check field refinements
-        for (fname, fty) in &machine.state_fields {
-            if let Some(fv) = next_sut.get(fname) {
-                if !satisfies_type(fv, fty, model).unwrap_or(false) {
-                    rendered.push(format!(
-                        "{step_no}. {call_str} -> {} (field `{fname} = {}` violates `{}`)",
-                        fmt_state(&next_sut),
-                        fv.display(),
-                        fty.display()
-                    ));
-                    return Err(TraceFailure {
-                        failed_step_idx: idx,
-                        reason: format!(
-                            "refinement violated at step {step_no} (`{call_str}`): `{fname} = {}` violates `{}`",
-                            fv.display(),
-                            fty.display()
-                        ),
-                        rendered_steps: rendered,
-                        cmd_output: Box::new(super::command_output(&actual_cmd, &out)),
-                    });
-                }
-            }
-        }
-
-        // 2. Check invariants first so domain invariant violations are named clearly
+        // Field refinements were validated during decoding. Check invariants next.
         for inv in &machine.decl.invariants {
             let holds = eval_action_expr(&inv.expr, &next_sut, &[], None, model)
                 .map(|v| v == Val::Bool(true))
@@ -651,7 +634,7 @@ fn execute_and_verify_trace(calls: &[RawCall], env: &TraceEnv<'_>) -> Result<(),
             }
         }
 
-        // 3. Check `ensure` postcondition
+        // Check `ensure` postcondition
         if let Some(ens) = &act_decl.ensure {
             let holds = eval_action_expr(ens, &cur_state, &call.args, Some(&next_sut), model)
                 .map(|v| v == Val::Bool(true))
@@ -673,7 +656,7 @@ fn execute_and_verify_trace(calls: &[RawCall], env: &TraceEnv<'_>) -> Result<(),
             }
         }
 
-        // 4. Check `step { ... }` transition equality (allowing any valid `choose` branch)
+        // Check `step { ... }` transition equality (allowing any valid `choose` branch)
         if let Some(expected_nexts) = &atomic {
             if !expected_nexts.is_empty() && !expected_nexts.iter().any(|e| e == &next_sut) {
                 let expected_next = &expected_nexts[0];

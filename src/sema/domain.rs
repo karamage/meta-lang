@@ -342,7 +342,10 @@ fn refine_bounds_from_pred(
                         }
                     }
                     Expr::List(items, _) | Expr::Set(items, _) => {
-                        let vals: Vec<i64> = items.iter().filter_map(as_const).collect();
+                        let Some(vals) = items.iter().map(as_const).collect::<Option<Vec<i64>>>()
+                        else {
+                            return;
+                        };
                         if let (Some(&min_v), Some(&max_v)) = (vals.iter().min(), vals.iter().max())
                         {
                             *lo = if *lo_set { (*lo).max(min_v) } else { min_v };

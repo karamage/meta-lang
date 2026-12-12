@@ -1,0 +1,39 @@
+// Compile the policy first. Then check every deployment in the release report.
+type Stage = Preview | Production
+type Count = Int where self >= 0
+
+type Deployment {
+  stage: Stage,
+  hotfix: Bool,
+  approvals: Count,
+  testsPassed: Bool,
+}
+
+spec release {
+  proof exhaustive
+
+  req REVIEW "Production requires at least one approval" {
+    decision required(stage: Stage, hotfix: Bool) -> Count {
+      | stage      | hotfix | -> | approvals |
+      | Preview    | _      | -> | 0         |
+      | Production | true   | -> | 1         |
+      | Production | false  | -> | 2         |
+    }
+
+    law NoBypass {
+      forall h in Bool: required(Production, h) >= 1
+    }
+
+    json "report.json" at "/deployments" each d: Deployment {
+      ensure d.testsPassed
+      ensure d.approvals >= required(d.stage, d.hotfix)
+    }
+      hint "Check the CI result and request missing reviews before deploying."
+  }
+
+  req COVERAGE "The report covers both stages" {
+    json "report.json" at "/deployments" as rows: List<Deployment> {
+      ensure forall s in Stage: exists d in rows: d.stage == s
+    }
+  }
+}

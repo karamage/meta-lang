@@ -7,8 +7,7 @@
 </p>
 
 <p align="center">
-  <b><code>AGENTS.md</code> / <code>CLAUDE.md</code> を機械検証へ進化させる、決定論的 AI エージェントハーネス＆形式仕様言語。</b><br>
-  コーディングエージェントは人間がレビューできる速度を超えてコードを書く。<code>meta-lang</code> は<b>ハーネスエンジニアリング</b>と<b>仕様駆動開発（Spec-Driven Development）</b>のための単一静的 Rust バイナリです。まず仕様自体を<b>形式検証</b>（型・決定表・並行状態機械・完全 LTL・Markov SLA）し、次に<b>コンポーネント境界・設計判断（ADR）・却下済み代替案・シグネチャロック・実装適合テストをコードベースに直接紐づける</b>ことで、Claude Code / Cursor / Codex / Gemini CLI に改ざん不能な検証ハーネスを提供します。
+  <b>仕様に書いたルールを検証し、同じルールで実データを判定する。</b>
 </p>
 
 <p align="center">
@@ -28,6 +27,39 @@
   <a href="#他ツールとの比較">比較</a> ·
   <a href="https://karamage.github.io/meta-lang/ja/">入門ガイド</a>
 </p>
+
+## 仕様をそのまま Quality Gate にする
+
+本番リリースには承認が 2 件必要。緊急修正なら 1 件でよい。では、緊急修正の承認数を誤って 0 件にしたらどうなるか。
+
+[リリース仕様](examples/release/gate.meta)では、必要な承認数を決定表に一度だけ書きます。`law` で「本番では必ず 1 件以上の承認が必要」と検証し、同じ決定表を使って [JSON レポート](examples/release/report.json) の全件を判定します。専用のテストスクリプトは不要です。
+
+```meta
+law NoBypass {
+  forall h in Bool: required(Production, h) >= 1
+}
+
+json "report.json" at "/deployments" each d: Deployment {
+  ensure d.testsPassed
+  ensure d.approvals >= required(d.stage, d.hotfix)
+}
+```
+
+Rust 1.88 以降で、リポジトリ直下から試せます。
+
+```sh
+cargo run -- verify examples/release/gate.meta
+cargo run -- compile examples/release/gate.meta --emit plan
+cargo run -- check examples/release/gate.meta --format agent
+```
+
+| 試すこと | 判定 | 終了コード |
+|---|---|---|
+| 配布時のレポートで実行する | 合格 | `0` |
+| レポートの 2 件目の承認数を 1 に減らす | `report.json#/deployments/1` と違反した仕様行を表示 | `1` |
+| 決定表で本番の緊急修正に必要な承認数を 0 にする | コンパイル時に反例 `h = true` を表示 | `2` |
+
+この例の [`proof exhaustive`](docs/language.md#proof-policy) は、サンプリングに留まった検証結果を拒否します。データの型と判定式は[型付き JSON 契約](docs/language.md#typed-json-contracts)で定義できます。
 
 <a id="ライブ-workbench"></a>
 

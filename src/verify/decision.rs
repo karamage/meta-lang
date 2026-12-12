@@ -9,8 +9,8 @@ use serde::Serialize;
 use crate::diag::Diagnostic;
 use crate::sema::check::SemanticModel;
 use crate::sema::eval::{
-    collect_expr_ints, collect_expr_strs, collect_pat_ints, eval_expr, matches_pat,
-    sample_type_domain, satisfies_type, EvalCtx, Val,
+    checked_type_domain, collect_expr_ints, collect_expr_strs, collect_pat_ints,
+    domain_is_complete, eval_expr, matches_pat, satisfies_type, EvalCtx, Val,
 };
 use crate::sema::types::Ty;
 use crate::syntax::ast::*;
@@ -32,6 +32,10 @@ pub struct VerifiedDecision {
     pub ret_ty: Ty,
     pub row_count: usize,
     pub combinations_proved: usize,
+    /// Every input was evaluated, or all patterns and outputs are constant on
+    /// every partition. Conformance vectors are a separate, bounded sample.
+    pub exhaustive: bool,
+    pub inputs_enumerated: bool,
     pub policy: &'static str,
     pub vectors: Vec<DecisionVector>,
     #[serde(skip)]
@@ -40,6 +44,15 @@ pub struct VerifiedDecision {
 
 impl VerifiedDecision {
     pub fn verdict(&self) -> String {
+        if !self.exhaustive {
+            return format!(
+                "{} rows checked on {} sampled inputs ({} policy); {} test vectors",
+                self.row_count,
+                self.combinations_proved,
+                self.policy,
+                self.vectors.len()
+            );
+        }
         let shape = if self.policy == "disjoint" {
             "complete and disjoint"
         } else {
@@ -73,6 +86,12 @@ pub fn verify_decision(
 
     // Collect per-column thresholds so piecewise intervals are partitioned exactly.
     let mut col_domains: Vec<Vec<Val>> = Vec::with_capacity(params.len());
+    let constant_outputs = dec
+        .rows
+        .iter()
+        .all(|r| matches!(r.output, Expr::Int(..) | Expr::Bool(..) | Expr::Str(_)));
+    let mut inputs_enumerated = true;
+    let mut exact_partitions = true;
     for (col_idx, (_, pty)) in params.iter().enumerate() {
         let mut ints = BTreeSet::new();
         let mut strs = BTreeSet::new();
@@ -84,15 +103,45 @@ pub fn verify_decision(
             collect_expr_ints(&row.output, &mut ints);
             collect_expr_strs(&row.output, &mut strs);
         }
-        let mut vals = sample_type_domain(pty, model, &ints);
-        if matches!(pty.base(), Ty::Str) && !strs.is_empty() {
+        // A computed output can vary inside a pattern interval. Prefer full
+        // enumeration on small bounded domains in that case.
+        let domain = if constant_outputs && exact_pattern_domain(pty) {
+            Ok(None)
+        } else {
+            crate::sema::eval::bounded_integers(pty, &EvalCtx::new(model))
+        };
+        let mut vals = match domain.and_then(|values| match values {
+            Some(values) => Ok(values),
+            None => checked_type_domain(pty, model, &ints),
+        }) {
+            Ok(vals) => vals,
+            Err(e) => {
+                diags.push(Diagnostic::error("E0514", e.message, e.span));
+                return None;
+            }
+        };
+        if matches!(pty.base(), Ty::Str) {
+            // Include the complement even if rows mention all the usual samples.
+            let mut other = String::new();
+            while strs.contains(&other) {
+                other.push('_');
+            }
+            strs.insert(other);
             for s in strs {
                 let cand = Val::Str(s);
-                if !vals.contains(&cand) && satisfies_type(&cand, pty, model).unwrap_or(false) {
-                    vals.push(cand);
+                match satisfies_type(&cand, pty, model) {
+                    Ok(true) if !vals.contains(&cand) => vals.push(cand),
+                    Ok(_) => {}
+                    Err(e) => {
+                        diags.push(Diagnostic::error("E0514", e.message, e.span));
+                        return None;
+                    }
                 }
             }
         }
+        let full = domain_is_complete(pty, &vals, model);
+        inputs_enumerated &= full;
+        exact_partitions &= full || exact_pattern_domain(pty);
         if vals.is_empty() {
             diags.push(Diagnostic::error(
                 "E0505",
@@ -107,6 +156,26 @@ pub fn verify_decision(
         col_domains.push(vals);
     }
 
+    const MAX_TUPLES: usize = 100_000;
+    let product = col_domains
+        .iter()
+        .fold(1usize, |n, values| n.saturating_mul(values.len()));
+    if product > MAX_TUPLES || col_domains.len() > 64 {
+        diags.push(
+            Diagnostic::error(
+                "E0508",
+                format!("decision '{}' exceeds the verification budget", dec.name.name),
+                dec.name.span,
+            )
+            .note(format!(
+                "{} columns, {product} combinations. Limits are 64 columns and {MAX_TUPLES} combinations",
+                col_domains.len()
+            ))
+            .help("narrow the input domains or split the table into smaller decisions")
+        );
+        return None;
+    }
+
     let mut state = ProverState {
         dec,
         params: &params,
@@ -115,12 +184,11 @@ pub fn verify_decision(
         col_domains: &col_domains,
         current: Vec::with_capacity(params.len()),
         combinations: 0,
-        first_hits: vec![0usize; dec.rows.len()],
         uncovered_witness: None,
         conflict_witness: None,
         refinement_error: None,
         eval_error: None,
-        row_vectors: vec![Vec::new(); dec.rows.len()],
+        row_hits: vec![Vec::new(); dec.rows.len()],
     };
 
     state.explore(0);
@@ -184,8 +252,8 @@ pub fn verify_decision(
         ok = false;
     }
 
-    for (idx, &hits) in state.first_hits.iter().enumerate() {
-        if hits == 0 && ok {
+    for (idx, hits) in state.row_hits.iter().enumerate() {
+        if hits.is_empty() && ok {
             diags.push(
                 Diagnostic::error(
                     "E0512",
@@ -208,26 +276,45 @@ pub fn verify_decision(
     }
 
     let combinations_proved = state.combinations;
-    // Every partition point is a boundary (`c - 1`, `c`, `c + 1` of some
-    // constant), so each row keeps all of its points, evenly thinned to at
-    // most `PER_ROW` while always keeping the first and last.
+    // Only materialize the selected inputs. Keeping tuple indices during
+    // verification avoids cloning every argument of up to 100,000 vectors.
     const PER_ROW: usize = 16;
-    let vectors: Vec<DecisionVector> = state
-        .row_vectors
-        .into_iter()
-        .flat_map(|rv| {
-            let n = rv.len();
-            let keep: BTreeSet<usize> = if n <= PER_ROW {
-                (0..n).collect()
+    let mut vectors = Vec::new();
+    for (row_index, hits) in state.row_hits.into_iter().enumerate() {
+        let n = hits.len();
+        for i in 0..n.min(PER_ROW) {
+            let mut index = hits[if n <= PER_ROW {
+                i
             } else {
-                (0..PER_ROW).map(|i| i * (n - 1) / (PER_ROW - 1)).collect()
-            };
-            rv.into_iter()
-                .enumerate()
-                .filter(move |(i, _)| keep.contains(i))
-                .map(|(_, v)| v)
-        })
-        .collect();
+                i * (n - 1) / (PER_ROW - 1)
+            }];
+            // explore() increments the last column fastest.
+            let mut args: Vec<_> = params
+                .iter()
+                .zip(&col_domains)
+                .rev()
+                .map(|((name, _), domain)| {
+                    let value = domain[index % domain.len()].clone();
+                    index /= domain.len();
+                    (name.clone(), value)
+                })
+                .collect();
+            args.reverse();
+            let row = &dec.rows[row_index];
+            let ctx = EvalCtx::with_vars(model, args.iter().cloned().collect());
+            let expected = eval_expr(&row.output, &ctx)
+                .map_err(|e| {
+                    diags.push(Diagnostic::error("E0514", e.message, e.span));
+                })
+                .ok()?;
+            vectors.push(DecisionVector {
+                row_index,
+                row_line: row.line,
+                args,
+                expected,
+            });
+        }
+    }
 
     Some(VerifiedDecision {
         name: dec.name.name.clone(),
@@ -237,6 +324,8 @@ pub fn verify_decision(
         ret_ty,
         row_count: dec.rows.len(),
         combinations_proved,
+        inputs_enumerated,
+        exhaustive: inputs_enumerated || (exact_partitions && constant_outputs),
         policy: match dec.policy {
             DecisionPolicy::Disjoint => "disjoint",
             DecisionPolicy::FirstMatch => "first_match",
@@ -244,6 +333,38 @@ pub fn verify_decision(
         vectors,
         decl: Box::new(dec.clone()),
     })
+}
+
+// Integer comparisons against literals change truth value only at the
+// collected cut points. Arbitrary predicates (e.g. x % 7 == 3) do not.
+fn exact_pattern_domain(ty: &Ty) -> bool {
+    fn interval(expr: &Expr, binder: &str) -> bool {
+        match expr {
+            Expr::Binary {
+                op: BinOp::And | BinOp::Or,
+                lhs,
+                rhs,
+                ..
+            } => interval(lhs, binder) && interval(rhs, binder),
+            Expr::Binary {
+                op: BinOp::Eq | BinOp::Ne | BinOp::Ge | BinOp::Gt | BinOp::Le | BinOp::Lt,
+                lhs,
+                rhs,
+                ..
+            } => {
+                matches!(lhs.as_ref(),Expr::Var(id) if id.name == binder || id.name == "self")
+                    && matches!(rhs.as_ref(), Expr::Int(..))
+            }
+            _ => false,
+        }
+    }
+    match ty {
+        Ty::Str | Ty::Int => true,
+        Ty::Refined {
+            base, binder, pred, ..
+        } if matches!(base.base(), Ty::Int) => exact_pattern_domain(base) && interval(pred, binder),
+        _ => false,
+    }
 }
 
 fn collect_pat_strs(pat: &DecisionPat, out: &mut BTreeSet<String>) {
@@ -269,12 +390,11 @@ struct ProverState<'a> {
     col_domains: &'a [Vec<Val>],
     current: Vec<Val>,
     combinations: usize,
-    first_hits: Vec<usize>,
     uncovered_witness: Option<String>,
     conflict_witness: Option<(usize, Val, usize, Val, String)>,
     refinement_error: Option<(usize, Val, String)>,
     eval_error: Option<(String, crate::diag::Span, String)>,
-    row_vectors: Vec<Vec<DecisionVector>>,
+    row_hits: Vec<Vec<usize>>,
 }
 
 impl<'a> ProverState<'a> {
@@ -288,9 +408,6 @@ impl<'a> ProverState<'a> {
     }
 
     fn explore(&mut self, col: usize) {
-        if self.combinations >= 100_000 {
-            return;
-        }
         if col == self.col_domains.len() {
             self.combinations += 1;
             self.check_tuple();
@@ -331,10 +448,14 @@ impl<'a> ProverState<'a> {
                 }
             };
 
-            if self.refinement_error.is_none()
-                && !satisfies_type(&out_val, self.ret_ty, self.model).unwrap_or(false)
-            {
-                self.refinement_error = Some((r_idx, out_val.clone(), self.format_witness()));
+            match satisfies_type(&out_val, self.ret_ty, self.model) {
+                Ok(false) if self.refinement_error.is_none() => {
+                    self.refinement_error = Some((r_idx, out_val.clone(), self.format_witness()));
+                }
+                Err(e) if self.eval_error.is_none() => {
+                    self.eval_error = Some((e.message, e.span, self.format_witness()));
+                }
+                _ => {}
             }
 
             if let Some((prev_idx, ref prev_out)) = first_match {
@@ -351,21 +472,7 @@ impl<'a> ProverState<'a> {
                     ));
                 }
             } else {
-                self.first_hits[r_idx] += 1;
-                if self.row_vectors[r_idx].len() < 1_024 {
-                    let args = self
-                        .params
-                        .iter()
-                        .zip(&self.current)
-                        .map(|((n, _), v)| (n.clone(), v.clone()))
-                        .collect();
-                    self.row_vectors[r_idx].push(DecisionVector {
-                        row_index: r_idx,
-                        row_line: row.line,
-                        args,
-                        expected: out_val.clone(),
-                    });
-                }
+                self.row_hits[r_idx].push(self.combinations - 1);
                 first_match = Some((r_idx, out_val));
                 if self.dec.policy == DecisionPolicy::FirstMatch {
                     break;

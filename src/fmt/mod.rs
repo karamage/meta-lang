@@ -7,6 +7,7 @@
 //! preserved.
 
 mod arch;
+mod json;
 
 use crate::diag::{Diagnostic, Source, Span};
 use crate::syntax::ast::*;
@@ -943,6 +944,7 @@ impl<'a> Printer<'a> {
 
     fn spec_item(&mut self, item: &SpecItem) {
         match item {
+            SpecItem::ProofExhaustive(_) => self.out.push_str("proof exhaustive"),
             SpecItem::Tier(t, _) => self.out.push_str(&format!("tier {}", t.name)),
             SpecItem::Base(b, _) => self.out.push_str(&format!("base {}", self.raw(b.span))),
             SpecItem::Protect(vs, _) => {
@@ -1086,33 +1088,8 @@ impl<'a> Printer<'a> {
                     self.out.push(']');
                 }
             }
-            CheckKind::Json { path, rules } => {
-                let p = self.value(path);
-                self.out.push_str(&format!("json {p} {{\n"));
-                self.indent += 1;
-                for r in rules {
-                    self.pad();
-                    let sel = self.raw(r.selector.span);
-                    let op = match &r.op {
-                        JsonRuleOp::Exists => "exists".to_string(),
-                        JsonRuleOp::Absent => "absent".to_string(),
-                        JsonRuleOp::Eq(v) => format!("== {}", fmt_json_expected(v)),
-                        JsonRuleOp::Ne(v) => format!("!= {}", fmt_json_expected(v)),
-                        JsonRuleOp::Lt(n) => format!("< {n}"),
-                        JsonRuleOp::Le(n) => format!("<= {n}"),
-                        JsonRuleOp::Gt(n) => format!("> {n}"),
-                        JsonRuleOp::Ge(n) => format!(">= {n}"),
-                        JsonRuleOp::Contains(s) => format!("contains {}", self.raw(s.span)),
-                        JsonRuleOp::Matches(v) => format!("matches {}", self.value(v)),
-                        JsonRuleOp::HasKey(s) => format!("has_key {}", self.raw(s.span)),
-                        JsonRuleOp::NotHasKey(s) => format!("not has_key {}", self.raw(s.span)),
-                    };
-                    self.out.push_str(&format!("{sel} {op}\n"));
-                }
-                self.indent -= 1;
-                self.pad();
-                self.out.push('}');
-            }
+            CheckKind::JsonContract(c) => self.json_contract(c),
+            CheckKind::Json { path, rules } => self.json_rules(path, rules),
             CheckKind::AddedLines { sel, pattern } => {
                 let s = self.selection(sel);
                 let v = self.value(pattern);
@@ -1381,15 +1358,6 @@ fn bin_prec(op: BinOp) -> u8 {
         | BinOp::NotIn => 50,
         BinOp::Add | BinOp::Sub => 70,
         BinOp::Mul | BinOp::Div | BinOp::Rem => 80,
-    }
-}
-
-fn fmt_json_expected(v: &JsonExpected) -> String {
-    match v {
-        JsonExpected::Null => "null".to_string(),
-        JsonExpected::Bool(b) => b.to_string(),
-        JsonExpected::Int(n) => n.to_string(),
-        JsonExpected::Str(s) => serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\"")),
     }
 }
 

@@ -2,6 +2,7 @@
 
 | Example | Tier | Shows |
 |---|---|---|
+| [`release/`](release/gate.meta) | standard | Verify a release policy with `proof exhaustive` and apply its decision table to every deployment in a JSON report. Run `meta check examples/release/gate.meta`. |
 | [`architecture/redis_reactor.meta`](architecture/redis_reactor.meta) | standard | Unified architecture + formal verification in one file: `adr` with `rationale` and `reject` (rejected alternatives), `component` ownership & `forbids ... per`, C `#include` boundary checking, `lock symbol`, `@meta-label`, and a formally verified `ReactorBarrier` state machine with LTL liveness. |
 | [`escrow/`](escrow/escrow.meta) | standard | Formal models end to end: a decision table proved complete and disjoint, a law that calls it, and a state machine model-checked with `meta verify`, then a Python implementation held to both with `bind json`. `ESCROW_BUG=1 meta check examples/escrow/escrow.meta` plants a bug and shows the shrunk trace. |
 | [`concurrency/inventory.meta`](concurrency/inventory.meta) | standard | Concurrency end to end: a non-atomic `checkout` (reserve, charge, commit) runs as two threads that can crash between steps. `meta verify` checks every interleaving, a liveness property proves crashed reservations come back, and `inventory.py` is held to the sequential view with `bind json`. The comments show two edits that break it: a check-then-act race and a missing `fair`. |

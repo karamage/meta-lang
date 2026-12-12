@@ -768,6 +768,7 @@ pub struct Spec {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SpecItem {
     Tier(Ident, Span),
+    ProofExhaustive(Span),
     Base(StrLit, Span),
     Protect(Vec<Value>, Span),
     Let(Let),
@@ -786,7 +787,10 @@ pub enum SpecItem {
 impl SpecItem {
     pub fn span(&self) -> Span {
         match self {
-            SpecItem::Tier(_, s) | SpecItem::Base(_, s) | SpecItem::Protect(_, s) => *s,
+            SpecItem::ProofExhaustive(s)
+            | SpecItem::Tier(_, s)
+            | SpecItem::Base(_, s)
+            | SpecItem::Protect(_, s) => *s,
             SpecItem::Let(l) => l.span,
             SpecItem::Type(t) => t.span,
             SpecItem::Fn(f) => f.span,
@@ -947,7 +951,19 @@ pub struct JsonRule {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct JsonContract {
+    pub path: Value,
+    pub pointer: Option<StrLit>,
+    pub each: bool,
+    pub binding: Ident,
+    pub ty: TypeExpr,
+    pub ensures: Vec<Expr>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum CheckKind {
+    JsonContract(Box<JsonContract>),
     FileExists {
         path: Value,
     },

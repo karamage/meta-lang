@@ -7,8 +7,7 @@
 </p>
 
 <p align="center">
-  <b>The deterministic Agent Harness &amp; machine-checked upgrade to <code>AGENTS.md</code> / <code>CLAUDE.md</code>.</b><br>
-  Coding agents write code faster than humans can review it. <code>meta-lang</code> is a single static Rust binary for <b>harness engineering</b> and <b>spec-driven development</b>: it <b>formally verifies</b> your specification first (types, decision tables, concurrent state machines, full LTL + Markov SLAs) — then <b>binds components, ADRs, rejected alternatives, locked signatures, and conformance tests directly to your codebase</b> so Claude Code, Cursor, Codex, and Gemini CLI stay inside tamper-proof guardrails.
+  <b>Write the policy once. Verify it, then run it against real data.</b>
 </p>
 
 <p align="center">
@@ -29,6 +28,39 @@
   <a href="#how-it-compares">Comparison</a> ·
   <a href="https://karamage.github.io/meta-lang/">Beginner's Guide</a>
 </p>
+
+## Compile a specification into a Quality Gate
+
+A production deployment needs two approvals. A hotfix needs one. What happens if someone changes the hotfix rule to zero?
+
+The [release gate](examples/release/gate.meta) defines the thresholds in a decision table. A law checks every combination of stage and hotfix status relevant to production. The same table checks the [release report](examples/release/report.json) directly. No adapter or test script is needed.
+
+```meta
+law NoBypass {
+  forall h in Bool: required(Production, h) >= 1
+}
+
+json "report.json" at "/deployments" each d: Deployment {
+  ensure d.testsPassed
+  ensure d.approvals >= required(d.stage, d.hotfix)
+}
+```
+
+Run from a checkout with Rust 1.88 or later.
+
+```sh
+cargo run -- verify examples/release/gate.meta
+cargo run -- compile examples/release/gate.meta --emit plan
+cargo run -- check examples/release/gate.meta --format agent
+```
+
+| Change | Outcome | Exit |
+|---|---|---|
+| Use the report as shipped | Gate passes | `0` |
+| Lower the second deployment's approvals to 1 in the report | Points to `report.json#/deployments/1` and the failed condition | `1` |
+| Set the production hotfix threshold to 0 in the table | The compiler rejects the policy with `h = true` | `2` |
+
+The example uses [`proof exhaustive`](docs/language.md#proof-policy). A sampled proof cannot turn this gate green. See [typed JSON contracts](docs/language.md#typed-json-contracts) for the data rules.
 
 <a id="live-workbenches"></a>
 

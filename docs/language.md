@@ -5,7 +5,7 @@ A `.meta` file has two halves that share one type system:
 - **Formal models**: types, pure functions, laws, decision tables and state machines. `meta verify` checks them before anything runs and rejects the spec with a concrete counterexample when they are wrong.
 - **Gate checks**: what the codebase and its commands must satisfy. `meta check` compiles them into a Quality Gate and runs it. A `bind` clause connects the two halves: it holds a real implementation to a verified decision table or state machine.
 
-A spec that compiles cannot silently misbehave. Every name, regex, glob, template and policy is validated, every model is verified, and only then does anything execute.
+Use a typed JSON contract to check a report, a configuration file or a collection of records with the same expressions used in laws. The compiler checks the contract before the engine reads the file.
 
 - [Lexical structure](#lexical-structure)
 - [Files, specs and tiers](#files-specs-and-tiers)
@@ -18,6 +18,8 @@ A spec that compiles cannot silently misbehave. Every name, regex, glob, templat
 - [What `meta verify` proves](#what-meta-verify-proves)
 - [Values and `let`](#values-and-let)
 - [Requirements](#requirements)
+- [Proof policy](#proof-policy)
+- [Typed JSON contracts](#typed-json-contracts)
 - [Static checks](#static-checks)
 - [Command checks](#command-checks)
 - [Modifiers](#modifiers)
@@ -187,7 +189,7 @@ The header names the input columns (they must match the parameters, in order) an
 
 `policy disjoint` (the default) means rows must not overlap unless they agree, so the order of rows does not matter. `policy first_match` means the first matching row wins and overlaps are allowed.
 
-`meta verify` proves, for every table:
+The compiler checks four properties of each table.
 
 | Property | Error | Witness |
 |---|---|---|
@@ -196,7 +198,7 @@ The header names the input columns (they must match the parameters, in order) an
 | **No dead rows**: every row fires for some input | E0512 | the shadowed row |
 | **Well-typed output**: every output satisfies the return type | E0513 | the input and the bad output |
 
-These proofs are exact for the patterns above. Each column's domain is split at every constant in the table, and patterns are constant between consecutive split points, so checking one representative per segment covers every input. Output expressions are evaluated at the partition points, so E0513 is exact for constant outputs and boundary-checked for computed ones.
+The certificate distinguishes `inputs_enumerated` (all concrete inputs were visited) from `exhaustive` (all obligations were covered). For literal integer, Boolean or string outputs, the compiler can also prove a table by partitioning simple integer intervals and strings. It checks values around each integer cut and includes a string outside the listed literals. Arbitrary predicates and computed outputs may only be sampled. The verdict then reports the size of that sample. Conformance vectors are a separate subset of checked inputs.
 
 A decision table is a function: laws, functions and machine guards can call `fee(plan, amount)`.
 
@@ -473,6 +475,18 @@ step 3: the implementation accepted `release()` although `require status == Fund
   │ 3. release() -> accepted, but `require status == Funded` is false here; expected a rejection
 ```
 
+## Proof policy
+
+Add `proof exhaustive` once inside `spec` to make proof coverage a compile-time condition across all requirements and included laws. It works at every tier. The default permits a clearly marked bounded or sampled result.
+
+- A top-level universal law must cover its entire domain. An empty product or a top-level implication whose premise never holds under that quantifier also fails this policy.
+- Each decision must be fully enumerated or have exact partition coverage. Each machine must finish its search with complete action inputs within the configured concurrency and failure model.
+- A policy failure is E0509, exit 2, before any commands run. JSON certificates include `proof.requires_exhaustive`, per-model `exhaustive`, and per-law `vacuous`. This policy covers the formal model. Implementation tests still exercise the generated vectors and traces, and JSON contracts cover the supplied data.
+
+Quantifier bindings are evaluated left to right. For example, `forall x in 0..=3, y in 1..=x: y <= x` checks six pairs. An empty inner range skips that prefix. Integer ranges of up to 4,096 values are enumerated in quantifiers. Larger ranges in a top-level universal law use boundary samples. Nested quantifiers need an enumerable domain to supply a Boolean. Evaluation stops with an error after 100,000 nested binding visits per evaluation context.
+
+The compiler rejects a search exceeding its budget (E0508). A law allows 50,000 tuples, 100,000 domain expansions and 64 bindings. A decision allows 100,000 combinations and 64 columns. A `choose` step allows 4,096 choice combinations. Reaching the final allowed tuple is valid. Attempting another cannot produce a passing certificate.
+
 ## What `meta verify` proves
 
 `meta verify` is a model checker and a decision-table prover, not a theorem prover. It is exact where the domains are finite or the structure allows it, and says so in its output:
@@ -480,7 +494,7 @@ step 3: the implementation accepted `release()` although `require status == Fund
 | Construct | Result | Exact when |
 |---|---|---|
 | Refinement inhabitation | proved | always (a witness is found) or reported |
-| Decision table completeness, consistency, dead rows | proved | always, for the patterns above |
+| Decision table | exact or sampled | every input was enumerated or the compiler established constant patterns and outputs on each partition |
 | Law | `proved exhaustively` or `holds on N boundary-partitioned instances` | every quantified domain was enumerated |
 | Machine properties: invariants, `transition` rules, deadlocks, races | `proved over the full state space` or `checked (bounded: …)` | the search finished below `depth`/`max_states` with every action input enumerated |
 | Liveness `property`s under fairness | the same | the same; a reported lasso is always a real behaviour, even when the search is bounded |
@@ -609,6 +623,27 @@ json "package.json" {
 ```
 
 `layers` lists layers from the bottom up; an import from a layer into any later layer is a violation, reported at the importing line. Cycles are found with Tarjan's strongly connected components and reported as the shortest cycle.
+
+### Typed JSON contracts
+
+The [release example](../examples/release/gate.meta) applies a decision to each record and checks coverage across the whole list.
+
+```meta
+json "report.json" at "/deployments" each d: Deployment {
+  ensure d.testsPassed
+  ensure d.approvals >= required(d.stage, d.hotfix)
+}
+
+json "report.json" at "/deployments" as rows: List<Deployment> {
+  ensure forall s in Stage: exists d in rows: d.stage == s
+}
+```
+
+- Omit `at` to select the document root. Otherwise use a JSON Pointer, with `~0` for a literal tilde and `~1` for a slash in a key. A missing target fails.
+- `as` checks one value. `each` requires a non-empty array and evaluates every element in order. Use `as rows: List<T>` when an empty list is meaningful. An empty body checks just the declared type.
+- Every declared record field must exist. Extra fields are ignored. Enums use variant strings, `Int` requires a signed 64-bit integer, and `Option<T>` accepts JSON null or a valid T. Lists and sets use arrays. Maps take objects or arrays of key/value pairs. Duplicate object keys fail, even in nested data.
+- Every `ensure` must type-check as `Bool`. Expressions may call declared functions and decisions. `meta verify` checks the specification without reading the report. `meta check` loads each path once during the static phase, before `run` commands. Generate the report before invoking the gate.
+- For a failed condition, the finding gives the spec line and the data location, such as `report.json#/deployments/1`. A decoding failure identifies the offending field. Standard `hint`, `advisory` and `per` modifiers apply.
 
 ### Cognition Index: `must be indexed`
 
@@ -768,7 +803,7 @@ Exit codes: `0` the gate passed (warnings allowed), `1` the gate failed, `2` spe
 file        = { top_item } ;
 top_item    = "include" STRING | let | type | fn | law | spec ;
 spec        = "spec" ( IDENT | STRING ) "{" { spec_item } "}" ;
-spec_item   = "tier" IDENT | "base" STRING | "protect" values
+spec_item   = "tier" IDENT | "proof" "exhaustive" | "base" STRING | "protect" values
             | let | type | fn | law | decision | machine | req | check ;
 let         = "let" IDENT "=" value ;
 value       = STRING | REGEX | IDENT | "[" [ value { "," value } [ "," ] ] "]" ;
@@ -833,6 +868,7 @@ check_head  = "file" value ( "exists" | "absent" )
             | "each" STRING "requires" STRING { "," STRING }
             | "layers" ( "[" values "]" | values )
             | "json" value "{" { STRING json_op [ "," ] } "}"
+            | "json" value [ "at" STRING ] ( "as" | "each" ) IDENT ":" type_expr "{" { "ensure" expr } "}"
             | run
             | "cases" STRING { run_opt } "{" table "}" { expect }
             | "forall" binding { "," binding } "{" { forall_item } "}" ;

@@ -367,7 +367,15 @@ impl Checker {
             Expr::Call { func, args, span } => self.infer_call(func, args, *span, env),
             Expr::Quantifier { bindings, body, .. } => {
                 let mut qenv = env.clone();
+                let mut names = BTreeSet::new();
                 for b in bindings {
+                    if !names.insert(&b.name.name) {
+                        self.diags.push(Diagnostic::error(
+                            "E0221",
+                            format!("duplicate quantifier variable '{}'", b.name.name),
+                            b.name.span,
+                        ));
+                    }
                     let bty = match &b.domain {
                         QuantDomain::Type(te) => self.resolve_type_expr(te),
                         QuantDomain::Expr(e) => {

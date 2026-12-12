@@ -213,10 +213,7 @@ impl Cx<'_> {
             return Vec::new();
         };
         let line = self.line(d.span);
-        let summary = format!(
-            "proved exhaustive & {} ({} rows, {} partitions)",
-            vd.policy, vd.row_count, vd.combinations_proved
-        );
+        let summary = vd.verdict();
         let mut out = vec![Check {
             label: format!("decision {} ({summary})", d.name.name),
             kind: CheckKind::FormalProof {
@@ -508,6 +505,49 @@ impl Cx<'_> {
                     CheckKind::Layers {
                         layers: compiled_layers,
                     },
+                )
+            }
+            K::JsonContract(c) => {
+                let path = self.path(&c.path)?;
+                let ty = self.model.resolve_type_expr_pure(&c.ty)?;
+                let mut pointer = String::new();
+                if let Some(p) = &c.pointer {
+                    pointer.clone_from(&p.value);
+                    if (!pointer.is_empty() && !pointer.starts_with('/'))
+                        || pointer.match_indices('~').any(|(i, _)| {
+                            !matches!(pointer.as_bytes().get(i + 1), Some(b'0' | b'1'))
+                        })
+                    {
+                        self.err(Diagnostic::error("E0344", "invalid JSON Pointer", p.span)
+                            .help("use /items/0 or the empty string for the root. Escape ~ as ~0 and / as ~1"));
+                        return None;
+                    }
+                }
+                let ensures = c
+                    .ensures
+                    .iter()
+                    .map(|expr| JsonAssertion {
+                        line: self.line(expr.span()),
+                        source: self.slice(expr.span()),
+                        expr: expr.clone(),
+                    })
+                    .collect();
+                let mode = if c.each { "each" } else { "as" };
+                let label = format!(
+                    "json {path:?}#{pointer} {mode} {}: {}",
+                    c.binding.name,
+                    ty.display()
+                );
+                (
+                    label,
+                    CheckKind::JsonContract(JsonContractPlan {
+                        path,
+                        pointer,
+                        each: c.each,
+                        binding: c.binding.name.clone(),
+                        ty,
+                        ensures,
+                    }),
                 )
             }
             K::Json { path, rules } => {

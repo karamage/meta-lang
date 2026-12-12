@@ -227,3 +227,189 @@ fn generators() {
 fn builtins_cannot_be_redefined() {
     assert!(codes(r#"let SECRETS = /x/ spec x { file "a" exists }"#).contains(&"E0101"));
 }
+
+#[test]
+fn proof_policy_rejects_vacuous_and_sampled_laws() {
+    for body in [
+        "forall n in Int: n == n",
+        "forall n in 2..=1: false",
+        "forall n in 1..=2: n == 0 implies false",
+    ] {
+        let source = format!("spec x {{ law L {{ {body} }} }}");
+        let proof = gate(&source).proof;
+        assert!(!proof.laws[0].exhaustive || proof.laws[0].vacuous);
+        assert!(codes(&source.replace("spec x {", "spec x { proof exhaustive")).contains(&"E0509"));
+    }
+}
+
+#[test]
+fn dependent_quantifiers_have_real_witnesses_and_empty_prefixes_are_local() {
+    let source = "spec x { proof exhaustive law L { forall x in 0..=3, y in 1..=x: y <= x } }";
+    let law = &gate(source).proof.laws[0];
+    assert_eq!(law.instances_checked, 6);
+    assert!(law.exhaustive);
+    let bad = compile_str(&source.replace("y <= x", "y < x"));
+    assert!(bad.gate.is_none());
+    assert!(bad
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "E0506" && format!("{d:?}").contains("x = 1, y = 1")));
+}
+
+#[test]
+fn expression_errors_do_not_become_empty_domains_or_success() {
+    for expr in [
+        "forall n in [1 / 0]: true",
+        "true and (forall x in Int: x == x)",
+        "sum([9223372036854775807, 1]) > 0",
+        "abs(-9223372036854775807 - 1) > 0",
+    ] {
+        let source = format!("spec x {{ law L {{ {expr} }} }}");
+        assert!(
+            codes(&source).contains(&"E0507"),
+            "{expr} {:?}",
+            codes(&source)
+        );
+    }
+}
+
+#[test]
+fn budgets_are_inclusive_and_cannot_certify_a_prefix() {
+    let source = "spec x { law L { forall a in 1..=250, b in 1..=200: true } }";
+    assert_eq!(gate(source).proof.laws[0].instances_checked, 50_000);
+    assert!(codes(&source.replace("250", "251")).contains(&"E0508"));
+    let table = "type D = Int where self in 1..=47
+spec x {
+  decision f(a: D, b: D, c: D) -> Bool {
+    | a | b | c | -> | ok |
+    | _ | _ | _ | -> | true |
+  }
+}";
+    assert!(codes(table).contains(&"E0508"));
+}
+
+#[test]
+fn decisions_include_outlying_and_complement_inputs() {
+    let source = r#"spec x {
+  decision f(a: Int) -> Bool {
+    | a | -> | ok |
+    | <= 5000 | -> | true |
+  }
+}"#;
+    assert!(codes(source).contains(&"E0510"));
+    let strings = source
+        .replace("Int", "Str")
+        .replace("<= 5000", r#""", "a", "test""#);
+    assert!(codes(&strings).contains(&"E0510"), "{:?}", codes(&strings));
+}
+
+#[test]
+fn computed_decisions_report_their_actual_coverage() {
+    let source = "spec x {
+  decision f(a: Int) -> Int {
+    | a | -> | result |
+    | _ | -> | a |
+  }
+}";
+    let proof = gate(source).proof;
+    assert!(!proof.decisions[0].exhaustive);
+    assert!(proof.decisions[0].verdict().contains("sampled"));
+    let strict = source.replace("spec x {", "spec x { proof exhaustive");
+    assert!(codes(&strict).contains(&"E0509"));
+    let proof = gate(&strict.replace("-> | a |", "-> | 0 |")).proof;
+    assert!(proof.decisions[0].exhaustive);
+    assert!(!proof.decisions[0].inputs_enumerated);
+}
+
+#[test]
+fn duplicate_proofs_cannot_steal_another_requirements_certificate() {
+    assert!(codes("spec x { law A {true} law A {true} }").contains(&"E0224"));
+    assert!(codes("spec x { law L {forall a in Bool, a in Bool: a} }").contains(&"E0221"));
+    assert!(codes("spec x { proof exhaustive proof exhaustive }").contains(&"E0302"));
+    let spec = include_str!("../../examples/release/gate.meta");
+    assert!(codes(&spec.replace("decision required", "decision min")).contains(&"E0224"));
+}
+
+#[test]
+fn typed_json_is_checked_before_reading_the_artifact() {
+    let spec = include_str!("../../examples/release/gate.meta");
+    let g = gate(spec);
+    assert!(g.proof.requires_exhaustive);
+    let json = serde_json::to_value(&g).unwrap();
+    let check = &json["requirements"][1]["checks"][2]["kind"];
+    assert_eq!(check["type"], "json_contract");
+    assert_eq!(check["ensures"][0]["source"], "d.testsPassed");
+    for (from, to, code) in [
+        ("ensure d.testsPassed", "ensure d.approvals", "E0230"),
+        ("ensure d.testsPassed", "ensure d.typo", "E0231"),
+        ("each d: Deployment", "each d: UnknownType", "E0244"),
+        ("/deployments", "/bad~2escape", "E0344"),
+        ("report.json", "../report.json", "E0203"),
+        ("| 1         |", "| 0         |", "E0506"),
+    ] {
+        let got = codes(&spec.replace(from, to));
+        assert!(got.contains(&code), "{to}: {got:?}");
+    }
+}
+
+#[test]
+fn choice_domains_do_not_silently_stop_at_sixty_four() {
+    let spec = "spec x {
+        machine Pick {
+            state { n: Int }
+            init { n: 0 }
+            invariant Small { n < 65 }
+            action pick() {
+                require n == 0
+                step { choose v in 1..=65 n = v }
+            }
+        }
+    }";
+    assert!(codes(spec).contains(&"E0534"), "{:?}", codes(spec));
+    assert!(codes(&spec.replace("1..=65", "1..=4097")).contains(&"E0508"));
+}
+
+#[test]
+fn exhaustive_policy_rejects_a_bounded_machine() {
+    let source = "spec x {
+        proof exhaustive
+        machine Count {
+            state { n: Int }
+            init { n: 0 }
+            action inc() { require n < 3 step { n = n + 1 } }
+            verify { depth 1 }
+        }
+    }";
+    assert!(codes(source).contains(&"E0509"), "{:?}", codes(source));
+    assert!(gate(&source.replace("depth 1", "depth 3")).proof.machines[0].exhaustive);
+}
+
+#[test]
+fn synthesized_vectors_span_large_products_and_replay_the_correct_row() {
+    let g = gate(
+        "type N = Int where self in 0..=2047
+    spec x {
+        proof exhaustive
+        decision f(flag: Bool, n: N) -> Int {
+            | flag  | n | -> | result |
+            | true  | _ | -> | n + 1  |
+            | false | _ | -> | n      |
+        }
+    }",
+    );
+    let d = &g.proof.decisions[0];
+    assert_eq!(d.combinations_proved, 4096);
+    assert!(d.inputs_enumerated);
+    assert_eq!(d.vectors.len(), 32);
+    use crate::sema::Val;
+    for (row, vectors) in d.vectors.as_chunks::<16>().0.iter().enumerate() {
+        assert_eq!(vectors[0].args[1].1, Val::Int(0));
+        assert_eq!(vectors[15].args[1].1, Val::Int(2047));
+        for v in vectors {
+            assert_eq!(v.row_index, row);
+            assert_eq!(v.args[0].1, Val::Bool(row == 0));
+            let Val::Int(n) = v.args[1].1 else { panic!() };
+            assert_eq!(v.expected, Val::Int(n + i64::from(row == 0)));
+        }
+    }
+}

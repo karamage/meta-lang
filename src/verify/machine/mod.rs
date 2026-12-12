@@ -392,7 +392,13 @@ pub fn verify_machine_with_overrides(
         let mut param_domains = Vec::new();
         for p in &act.params {
             let pty = model.resolve_type_expr_pure(&p.ty)?;
-            let mut vals = sample_type_domain(&pty, model, &thresholds);
+            let mut vals = match crate::sema::eval::checked_type_domain(&pty, model, &thresholds) {
+                Ok(values) => values,
+                Err(e) => {
+                    diags.push(Diagnostic::error("E0530", e.message, e.span));
+                    return None;
+                }
+            };
             inputs_complete &= crate::sema::eval::domain_is_complete(&pty, &vals, model);
             // Keep per-parameter branching tractable while preserving boundary extremes & midpoints.
             if vals.len() > 8 {
@@ -888,6 +894,34 @@ fn threads_of(state: &StateMap) -> Vec<Val> {
     }
 }
 
+/// The checker and replay must explore the same branches. Exceeding the
+/// finite budget is an error, never a successful prefix of a range.
+fn choice_values(collection: Val, used: usize) -> Result<Vec<Val>, String> {
+    const MAX: usize = 4096;
+    let limit = "choose exceeds 4096 combinations per step. Narrow the choice domain";
+    let values = match collection {
+        Val::List(xs) => xs,
+        Val::Set(xs) => xs.into_iter().collect(),
+        Val::Map(entries) => entries.into_keys().collect(),
+        Val::Range { lo, hi } => {
+            if hi as i128 - (lo as i128) + 1 > (MAX - used) as i128 {
+                return Err(limit.into());
+            }
+            (lo..=hi).map(Val::Int).collect()
+        }
+        other => {
+            return Err(format!(
+                "choose expected a collection or range, got {}",
+                other.display()
+            ))
+        }
+    };
+    if values.len() > MAX - used {
+        return Err(limit.into());
+    }
+    Ok(values)
+}
+
 /// All post-states of firing `act` as one atomic step from `state`, running
 /// every step of a multi-step action back to back (and branching on `choose`).
 /// Empty when the action is not enabled (`require` or a later `await` is false,
@@ -920,21 +954,8 @@ pub fn atomic_successors(
                 let mut next_envs = Vec::new();
                 for vars in envs {
                     let ctx = EvalCtx::with_vars(model, vars.clone());
-                    let items: Vec<Val> = match eval_expr(cexpr, &ctx).map_err(|e| e.message)? {
-                        Val::List(xs) => xs,
-                        Val::Set(xs) => xs.into_iter().collect(),
-                        Val::Map(entries) => entries.into_keys().collect(),
-                        Val::Range { lo, hi } if hi >= lo => {
-                            (lo..=hi).take(64).map(Val::Int).collect()
-                        }
-                        Val::Range { .. } => Vec::new(),
-                        other => {
-                            return Err(format!(
-                                "`choose` expected a collection or range, got `{}`",
-                                other.display()
-                            ))
-                        }
-                    };
+                    let collection = eval_expr(cexpr, &ctx).map_err(|e| e.message)?;
+                    let items = choice_values(collection, next_envs.len())?;
                     for item in items {
                         let mut v2 = vars.clone();
                         v2.insert(cvar.name.clone(), item);

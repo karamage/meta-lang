@@ -49,6 +49,7 @@ struct Parser<'a> {
 const TOP_ITEMS: &[&str] = &["include", "let", "type", "fn", "law", "spec"];
 const SPEC_ITEMS: &[&str] = &[
     "tier",
+    "proof",
     "base",
     "protect",
     "let",
@@ -439,6 +440,11 @@ impl<'a> Parser<'a> {
                 {
                     let sp = kw.to(id.span);
                     items.push(SpecItem::Tier(id, sp));
+                }
+            } else if self.at_kw("proof") {
+                let kw = self.bump().span;
+                if let Some(end) = self.expect_kw("exhaustive") {
+                    items.push(SpecItem::ProofExhaustive(kw.to(end)));
                 }
             } else if self.at_kw("base") {
                 let kw = self.bump().span;
