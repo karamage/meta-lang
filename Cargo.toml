@@ -1,6 +1,6 @@
 [package]
 name = "meta-lang"
-version = "0.1.3"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Deterministic agent harness & formal specification language — machine-checked upgrade to AGENTS.md/CLAUDE.md with model checking, ADRs, and tamper-proof Quality Gates."
