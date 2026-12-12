@@ -989,7 +989,7 @@ done</pre></div>
 <div class="code"><div class="label">.github/workflows/gate.yml (excerpt)</div><pre data-lang="yaml">- uses: actions/checkout@v4
   with:
     fetch-depth: 0
-- uses: karamage/meta-lang@v0.2.0
+- uses: karamage/meta-lang@v0.2.1
   with:
     spec: gate.meta</pre></div>
 <p>Running <code>meta check --format github --base origin/main</code> without the Action does the same thing.</p>

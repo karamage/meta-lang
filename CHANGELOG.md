@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## [0.2.1] - 2026-12-12
 
 - Added typed JSON contracts. Bind a single value with `as` or every item in a non-empty array with `each`, then evaluate `ensure` using the same types, functions and decisions as the model. See the [release example](examples/release/gate.meta).
 - Added `proof exhaustive` and coverage metadata for decisions and laws. The compiler rejects incomplete searches that previously stopped silently at the law, decision and machine choice limits.
@@ -131,6 +131,7 @@ Initial release.
 - Claude Code integration: `meta hook claude-guard` (PreToolUse) and `meta hook claude-stop` (Stop).
 - A reusable GitHub Action and an install script for prebuilt binaries.
 
+[0.2.1]: https://github.com/karamage/meta-lang/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/karamage/meta-lang/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/karamage/meta-lang/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/karamage/meta-lang/compare/v0.1.0...v0.1.1

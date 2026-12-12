@@ -2,7 +2,7 @@
   "name": "meta-lang",
   "displayName": "meta-lang",
   "description": "Syntax highlighting for meta-lang specifications (.meta)",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "publisher": "karamage",
   "license": "MIT",
   "repository": { "type": "git", "url": "https://github.com/karamage/meta-lang" },
