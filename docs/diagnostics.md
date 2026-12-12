@@ -91,6 +91,7 @@ error[E0534]: invariant `NoCarsOnWalk` violated in machine `Crossing` after 2 st
 | E0221 | Duplicate parameter |
 | E0222 | Unknown variable, enum variant or function (with "did you mean") |
 | E0223 | Wrong number of arguments |
+| E0224 | Duplicate law, decision or machine name, or a decision that shadows a function |
 | E0230 | Type mismatch |
 | E0231 | Unknown or missing record field, or `with` on a non-record |
 | E0232 | Indexing a value that cannot be indexed |
@@ -108,7 +109,7 @@ error[E0534]: invariant `NoCarsOnWalk` violated in machine `Crossing` after 2 st
 |---|---|
 | E0300 | No `spec` block, or more than one |
 | E0301 | Unknown tier |
-| E0302 | `tier` or `base` declared twice |
+| E0302 | Duplicate tier, proof policy or diff base |
 | E0303 | Invalid `base` ref |
 | E0304 | Duplicate requirement id |
 | E0305 | `trace` in a requirement without an id |
@@ -132,6 +133,7 @@ error[E0534]: invariant `NoCarsOnWalk` violated in machine `Crossing` after 2 st
 | W0332 | Generated variable never used in the command |
 | E0333 | `runs` outside 1–100000 |
 | E0334 | Unknown or invalid generator |
+| E0344 | Malformed JSON Pointer in a typed JSON contract |
 
 ## Tier policies (E04xx)
 
@@ -157,9 +159,11 @@ These come from `meta verify`, which `meta check` and `meta compile` also run be
 | E0501 | Table header does not match the decision's parameters |
 | E0502 | Decision table has no rows |
 | E0503 | Pattern does not fit the column's type (e.g. a `Bool` pattern in an `Int` column, an unknown variant) |
-| E0505 | Uninhabited type: a refinement no value satisfies, or an empty parameter domain |
+| E0505 | No valid inhabitant was found in the checked domain |
 | E0506 | A `law` is false; the note gives the counterexample |
 | E0507 | Evaluating a `law` failed (division by zero, overflow, recursion limit); the note gives the input |
+| E0508 | Verification budget exceeded for a law, decision or machine choice. Split the cases or narrow the domains |
+| E0509 | Missing certificate, or a bounded, sampled or vacuous result under `proof exhaustive` |
 | W0501 | A `law` quantifies over an empty domain |
 | W0502 | A `law` of the form `A implies B` holds only because `A` was never true |
 | E0510 | Decision table is not exhaustive; the note gives an input no row matches |
@@ -190,7 +194,7 @@ These come from `meta verify`, which `meta check` and `meta compile` also run be
 | E0535 | Deadlock: a reachable non-terminal state with no enabled action, or running threads that all wait on an `await` that can never become true |
 | E0536 | An action is never enabled within the search bound |
 | W0536 | The same, reported as a warning in `tier prototype` |
-| E0537 | A relational action (`ensure` without `step`) has too many candidate successor states to enumerate |
+| E0537 | A relational action needs an explicit step because its successor domain cannot be fully enumerated |
 | E0538 | A `transition` rule is false for some step; the note gives the trace ending in that step |
 | E0540 | A liveness `property` fails: the note gives an infinite fair behaviour as a lasso (a trace, then a loop that repeats forever, or a state the behaviour never leaves) and the help says which action's fairness would rule it out |
 | E0541 | A `reachable` goal is impossible: no state in the full state space satisfies it |

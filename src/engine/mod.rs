@@ -209,6 +209,7 @@ pub struct Options {
     pub skip_exec: bool,
 }
 
+#[derive(Clone)]
 pub(super) struct Outcome {
     status: Status,
     summary: String,
@@ -264,6 +265,7 @@ struct Ctx<'a> {
     ws: &'a Workspace,
     opts: &'a Options,
     locked: Option<lock::Entries>,
+    json: json_check::Documents<'a>,
 }
 
 pub fn run(gate: &Gate, opts: &Options) -> Report {
@@ -291,6 +293,7 @@ pub fn run_with_workspace(gate: &Gate, ws: &Workspace, opts: &Options) -> Report
         ws,
         opts,
         locked,
+        json: json_check::Documents::new(gate, &ws.root),
     };
 
     let selected: Vec<&Requirement> = gate
@@ -679,8 +682,11 @@ impl<'a> Ctx<'a> {
             CheckKind::LockVerifier { component, path } => {
                 arch::check_lock_verifier(self.ws, component, path, self.locked.as_ref())
             }
+            CheckKind::JsonContract(plan) => {
+                json_check::check_contract(&self.json, &self.opts.spec_rel, plan, &self.gate.model)
+            }
             CheckKind::Json { path, rules } => {
-                json_check::check_json(&self.ws.root, &self.opts.spec_rel, path, rules)
+                json_check::check_json(&self.json, &self.opts.spec_rel, path, rules)
             }
             CheckKind::AddedLines { files, pattern } => self.added_lines(files, pattern),
             CheckKind::Each { template, requires } => self.each(template, requires),

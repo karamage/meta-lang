@@ -111,6 +111,16 @@ fn phase(c: &Check) -> &'static str {
     }
 }
 
+fn contract_label(c: &Check) -> String {
+    let mut label = c.label.clone();
+    if let CheckKind::JsonContract(plan) = &c.kind {
+        for assertion in &plan.ensures {
+            label.push_str(&format!(" ensure {}", pretty::expr_top(&assertion.expr)));
+        }
+    }
+    label
+}
+
 fn details(c: &Check) -> String {
     match &c.kind {
         CheckKind::Run(p) => timeout_note(p),
@@ -161,6 +171,9 @@ fn plan(gate: &Gate, spec_rel: &str) -> String {
         "protected: {}\n",
         protected_list(gate, spec_rel).join(", ")
     ));
+    if gate.proof.requires_exhaustive {
+        out.push_str("proof policy: exhaustive\n");
+    }
     if gate.proof.has_formal_models() {
         out.push_str(&format!("formal proof: {}\n", gate.proof.summary_line()));
     }
@@ -186,6 +199,15 @@ fn plan(gate: &Gate, spec_rel: &str) -> String {
                 format!("  [{}]", flags.join(", "))
             };
             out.push_str(&format!("  {:<6} {}{flags}\n", phase(c), c.label));
+            if let CheckKind::JsonContract(plan) = &c.kind {
+                for assertion in &plan.ensures {
+                    out.push_str(&format!(
+                        "         ensure {}  (line {})\n",
+                        pretty::expr_top(&assertion.expr),
+                        assertion.line
+                    ));
+                }
+            }
         }
     }
     out
@@ -408,10 +430,7 @@ fn markdown(gate: &Gate, spec_rel: &str) -> String {
                 out.push_str(doc.trim());
                 out.push_str("\n\n");
             }
-            out.push_str(&format!(
-                "Proved **exhaustive** and **{}** across {} domain partitions.\n\n",
-                d.policy, d.combinations_proved
-            ));
+            out.push_str(&format!("{}\n\n", d.verdict()));
             let mut headers: Vec<String> = d.params.iter().map(|(n, _)| format!("`{n}`")).collect();
             headers.push(format!("→ `{}`", d.ret_ty.display()));
             out.push_str(&format!("| {} |\n", headers.join(" | ")));
@@ -557,7 +576,7 @@ fn markdown(gate: &Gate, spec_rel: &str) -> String {
         for c in &r.checks {
             out.push_str(&format!(
                 "| `{}`{} | {} | {} |\n",
-                md_escape(&c.label),
+                md_escape(&contract_label(c)),
                 if c.advisory { " *(advisory)*" } else { "" },
                 phase(c),
                 md_escape(&c.effective_hint())
@@ -717,7 +736,7 @@ fn agent_prompt(gate: &Gate, spec_rel: &str) -> String {
     {
         out.push_str(&format!("### {}\n", r.display_name()));
         for c in &r.checks {
-            out.push_str(&format!("- {}\n", c.label));
+            out.push_str(&format!("- {}\n", contract_label(c)));
         }
         out.push('\n');
     }

@@ -60,8 +60,12 @@ impl Parser<'_> {
         } else if self.at_kw("json") {
             self.bump();
             let path = self.parse_value()?;
-            let rules = self.parse_json_rules()?;
-            CheckKind::Json { path, rules }
+            if self.at_kw("as") || self.at_kw("each") || self.at_kw("at") {
+                self.parse_json_contract(path, start)?
+            } else {
+                let rules = self.parse_json_rules()?;
+                CheckKind::Json { path, rules }
+            }
         } else if self.at_kw("added") {
             self.bump();
             self.expect_kw("lines")?;
@@ -102,6 +106,36 @@ impl Parser<'_> {
             mods,
             span: start.to(end),
         })
+    }
+
+    fn parse_json_contract(&mut self, path: Value, start: Span) -> Option<CheckKind> {
+        let pointer = if self.eat_kw("at").is_some() {
+            Some(self.parse_str("a JSON Pointer")?)
+        } else {
+            None
+        };
+        let each = self.eat_kw("each").is_some();
+        if !each {
+            self.expect_kw("as")?;
+        }
+        let binding = self.parse_ident("a name for the JSON value")?;
+        self.expect_punct(TokenKind::Colon)?;
+        let ty = self.parse_type_expr()?;
+        self.expect_punct(TokenKind::LBrace)?;
+        let mut ensures = Vec::new();
+        while self.eat_kw("ensure").is_some() {
+            ensures.push(self.parse_expr()?);
+        }
+        self.expect_punct(TokenKind::RBrace)?;
+        Some(CheckKind::JsonContract(Box::new(JsonContract {
+            path,
+            pointer,
+            each,
+            binding,
+            ty,
+            ensures,
+            span: start.to(self.prev_span()),
+        })))
     }
 
     pub(super) fn parse_layers_list(&mut self) -> Option<Vec<Value>> {

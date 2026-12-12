@@ -149,28 +149,11 @@ impl Mc<'_> {
                     msg: e.message,
                     span: cexpr.span(),
                 })?;
-                let items: Vec<Val> = match coll {
-                    Val::List(xs) => xs,
-                    Val::Set(xs) => xs.into_iter().collect(),
-                    Val::Map(entries) => entries.into_keys().collect(),
-                    Val::Range { lo, hi } => {
-                        if hi < lo {
-                            Vec::new()
-                        } else {
-                            (lo..=hi).take(64).map(Val::Int).collect()
-                        }
-                    }
-                    other => {
-                        return Err(StepErr {
-                            code: "E0530",
-                            msg: format!(
-                                "`choose` expected a collection or range, got `{}`",
-                                other.display()
-                            ),
-                            span: cexpr.span(),
-                        })
-                    }
-                };
+                let items = choice_values(coll, next_envs.len()).map_err(|msg| StepErr {
+                    code: "E0508",
+                    msg,
+                    span: cexpr.span(),
+                })?;
                 for item in items {
                     let mut v2 = vars.clone();
                     v2.insert(cvar.name.clone(), item.clone());
@@ -447,7 +430,19 @@ impl Mc<'_> {
         let mut field_domains = Vec::new();
         let mut product_est = 1usize;
         for (fname, fty) in &self.fields {
-            let vals = sample_type_domain(fty, self.model, &self.thresholds);
+            let vals = crate::sema::eval::checked_type_domain(fty, self.model, &self.thresholds)
+                .map_err(|e| StepErr {
+                    code: "E0530",
+                    msg: e.message,
+                    span: e.span,
+                })?;
+            if !crate::sema::eval::domain_is_complete(fty, &vals, self.model) {
+                return Err(StepErr {
+                    code: "E0537",
+                    msg: format!("cannot fully enumerate state field '{fname}' for a relational action. Add an explicit step"),
+                    span: act.span,
+                });
+            }
             product_est = product_est.saturating_mul(vals.len().max(1));
             if product_est > 1_024 {
                 return Err(StepErr {

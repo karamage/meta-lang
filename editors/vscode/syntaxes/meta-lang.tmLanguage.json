@@ -98,7 +98,7 @@
       "patterns": [
         {
           "name": "keyword.control.meta-lang",
-          "match": "\\b(tier|base|protect|doc|trace|file|files|added|lines|each|requires|run|cases|forall|runs|seed|expect|hint|advisory|layers|json|state|init|terminal|require|step|ensure|verify|bind|policy|traces|steps|depth|max_states|deadlocks|reachability|threads|crashes|var|await|choose|fair|strong|fault|unfair|assume|always|eventually|leads_to|until|unless|possibly|symmetric|ephemeral|weight|cost|prob|if|then|else|match|with|statement|rationale|reject|governs|status|parent|external|internal|visibility|owns|packages|uses|forbids|per|reason|lock|symbol|label|verified_by|expires|until)\\b"
+          "match": "\\b(tier|proof|exhaustive|base|protect|doc|trace|file|files|added|lines|each|requires|run|cases|forall|runs|seed|expect|hint|advisory|layers|json|at|as|state|init|terminal|require|step|ensure|verify|bind|policy|traces|steps|depth|max_states|deadlocks|reachability|threads|crashes|var|await|choose|fair|strong|fault|unfair|assume|always|eventually|leads_to|until|unless|possibly|symmetric|ephemeral|weight|cost|prob|if|then|else|match|with|statement|rationale|reject|governs|status|parent|external|internal|visibility|owns|packages|uses|forbids|per|reason|lock|symbol|label|verified_by|expires|until)\\b"
         },
         {
           "name": "keyword.operator.meta-lang",

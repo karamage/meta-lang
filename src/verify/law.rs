@@ -1,15 +1,14 @@
 //! Compile-time verification of refinement type inhabitation and algebraic
 //! `law` declarations.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use serde::Serialize;
 
 use crate::diag::Diagnostic;
 use crate::sema::check::SemanticModel;
 use crate::sema::eval::{
-    collect_expr_ints, collect_pat_ints, eval_expr, partition_interval, sample_type_domain,
-    EvalCtx, Val,
+    checked_type_domain, collect_expr_ints, collect_pat_ints, eval_expr, quant_domain, EvalCtx, Val,
 };
 use crate::sema::types::Ty;
 use crate::syntax::ast::*;
@@ -23,12 +22,17 @@ pub struct VerifiedLaw {
     /// Every value of every quantified domain was enumerated, so the law is
     /// proved. Otherwise integer domains were boundary-partitioned.
     pub exhaustive: bool,
+    pub vacuous: bool,
 }
 
 impl VerifiedLaw {
     pub fn verdict(&self) -> String {
         let n = self.instances_checked;
-        if self.exhaustive {
+        if n == 0 {
+            "vacuous (no inputs checked)".into()
+        } else if self.vacuous {
+            format!("vacuous (antecedent false on all {n} checked inputs)")
+        } else if self.exhaustive {
             format!("proved exhaustively ({n} instance(s))")
         } else {
             format!("holds on {n} boundary-partitioned instance(s)")
@@ -41,14 +45,20 @@ pub fn check_type_inhabitation(model: &SemanticModel, diags: &mut Vec<Diagnostic
     let empty_thresholds = BTreeSet::new();
     for (name, ty) in &model.aliases {
         if matches!(ty, Ty::Refined { .. }) {
-            let domain = sample_type_domain(ty, model, &empty_thresholds);
+            let domain = match checked_type_domain(ty, model, &empty_thresholds) {
+                Ok(values) => values,
+                Err(e) => {
+                    diags.push(Diagnostic::error("E0507", e.message, e.span));
+                    continue;
+                }
+            };
             if domain.is_empty() {
                 if let Some(&span) = model.type_spans.get(name) {
                     diags.push(
                         Diagnostic::error(
                             "E0505",
                             format!(
-                                "refinement type `{name}` is uninhabited (no value satisfies its `where` predicate)"
+                                "refinement type `{name}` has no valid value in the checked domain"
                             ),
                             span,
                         )
@@ -88,74 +98,33 @@ pub fn verify_law(
             }
         }
 
-        let mut domains: Vec<(String, Vec<Val>)> = Vec::new();
-        let empty_ctx = EvalCtx::new(model);
-        let mut exhaustive = true;
-        for b in bindings {
-            let vals = match &b.domain {
-                QuantDomain::Type(te) => {
-                    let ty = model.resolve_type_expr_pure(te)?;
-                    sample_type_domain(&ty, model, &thresholds)
-                }
-                QuantDomain::Expr(e) => match eval_expr(e, &empty_ctx) {
-                    Ok(Val::List(xs)) => xs,
-                    Ok(Val::Set(xs)) => xs.into_iter().collect(),
-                    Ok(Val::Map(entries)) => entries.into_keys().collect(),
-                    Ok(Val::Range { lo, hi }) => partition_interval(lo, hi, &thresholds)
-                        .into_iter()
-                        .map(Val::Int)
-                        .collect(),
-                    _ => Vec::new(),
-                },
-            };
-            if vals.is_empty() {
-                diags.push(Diagnostic::warning(
-                    "W0501",
-                    format!(
-                        "law `{}` quantifies over an empty domain for `{}`",
-                        law.name.name, b.name.name
-                    ),
-                    b.span,
-                ));
-                return Some(VerifiedLaw {
-                    name: law.name.name.clone(),
-                    title: law.title.as_ref().map(|t| t.value.clone()),
-                    req_id,
-                    instances_checked: 0,
-                    exhaustive: true,
-                });
-            }
-            exhaustive &= match &b.domain {
-                QuantDomain::Type(te) => model
-                    .resolve_type_expr_pure(te)
-                    .is_some_and(|ty| crate::sema::eval::domain_is_complete(&ty, &vals, model)),
-                QuantDomain::Expr(e) => match eval_expr(e, &empty_ctx) {
-                    Ok(Val::Range { lo, hi }) => {
-                        (hi as i128 - lo as i128 + 1) == vals.len() as i128
-                    }
-                    Ok(_) => true,
-                    Err(_) => false,
-                },
-            };
-            domains.push((b.name.name.clone(), vals));
-        }
-
         let mut runner = ForallRunner {
-            domains: &domains,
+            bindings,
+            thresholds: &thresholds,
             body,
-            model,
-            vars: BTreeMap::new(),
+            ctx: EvalCtx::new(model),
             checked: 0,
+            prefixes: 0,
+            exhaustive: true,
             antecedent_satisfied: 0,
             diags,
             law,
         };
-        let failed = runner.run(0);
-        let checked = runner.checked;
-        let antecedent_satisfied = runner.antecedent_satisfied;
-
-        if failed {
+        if runner.run(0) {
             return None;
+        }
+        let checked = runner.checked;
+        let exhaustive = runner.exhaustive;
+        let antecedent_satisfied = runner.antecedent_satisfied;
+        if checked == 0 {
+            diags.push(
+                Diagnostic::warning(
+                    "W0501",
+                    format!("law '{}' has no input tuples", law.name.name),
+                    law.body.span(),
+                )
+                .help("check the quantifier domains and their dependencies"),
+            );
         }
 
         let is_implication = matches!(
@@ -185,6 +154,7 @@ pub fn verify_law(
             req_id,
             instances_checked: checked,
             exhaustive,
+            vacuous: checked == 0 || (is_implication && antecedent_satisfied == 0),
         });
     }
 
@@ -196,6 +166,7 @@ pub fn verify_law(
             title: law.title.as_ref().map(|t| t.value.clone()),
             req_id,
             instances_checked: 1,
+            vacuous: false,
             exhaustive: true,
         }),
         Ok(Val::Bool(false)) => {
@@ -209,7 +180,14 @@ pub fn verify_law(
             );
             None
         }
-        Ok(_) => None,
+        Ok(_) => {
+            diags.push(Diagnostic::error(
+                "E0507",
+                "expected a Boolean law",
+                law.body.span(),
+            ));
+            None
+        }
         Err(err) => {
             diags.push(Diagnostic::error("E0507", err.message, err.span));
             None
@@ -218,10 +196,12 @@ pub fn verify_law(
 }
 
 struct ForallRunner<'a> {
-    domains: &'a [(String, Vec<Val>)],
+    bindings: &'a [QuantBind],
+    thresholds: &'a BTreeSet<i64>,
+    exhaustive: bool,
+    prefixes: usize,
     body: &'a Expr,
-    model: &'a SemanticModel,
-    vars: BTreeMap<String, Val>,
+    ctx: EvalCtx<'a>,
     checked: usize,
     antecedent_satisfied: usize,
     diags: &'a mut Vec<Diagnostic>,
@@ -229,74 +209,102 @@ struct ForallRunner<'a> {
 }
 
 impl ForallRunner<'_> {
+    fn witness(&self, count: usize) -> String {
+        self.bindings[..count]
+            .iter()
+            .map(|b| {
+                let key = &b.name.name;
+                format!("{key} = {}", self.ctx.vars[key].display())
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     fn run(&mut self, idx: usize) -> bool {
-        if self.checked >= 50_000 {
-            return false;
-        }
-        if idx == self.domains.len() {
+        if idx == self.bindings.len() {
+            if self.checked == 50_000 {
+                return self.limit("50000 inputs");
+            }
             self.checked += 1;
-            let ctx = EvalCtx::with_vars(self.model, self.vars.clone());
             if let Expr::Binary {
                 op: BinOp::Implies,
                 lhs,
                 ..
             } = self.body
             {
-                if matches!(eval_expr(lhs, &ctx), Ok(Val::Bool(true))) {
+                if matches!(eval_expr(lhs, &self.ctx), Ok(Val::Bool(true))) {
                     self.antecedent_satisfied += 1;
                 }
             }
-            match eval_expr(self.body, &ctx) {
-                Ok(Val::Bool(true)) => false,
-                Ok(Val::Bool(false)) => {
-                    let witness = self
-                        .domains
-                        .iter()
-                        .map(|(k, _)| format!("{k} = {}", self.vars[k].display()))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    self.diags.push(
-                        Diagnostic::error(
-                            "E0506",
-                            format!("algebraic law `{}` falsified", self.law.name.name),
-                            self.law.body.span(),
-                        )
-                        .label("does not hold for all inputs")
-                        .note(format!("counterexample: ({witness})")),
-                    );
-                    true
-                }
-                Ok(_) => false,
-                Err(err) => {
-                    let witness = self
-                        .domains
-                        .iter()
-                        .map(|(k, _)| format!("{k} = {}", self.vars[k].display()))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    self.diags.push(
-                        Diagnostic::error(
-                            "E0507",
-                            format!(
-                                "runtime error in law `{}`: {}",
-                                self.law.name.name, err.message
-                            ),
-                            err.span,
-                        )
-                        .note(format!("witness: ({witness})")),
-                    );
-                    true
-                }
-            }
-        } else {
-            let (ref name, ref vals) = self.domains[idx];
-            for v in vals {
-                self.vars.insert(name.clone(), v.clone());
-                if self.run(idx + 1) {
-                    return true;
-                }
-            }
-            false
+            let diagnostic = match eval_expr(self.body, &self.ctx) {
+                Ok(Val::Bool(true)) => return false,
+                Ok(Val::Bool(false)) => Diagnostic::error(
+                    "E0506",
+                    format!("algebraic law '{}' falsified", self.law.name.name),
+                    self.law.body.span(),
+                )
+                .label("does not hold for all inputs")
+                .note(format!("counterexample: ({})", self.witness(idx))),
+                Ok(_) => Diagnostic::error("E0507", "expected a Boolean law", self.body.span()),
+                Err(e) => Diagnostic::error("E0507", e.message, e.span)
+                    .note(format!("witness: ({})", self.witness(idx))),
+            };
+            self.diags.push(diagnostic);
+            return true;
         }
+        // Also bound work on empty suffixes where no full tuple is ever reached.
+        if self.prefixes >= 100_000 || idx >= 64 {
+            return self.limit("100000 prefixes or 64 bindings");
+        }
+        self.prefixes += 1;
+        let binding = &self.bindings[idx];
+        let (values, complete) = match quant_domain(binding, &self.ctx, self.thresholds) {
+            Ok(domain) => domain,
+            Err(e) => {
+                self.diags
+                    .push(Diagnostic::error("E0507", e.message, e.span).note(format!(
+                        "while enumerating '{}' with ({})",
+                        binding.name.name,
+                        self.witness(idx)
+                    )));
+                return true;
+            }
+        };
+        if values.is_empty() && !complete {
+            self.diags.push(Diagnostic::error(
+                "E0505",
+                "no valid input found in sampled domain",
+                binding.span,
+            ));
+            return true;
+        }
+        self.exhaustive &= complete;
+        for value in values {
+            self.ctx.vars.insert(binding.name.name.clone(), value);
+            if self.run(idx + 1) {
+                return true;
+            }
+        }
+        self.ctx.vars.remove(&binding.name.name);
+        false
+    }
+
+    fn limit(&mut self, limit: &str) -> bool {
+        self.diags.push(
+            Diagnostic::error(
+                "E0508",
+                format!(
+                    "law '{}' exceeded the verification budget ({limit})",
+                    self.law.name.name
+                ),
+                self.law.body.span(),
+            )
+            .note(format!(
+                "checked {} inputs. The search is incomplete",
+                self.checked
+            ))
+            .help("narrow the domains or split the law into independent cases"),
+        );
+        true
     }
 }

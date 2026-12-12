@@ -26,6 +26,7 @@ pub use markov::{CostStats, MarkovSummary};
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ProofCertificate {
+    pub requires_exhaustive: bool,
     pub types_checked: usize,
     pub functions_checked: usize,
     pub laws: Vec<VerifiedLaw>,
@@ -73,6 +74,16 @@ impl ProofCertificate {
             let n = self.machines.len();
             let states: usize = self.machines.iter().map(|m| m.reachable_states).sum();
             parts.push(format!("{n} machine{} ({states} states)", plural(n)));
+        }
+        let bounded = self.laws.iter().filter(|l| !l.exhaustive).count()
+            + self.decisions.iter().filter(|d| !d.exhaustive).count()
+            + self.machines.iter().filter(|m| !m.exhaustive).count();
+        if bounded > 0 {
+            parts.push(format!("{bounded} bounded or sampled"));
+        }
+        let vacuous = self.laws.iter().filter(|l| l.vacuous).count();
+        if vacuous > 0 {
+            parts.push(format!("{vacuous} vacuous"));
         }
         if parts.is_empty() {
             "0 formal models".into()
@@ -139,7 +150,68 @@ pub fn verify_model_with_overrides(
         }
     }
 
+    // Every declaration must produce exactly one certificate or a blocking
+    // diagnostic. In particular, a failed lookup must never erase a gate.
+    if !diags.iter().any(Diagnostic::is_error) {
+        if verified_laws.len() != model.laws.len()
+            || verified_decisions.len() != model.decisions.len()
+            || verified_machines.len() != model.machines.len()
+        {
+            diags.push(Diagnostic::error(
+                "E0509",
+                "incomplete verification certificate",
+                crate::diag::Span::default(),
+            ));
+        } else if model.proof_exhaustive {
+            let mut reject =
+                |kind: &str, id: &crate::syntax::ast::Ident, reason: String, help: &str| {
+                    diags.push(
+                        Diagnostic::error(
+                            "E0509",
+                            format!(
+                                "proof exhaustive: {kind} '{}' lacks a complete proof",
+                                id.name
+                            ),
+                            id.span,
+                        )
+                        .note(reason)
+                        .help(help),
+                    );
+                };
+            for (law, (_, decl)) in verified_laws.iter().zip(&model.laws) {
+                if !law.exhaustive || law.vacuous {
+                    reject(
+                        "law",
+                        &decl.name,
+                        law.verdict(),
+                        "use finite domains and ensure the antecedent can hold",
+                    );
+                }
+            }
+            for d in &verified_decisions {
+                if !d.exhaustive {
+                    reject(
+                        "decision",
+                        &d.decl.name,
+                        d.verdict(),
+                        "use finite inputs or literal outputs over simple interval patterns",
+                    );
+                }
+            }
+            for m in &verified_machines {
+                if !m.exhaustive {
+                    reject(
+                        "machine",
+                        &m.decl.name,
+                        m.verdict(),
+                        "narrow action domains or raise the exploration bounds",
+                    );
+                }
+            }
+        }
+    }
     let proof = ProofCertificate {
+        requires_exhaustive: model.proof_exhaustive,
         types_checked: model.type_spans.len(),
         functions_checked: model.fns.len(),
         laws: verified_laws,

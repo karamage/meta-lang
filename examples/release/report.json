@@ -1,0 +1,6 @@
+{
+  "deployments": [
+    { "stage": "Preview", "hotfix": false, "approvals": 0, "testsPassed": true },
+    { "stage": "Production", "hotfix": false, "approvals": 2, "testsPassed": true }
+  ]
+}

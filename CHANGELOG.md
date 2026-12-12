@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+- Added typed JSON contracts. Bind a single value with `as` or every item in a non-empty array with `each`, then evaluate `ensure` using the same types, functions and decisions as the model. See the [release example](examples/release/gate.meta).
+- Added `proof exhaustive` and coverage metadata for decisions and laws. The compiler rejects incomplete searches that previously stopped silently at the law, decision and machine choice limits.
+- Fixed dependent quantifier domains, duplicate proof names, integer overflow in `sum` and `abs`, outlying decision thresholds and missing string partitions. Nested quantifiers now require fully enumerable domains.
+- JSON checks share one document per path per run. Duplicate object keys, invalid refinements at call boundaries and missing Boolean `ok` fields in machine responses now fail validation.
+
 ## [0.2.0] - 2026-12-12
 
 Cognition Index (`meta.index`), a 15-tool MCP server (`meta mcp`), and deep AEL-parity hardening across static analysis, component governance, agent hooks, Workbench analytics, exporters, and LSP — after studies of [AOCI-CODE](https://github.com/aoci-spec/aoci-code) and [AEL](https://github.com/0xff-ai/ael).

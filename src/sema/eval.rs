@@ -11,6 +11,8 @@ use crate::sema::types::Ty;
 use crate::syntax::ast::*;
 
 pub use crate::sema::domain::*;
+mod domains;
+pub use domains::*;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(untagged)]
@@ -161,125 +163,115 @@ impl Val {
         ty: &Ty,
         model: &SemanticModel,
     ) -> Result<Val, String> {
-        match ty.base() {
-            Ty::Int => json
-                .as_i64()
-                .map(Val::Int)
-                .ok_or_else(|| format!("expected JSON integer, got {json}")),
-            Ty::Bool => json
-                .as_bool()
-                .map(Val::Bool)
-                .ok_or_else(|| format!("expected JSON boolean, got {json}")),
+        Self::from_json_at(json, ty, model, "$")
+    }
+
+    /// Decode and validate at the boundary. Never echo the document in diagnostics.
+    pub fn from_json_at(
+        json: &serde_json::Value,
+        ty: &Ty,
+        model: &SemanticModel,
+        path: &str,
+    ) -> Result<Val, String> {
+        let expected = || format!("{path}: expected {}", ty.display());
+        match ty {
+            Ty::Refined { base, .. } => {
+                let value = Self::from_json_at(json, base, model, path)?;
+                match satisfies_type(&value, ty, model) {
+                    Ok(true) => Ok(value),
+                    Ok(false) => Err(format!("{path}: violates refinement {}", ty.display())),
+                    Err(e) => Err(format!(
+                        "{path}: refinement evaluation failed: {}",
+                        e.message
+                    )),
+                }
+            }
+            Ty::Int => json.as_i64().map(Val::Int).ok_or_else(expected),
+            Ty::Bool => json.as_bool().map(Val::Bool).ok_or_else(expected),
             Ty::Str => json
                 .as_str()
-                .map(|s| Val::Str(s.to_string()))
-                .ok_or_else(|| format!("expected JSON string, got {json}")),
-            Ty::Enum(ename) => {
-                let s = json.as_str().ok_or_else(|| {
-                    format!("expected JSON string for enum `{ename}`, got {json}")
-                })?;
-                if let Some(edef) = model.enums.get(ename) {
-                    if !edef.variants.iter().any(|v| v == s) {
-                        return Err(format!("`{s}` is not a valid variant of `{ename}`"));
-                    }
+                .map(|s| Val::Str(s.to_owned()))
+                .ok_or_else(expected),
+            Ty::Enum(name) => {
+                let variant = json.as_str().ok_or_else(expected)?;
+                if !model
+                    .enums
+                    .get(name)
+                    .is_some_and(|e| e.variants.iter().any(|v| v == variant))
+                {
+                    return Err(format!("{path}: invalid variant of {name}"));
                 }
                 Ok(Val::Enum {
-                    ty: ename.clone(),
-                    variant: s.to_string(),
+                    ty: name.clone(),
+                    variant: variant.into(),
                 })
             }
-            Ty::Record(rname) => {
-                let obj = json
-                    .as_object()
-                    .ok_or_else(|| format!("expected JSON object for `{rname}`, got {json}"))?;
-                let rdef = model
-                    .records
-                    .get(rname)
-                    .ok_or_else(|| format!("unknown record `{rname}`"))?;
-                let mut map = BTreeMap::new();
-                for (fname, fty) in &rdef.fields {
+            Ty::Record(_) | Ty::AnonRecord(_) => {
+                let fields = match ty {
+                    Ty::Record(name) => &model.records.get(name).ok_or_else(expected)?.fields,
+                    Ty::AnonRecord(fields) => fields,
+                    _ => unreachable!(),
+                };
+                let obj = json.as_object().ok_or_else(expected)?;
+                let mut out = BTreeMap::new();
+                for (field, fty) in fields {
+                    let location = format!("{path}/{field}");
                     let fv = obj
-                        .get(fname)
-                        .ok_or_else(|| format!("missing field `{fname}` in `{rname}` JSON"))?;
-                    map.insert(fname.clone(), Val::from_json(fv, fty, model)?);
+                        .get(field)
+                        .ok_or_else(|| format!("{location}: missing required field"))?;
+                    out.insert(
+                        field.clone(),
+                        Self::from_json_at(fv, fty, model, &location)?,
+                    );
                 }
-                Ok(Val::Record(map))
+                Ok(Val::Record(out))
             }
-            Ty::AnonRecord(fields) => {
-                let obj = json
-                    .as_object()
-                    .ok_or_else(|| format!("expected JSON object, got {json}"))?;
-                let mut map = BTreeMap::new();
-                for (fname, fty) in fields {
-                    let fv = obj
-                        .get(fname)
-                        .ok_or_else(|| format!("missing field `{fname}` in state JSON"))?;
-                    map.insert(fname.clone(), Val::from_json(fv, fty, model)?);
+            Ty::List(inner) | Ty::Set(inner) => {
+                let items = json.as_array().ok_or_else(expected)?;
+                let values = items.iter().enumerate().map(|(i, item)| {
+                    Self::from_json_at(item, inner, model, &format!("{path}/{i}"))
+                });
+                if matches!(ty, Ty::Set(_)) {
+                    Ok(Val::Set(values.collect::<Result<_, _>>()?))
+                } else {
+                    Ok(Val::List(values.collect::<Result<_, _>>()?))
                 }
-                Ok(Val::Record(map))
-            }
-            Ty::List(inner) => {
-                let arr = json
-                    .as_array()
-                    .ok_or_else(|| format!("expected JSON array, got {json}"))?;
-                let mut out = Vec::with_capacity(arr.len());
-                for item in arr {
-                    out.push(Val::from_json(item, inner, model)?);
-                }
-                Ok(Val::List(out))
-            }
-            Ty::Set(inner) => {
-                let arr = json
-                    .as_array()
-                    .ok_or_else(|| format!("expected JSON array for set, got {json}"))?;
-                let mut out = BTreeSet::new();
-                for item in arr {
-                    out.insert(Val::from_json(item, inner, model)?);
-                }
-                Ok(Val::Set(out))
             }
             Ty::Map(kty, vty) => {
                 let mut out = BTreeMap::new();
-                if let Some(obj) = json.as_object() {
-                    for (ks, v) in obj {
-                        let kv =
-                            Val::from_json(&serde_json::Value::String(ks.clone()), kty, model)?;
-                        let vv = Val::from_json(v, vty, model)?;
-                        out.insert(kv, vv);
-                    }
-                    Ok(Val::Map(out))
-                } else if let Some(arr) = json.as_array() {
-                    for pair in arr {
-                        let pair = pair.as_array().ok_or_else(|| {
-                            format!("expected [key, value] pair in map JSON, got {pair}")
-                        })?;
-                        if pair.len() != 2 {
-                            return Err("expected 2-element [key, value] pair in map JSON".into());
+                let mut insert =
+                    |key: &serde_json::Value, value: &serde_json::Value, location: String| {
+                        let k = Self::from_json_at(key, kty, model, &location)?;
+                        let v = Self::from_json_at(value, vty, model, &location)?;
+                        if out.insert(k, v).is_some() {
+                            return Err(format!("{location}: duplicate map key"));
                         }
-                        let kv = Val::from_json(&pair[0], kty, model)?;
-                        let vv = Val::from_json(&pair[1], vty, model)?;
-                        out.insert(kv, vv);
+                        Ok(())
+                    };
+                if let Some(obj) = json.as_object() {
+                    for (key, v) in obj {
+                        let part = key.replace('~', "~0").replace('/', "~1");
+                        insert(
+                            &serde_json::Value::String(key.clone()),
+                            v,
+                            format!("{path}/{part}"),
+                        )?;
                     }
-                    Ok(Val::Map(out))
                 } else {
-                    Err(format!(
-                        "expected JSON object or pair array for map, got {json}"
-                    ))
+                    for (i, entry) in json.as_array().ok_or_else(expected)?.iter().enumerate() {
+                        let Some([k, v]) = entry.as_array().map(Vec::as_slice) else {
+                            return Err(format!("{path}/{i}: expected [key, value] pair"));
+                        };
+                        insert(k, v, format!("{path}/{i}"))?;
+                    }
                 }
+                Ok(Val::Map(out))
             }
-            Ty::Option(inner) => {
-                if json.is_null() {
-                    Ok(Val::Option(None))
-                } else {
-                    Ok(Val::Option(Some(Box::new(Val::from_json(
-                        json, inner, model,
-                    )?))))
-                }
-            }
-            _ => Err(format!(
-                "unsupported JSON decoding target `{}`",
-                ty.display()
-            )),
+            Ty::Option(_) if json.is_null() => Ok(Val::Option(None)),
+            Ty::Option(inner) => Ok(Val::Option(Some(Box::new(Self::from_json_at(
+                json, inner, model, path,
+            )?)))),
+            _ => Err(expected()),
         }
     }
 }
@@ -294,6 +286,7 @@ pub struct EvalCtx<'a> {
     pub model: &'a SemanticModel,
     pub vars: BTreeMap<String, Val>,
     pub depth: usize,
+    remaining: std::rc::Rc<std::cell::Cell<usize>>,
 }
 
 impl<'a> EvalCtx<'a> {
@@ -302,6 +295,7 @@ impl<'a> EvalCtx<'a> {
             model,
             vars: BTreeMap::new(),
             depth: 0,
+            remaining: std::rc::Rc::new(std::cell::Cell::new(100_000)),
         }
     }
 
@@ -310,6 +304,7 @@ impl<'a> EvalCtx<'a> {
             model,
             vars,
             depth: 0,
+            remaining: std::rc::Rc::new(std::cell::Cell::new(100_000)),
         }
     }
 }
@@ -477,6 +472,7 @@ pub fn eval_expr(expr: &Expr, ctx: &EvalCtx) -> Result<Val, EvalError> {
             let mut next_ctx = EvalCtx {
                 model: ctx.model,
                 vars: ctx.vars.clone(),
+                remaining: ctx.remaining.clone(),
                 depth: ctx.depth,
             };
             next_ctx.vars.insert(name.name.clone(), v);
@@ -733,7 +729,10 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
     match func.name.as_str() {
         "Some" if vals.len() == 1 => Ok(Val::Option(Some(Box::new(vals.remove(0))))),
         "abs" if vals.len() == 1 => match vals[0] {
-            Val::Int(n) => Ok(Val::Int(n.saturating_abs())),
+            Val::Int(n) => n.checked_abs().map(Val::Int).ok_or_else(|| EvalError {
+                message: "integer overflow in abs".into(),
+                span,
+            }),
             _ => Err(EvalError {
                 message: "`abs` expects `Int`".into(),
                 span,
@@ -790,7 +789,10 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
                             span,
                         });
                     };
-                    total = total.saturating_add(*n);
+                    total = total.checked_add(*n).ok_or_else(|| EvalError {
+                        message: "integer overflow in sum".into(),
+                        span,
+                    })?;
                 }
                 Ok(Val::Int(total))
             }
@@ -803,7 +805,10 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
                             span,
                         });
                     };
-                    total = total.saturating_add(*n);
+                    total = total.checked_add(*n).ok_or_else(|| EvalError {
+                        message: "integer overflow in sum".into(),
+                        span,
+                    })?;
                 }
                 Ok(Val::Int(total))
             }
@@ -985,21 +990,40 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
                 });
             }
             let mut fn_vars = BTreeMap::new();
-            for ((pname, _), val) in sig.params.iter().zip(vals) {
+            for ((pname, ty), val) in sig.params.iter().zip(vals) {
+                require_type(&val, ty, ctx, pname, span)?;
                 fn_vars.insert(pname.clone(), val);
             }
             let fn_ctx = EvalCtx {
                 model: ctx.model,
                 vars: fn_vars,
+                remaining: ctx.remaining.clone(),
                 depth: ctx.depth + 1,
             };
-            eval_expr(&sig.body, &fn_ctx)
+            let value = eval_expr(&sig.body, &fn_ctx)?;
+            require_type(&value, &sig.ret_ty, ctx, name, span)?;
+            Ok(value)
         }
     }
 }
 
-/// Apply a decision table: the first row whose patterns all match wins. For the
-/// default `disjoint` policy the verifier has proved at most one row matches.
+fn require_type(
+    value: &Val,
+    ty: &Ty,
+    ctx: &EvalCtx,
+    name: &str,
+    span: Span,
+) -> Result<(), EvalError> {
+    if !satisfies_in(value, ty, ctx)? {
+        return Err(EvalError {
+            message: format!("value for '{name}' violates {}", ty.display()),
+            span,
+        });
+    }
+    Ok(())
+}
+
+/// Apply the first matching row and enforce its signature on concrete inputs.
 fn eval_decision_call(
     dec: &crate::syntax::ast::DecisionDecl,
     vals: Vec<Val>,
@@ -1030,14 +1054,32 @@ fn eval_decision_call(
     };
     let mut vars = BTreeMap::new();
     for (p, v) in dec.params.iter().zip(vals) {
+        let ty = ctx
+            .model
+            .resolve_type_expr_pure(&p.ty)
+            .ok_or_else(|| EvalError {
+                message: "unknown parameter type".into(),
+                span,
+            })?;
+        require_type(&v, &ty, ctx, &p.name.name, span)?;
         vars.insert(p.name.name.clone(), v);
     }
     let row_ctx = EvalCtx {
         model: ctx.model,
         vars,
+        remaining: ctx.remaining.clone(),
         depth: ctx.depth + 1,
     };
-    eval_expr(&row.output, &row_ctx)
+    let value = eval_expr(&row.output, &row_ctx)?;
+    let ty = ctx
+        .model
+        .resolve_type_expr_pure(&dec.ret_ty)
+        .ok_or_else(|| EvalError {
+            message: "unknown return type".into(),
+            span,
+        })?;
+    require_type(&value, &ty, ctx, name, span)?;
+    Ok(value)
 }
 
 fn eval_quantifier(
@@ -1051,13 +1093,28 @@ fn eval_quantifier(
         return eval_expr(body, ctx);
     }
     let first = &bindings[0];
-    let domain_vals = enumerate_quant_domain(&first.domain, body, span, ctx)?;
+    let (domain_vals, complete) = quant_domain(first, ctx, &BTreeSet::new())?;
+    // A partial search cannot safely supply a Boolean inside another expression.
+    if !complete {
+        return Err(EvalError {
+            message: format!("cannot fully enumerate the domain of '{}'. Use a finite collection or a smaller range",first.name.name),
+            span:first.span,
+        });
+    }
+    let mut next_ctx = EvalCtx {
+        model: ctx.model,
+        vars: ctx.vars.clone(),
+        remaining: ctx.remaining.clone(),
+        depth: ctx.depth,
+    };
     for v in domain_vals {
-        let mut next_ctx = EvalCtx {
-            model: ctx.model,
-            vars: ctx.vars.clone(),
-            depth: ctx.depth,
-        };
+        if ctx.remaining.get() == 0 {
+            return Err(EvalError {
+                message: "quantifier evaluation limit exceeded (100000 bindings)".into(),
+                span,
+            });
+        }
+        ctx.remaining.set(ctx.remaining.get() - 1);
         next_ctx.vars.insert(first.name.name.clone(), v);
         let Val::Bool(res) = eval_quantifier(kind, &bindings[1..], body, span, &next_ctx)? else {
             return Err(EvalError {
@@ -1075,57 +1132,6 @@ fn eval_quantifier(
         QuantKind::Forall => true,
         QuantKind::Exists => false,
     }))
-}
-
-fn enumerate_quant_domain(
-    dom: &QuantDomain,
-    body: &Expr,
-    span: Span,
-    ctx: &EvalCtx,
-) -> Result<Vec<Val>, EvalError> {
-    match dom {
-        QuantDomain::Type(te) => {
-            let Some(ty) = ctx.model.resolve_type_expr_pure(te) else {
-                return Err(EvalError {
-                    message: "unknown quantifier domain type".into(),
-                    span,
-                });
-            };
-            let mut thresholds = BTreeSet::new();
-            collect_expr_ints(body, &mut thresholds);
-            Ok(crate::sema::eval::sample_type_domain(
-                &ty,
-                ctx.model,
-                &thresholds,
-            ))
-        }
-        QuantDomain::Expr(e) => match eval_expr(e, ctx)? {
-            Val::List(xs) => Ok(xs),
-            Val::Set(xs) => Ok(xs.into_iter().collect()),
-            Val::Map(entries) => Ok(entries.into_keys().collect()),
-            Val::Range { lo, hi } => {
-                if hi < lo {
-                    return Ok(Vec::new());
-                }
-                let count = (hi as i128 - lo as i128) + 1;
-                if count <= 512 {
-                    Ok((lo..=hi).map(Val::Int).collect())
-                } else {
-                    let mut thresholds = BTreeSet::new();
-                    collect_expr_ints(body, &mut thresholds);
-                    Ok(partition_interval(lo, hi, &thresholds)
-                        .into_iter()
-                        .map(Val::Int)
-                        .collect())
-                }
-            }
-            _ => Err(EvalError {
-                message: "quantifier domain must be a type, `lo..=hi` range, `List`, or `Set`"
-                    .into(),
-                span: e.span(),
-            }),
-        },
-    }
 }
 
 pub fn matches_pat(val: &Val, pat: &DecisionPat) -> bool {
@@ -1172,6 +1178,11 @@ pub fn matches_pat(val: &Val, pat: &DecisionPat) -> bool {
 
 /// Checks whether `val` satisfies `ty`, including any nested `where` refinement predicates.
 pub fn satisfies_type(val: &Val, ty: &Ty, model: &SemanticModel) -> Result<bool, EvalError> {
+    satisfies_in(val, ty, &EvalCtx::new(model))
+}
+
+fn satisfies_in(val: &Val, ty: &Ty, ctx: &EvalCtx) -> Result<bool, EvalError> {
+    let model = ctx.model;
     match ty {
         Ty::Unknown => Ok(true),
         Ty::Int => Ok(matches!(val, Val::Int(_))),
@@ -1196,7 +1207,7 @@ pub fn satisfies_type(val: &Val, ty: &Ty, model: &SemanticModel) -> Result<bool,
                 let Some(fv) = fields.get(fname) else {
                     return Ok(false);
                 };
-                if !satisfies_type(fv, fty, model)? {
+                if !satisfies_in(fv, fty, ctx)? {
                     return Ok(false);
                 }
             }
@@ -1210,7 +1221,7 @@ pub fn satisfies_type(val: &Val, ty: &Ty, model: &SemanticModel) -> Result<bool,
                 let Some(fv) = fields.get(fname) else {
                     return Ok(false);
                 };
-                if !satisfies_type(fv, fty, model)? {
+                if !satisfies_in(fv, fty, ctx)? {
                     return Ok(false);
                 }
             }
@@ -1219,7 +1230,7 @@ pub fn satisfies_type(val: &Val, ty: &Ty, model: &SemanticModel) -> Result<bool,
         Ty::List(inner) => match val {
             Val::List(xs) => {
                 for x in xs {
-                    if !satisfies_type(x, inner, model)? {
+                    if !satisfies_in(x, inner, ctx)? {
                         return Ok(false);
                     }
                 }
@@ -1230,7 +1241,7 @@ pub fn satisfies_type(val: &Val, ty: &Ty, model: &SemanticModel) -> Result<bool,
         Ty::Set(inner) => match val {
             Val::Set(xs) => {
                 for x in xs {
-                    if !satisfies_type(x, inner, model)? {
+                    if !satisfies_in(x, inner, ctx)? {
                         return Ok(false);
                     }
                 }
@@ -1241,7 +1252,7 @@ pub fn satisfies_type(val: &Val, ty: &Ty, model: &SemanticModel) -> Result<bool,
         Ty::Map(kty, vty) => match val {
             Val::Map(entries) => {
                 for (k, v) in entries {
-                    if !satisfies_type(k, kty, model)? || !satisfies_type(v, vty, model)? {
+                    if !satisfies_in(k, kty, ctx)? || !satisfies_in(v, vty, ctx)? {
                         return Ok(false);
                     }
                 }
@@ -1251,13 +1262,13 @@ pub fn satisfies_type(val: &Val, ty: &Ty, model: &SemanticModel) -> Result<bool,
         },
         Ty::Option(inner) => match val {
             Val::Option(None) => Ok(true),
-            Val::Option(Some(v)) => satisfies_type(v, inner, model),
+            Val::Option(Some(v)) => satisfies_in(v, inner, ctx),
             _ => Ok(false),
         },
         Ty::Refined {
             base, binder, pred, ..
         } => {
-            if !satisfies_type(val, base, model)? {
+            if !satisfies_in(val, base, ctx)? {
                 return Ok(false);
             }
             let mut vars = BTreeMap::new();
@@ -1265,140 +1276,16 @@ pub fn satisfies_type(val: &Val, ty: &Ty, model: &SemanticModel) -> Result<bool,
             if binder != "self" {
                 vars.insert("self".into(), val.clone());
             }
-            let ctx = EvalCtx::with_vars(model, vars);
+            let ctx = EvalCtx {
+                model,
+                vars,
+                depth: ctx.depth + 1,
+                remaining: ctx.remaining.clone(),
+            };
             match eval_expr(pred, &ctx)? {
                 Val::Bool(b) => Ok(b),
                 _ => Ok(false),
             }
         }
-    }
-}
-
-/// Synthesize a sound representative domain of values for `ty` filtered by all refinements.
-pub fn sample_type_domain(
-    ty: &Ty,
-    model: &SemanticModel,
-    extra_int_thresholds: &BTreeSet<i64>,
-) -> Vec<Val> {
-    let candidates: Vec<Val> = match ty.base() {
-        Ty::Bool => vec![Val::Bool(false), Val::Bool(true)],
-        Ty::Enum(ename) => model
-            .enums
-            .get(ename)
-            .map(|edef| {
-                edef.variants
-                    .iter()
-                    .map(|v| Val::Enum {
-                        ty: ename.clone(),
-                        variant: v.clone(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
-        Ty::Int => {
-            let (lo, hi, mut t) = infer_int_bounds(ty);
-            t.extend(extra_int_thresholds.iter().copied());
-            partition_interval(lo, hi, &t)
-                .into_iter()
-                .map(Val::Int)
-                .collect()
-        }
-        Ty::Str => {
-            let mut strs = BTreeSet::new();
-            let mut cur = ty;
-            while let Ty::Refined { base, pred, .. } = cur {
-                collect_expr_strs(pred, &mut strs);
-                cur = base;
-            }
-            if strs.is_empty() {
-                strs.insert(String::new());
-                strs.insert("a".into());
-                strs.insert("test".into());
-            }
-            strs.into_iter().map(Val::Str).collect()
-        }
-        Ty::Option(inner) => {
-            let mut out = vec![Val::Option(None)];
-            for v in sample_type_domain(inner, model, extra_int_thresholds) {
-                out.push(Val::Option(Some(Box::new(v))));
-            }
-            out
-        }
-        Ty::Record(rname) => {
-            let Some(rdef) = model.records.get(rname) else {
-                return Vec::new();
-            };
-            let mut acc = vec![BTreeMap::new()];
-            for fname in &rdef.field_order {
-                let fty = &rdef.fields[fname];
-                let fvals = sample_type_domain(fty, model, extra_int_thresholds);
-                let mut next = Vec::new();
-                for map in &acc {
-                    for fv in &fvals {
-                        if next.len() >= 256 {
-                            break;
-                        }
-                        let mut m = map.clone();
-                        m.insert(fname.clone(), fv.clone());
-                        next.push(m);
-                    }
-                }
-                acc = next;
-            }
-            acc.into_iter().map(Val::Record).collect()
-        }
-        Ty::List(inner) => {
-            let elems = sample_type_domain(inner, model, extra_int_thresholds);
-            let mut out = vec![Val::List(Vec::new())];
-            if let Some(first) = elems.first() {
-                out.push(Val::List(vec![first.clone()]));
-            }
-            out
-        }
-        Ty::Set(inner) => {
-            let elems = sample_type_domain(inner, model, extra_int_thresholds);
-            let mut out = vec![Val::Set(BTreeSet::new())];
-            if let Some(first) = elems.first() {
-                let mut s = BTreeSet::new();
-                s.insert(first.clone());
-                out.push(Val::Set(s));
-            }
-            out
-        }
-        Ty::Map(kty, vty) => {
-            let ks = sample_type_domain(kty, model, extra_int_thresholds);
-            let vs = sample_type_domain(vty, model, extra_int_thresholds);
-            let mut out = vec![Val::Map(BTreeMap::new())];
-            if let (Some(k), Some(v)) = (ks.first(), vs.first()) {
-                let mut m = BTreeMap::new();
-                m.insert(k.clone(), v.clone());
-                out.push(Val::Map(m));
-            }
-            out
-        }
-        _ => Vec::new(),
-    };
-
-    candidates
-        .into_iter()
-        .filter(|v| satisfies_type(v, ty, model).unwrap_or(false))
-        .collect()
-}
-
-/// Whether `vals` is every inhabitant of `ty` (finite types, or bounded
-/// integer refinements small enough to have been enumerated in full).
-pub fn domain_is_complete(ty: &Ty, vals: &[Val], model: &SemanticModel) -> bool {
-    match ty.base() {
-        Ty::Bool | Ty::Enum(_) => true,
-        Ty::Int => match explicit_int_bounds(ty) {
-            Some((lo, hi)) if hi as i128 - lo as i128 <= 4_096 => {
-                let total = (lo..=hi)
-                    .filter(|n| satisfies_type(&Val::Int(*n), ty, model).unwrap_or(false))
-                    .count();
-                total == vals.len()
-            }
-            _ => false,
-        },
-        _ => false,
     }
 }

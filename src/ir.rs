@@ -273,6 +273,7 @@ impl Check {
             CheckKind::Indexed { index, .. } => format!(
                 "Re-read each listed file and rewrite its entry in `{index}`: `meta index plan` prints the evidence (hash, symbols, imports, dependents) and `meta index set <file> --tags .. --f ..` (or the MCP tool `meta_index_update`) writes it. Describe the code as it is now; never re-stamp an entry you have not re-read."
             ),
+            CheckKind::JsonContract(plan) => format!("Check the data at {}#{} against the declared type and conditions.",plan.path,plan.pointer),
             CheckKind::Json { path, .. } => {
                 format!("Update `{path}` so every structured JSON contract rule holds.")
             }
@@ -378,6 +379,24 @@ pub enum CompiledJsonOp {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct JsonAssertion {
+    pub line: usize,
+    pub source: String,
+    #[serde(skip)]
+    pub expr: crate::syntax::ast::Expr,
+}
+
+#[derive(Debug, Serialize)]
+pub struct JsonContractPlan {
+    pub path: String,
+    pub pointer: String,
+    pub each: bool,
+    pub binding: String,
+    pub ty: crate::sema::Ty,
+    pub ensures: Vec<JsonAssertion>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct CompiledJsonRule {
     pub selector: String,
     pub op: CompiledJsonOp,
@@ -474,6 +493,7 @@ pub enum CheckKind {
         component: String,
         path: String,
     },
+    JsonContract(JsonContractPlan),
     Json {
         path: String,
         rules: Vec<CompiledJsonRule>,
@@ -524,6 +544,7 @@ impl CheckKind {
             CheckKind::LockSymbol { .. } => "lock_symbol",
             CheckKind::LockLabel { .. } => "lock_label",
             CheckKind::LockVerifier { .. } => "lock_verifier",
+            CheckKind::JsonContract(_) => "json_contract",
             CheckKind::Json { .. } => "json",
             CheckKind::AddedLines { .. } => "added_lines",
             CheckKind::Each { .. } => "each",

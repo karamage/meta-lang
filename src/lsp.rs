@@ -213,17 +213,10 @@ impl LspState {
         for d in &gate.proof.decisions {
             if contains_offset(d.decl.span, offset) {
                 let md = format!(
-                    "**`decision {}`** → `{}` *(formally verified)*\n\n\
-                     - Policy: **{}**\n\
-                     - Rows: **{}** (exhaustive, 0 dead rows)\n\
-                     - Domain partitions proved: **{}**\n\
-                     - Conformance vectors synthesized: **{}**",
+                    "**`decision {}`** → `{}`\n\n{}",
                     d.name,
                     d.ret_ty.display(),
-                    d.policy,
-                    d.row_count,
-                    d.combinations_proved,
-                    d.vectors.len()
+                    d.verdict()
                 );
                 return hover_md(&src, d.decl.name.span, md);
             }
