@@ -199,6 +199,22 @@ fn diff_gates(base: &Gate, head: &Gate, items: &mut Vec<DiffItem>) {
                 message: format!("removed component `{id}`"),
             }),
             Some(hc) => {
+                if bc.internal && !hc.internal {
+                    items.push(DiffItem {
+                        tier: DiffTier::Breaking,
+                        category: "visibility",
+                        id: (*id).to_string(),
+                        message: format!("component `{id}` relaxed from `internal` to public"),
+                    });
+                } else if !bc.internal && hc.internal {
+                    items.push(DiffItem {
+                        tier: DiffTier::NonBreaking,
+                        category: "visibility",
+                        id: (*id).to_string(),
+                        message: format!("component `{id}` tightened to `internal`"),
+                    });
+                }
+
                 let bf: BTreeSet<&str> = bc.forbids.iter().map(|f| f.target.as_str()).collect();
                 let hf: BTreeSet<&str> = hc.forbids.iter().map(|f| f.target.as_str()).collect();
                 for removed in bf.difference(&hf) {
@@ -215,6 +231,103 @@ fn diff_gates(base: &Gate, head: &Gate, items: &mut Vec<DiffItem>) {
                         category: "forbids",
                         id: format!("{id}->{added}"),
                         message: format!("added `forbids {added}` to component `{id}`"),
+                    });
+                }
+
+                let bo: BTreeSet<&str> = bc.owns.include.iter().map(String::as_str).collect();
+                let ho: BTreeSet<&str> = hc.owns.include.iter().map(String::as_str).collect();
+                for removed in bo.difference(&ho) {
+                    items.push(DiffItem {
+                        tier: DiffTier::ReviewRequired,
+                        category: "owns",
+                        id: (*id).to_string(),
+                        message: format!("component `{id}` dropped ownership glob `{removed}`"),
+                    });
+                }
+                for added in ho.difference(&bo) {
+                    items.push(DiffItem {
+                        tier: DiffTier::NonBreaking,
+                        category: "owns",
+                        id: (*id).to_string(),
+                        message: format!("component `{id}` added ownership glob `{added}`"),
+                    });
+                }
+
+                let bp: BTreeSet<&str> = bc.packages.iter().map(String::as_str).collect();
+                let hp: BTreeSet<&str> = hc.packages.iter().map(String::as_str).collect();
+                for removed in bp.difference(&hp) {
+                    items.push(DiffItem {
+                        tier: DiffTier::Breaking,
+                        category: "packages",
+                        id: (*id).to_string(),
+                        message: format!("external component `{id}` dropped package `{removed}`"),
+                    });
+                }
+
+                let bs: BTreeSet<(&str, Option<&str>)> = bc
+                    .lock_symbols
+                    .iter()
+                    .map(|s| (s.symbol.as_str(), s.file.as_deref()))
+                    .collect();
+                let hs: BTreeSet<(&str, Option<&str>)> = hc
+                    .lock_symbols
+                    .iter()
+                    .map(|s| (s.symbol.as_str(), s.file.as_deref()))
+                    .collect();
+                for (sym, file) in bs.difference(&hs) {
+                    let loc = file.map(|f| format!(" in `{f}`")).unwrap_or_default();
+                    items.push(DiffItem {
+                        tier: DiffTier::Breaking,
+                        category: "lock_symbol",
+                        id: format!("{id}::{sym}"),
+                        message: format!("component `{id}` removed `lock symbol \"{sym}\"`{loc}"),
+                    });
+                }
+                for (sym, file) in hs.difference(&bs) {
+                    let loc = file.map(|f| format!(" in `{f}`")).unwrap_or_default();
+                    items.push(DiffItem {
+                        tier: DiffTier::NonBreaking,
+                        category: "lock_symbol",
+                        id: format!("{id}::{sym}"),
+                        message: format!("component `{id}` added `lock symbol \"{sym}\"`{loc}"),
+                    });
+                }
+
+                let bl: BTreeSet<&str> = bc.lock_labels.iter().map(String::as_str).collect();
+                let hl: BTreeSet<&str> = hc.lock_labels.iter().map(String::as_str).collect();
+                for tag in bl.difference(&hl) {
+                    items.push(DiffItem {
+                        tier: DiffTier::Breaking,
+                        category: "lock_label",
+                        id: format!("{id}::{tag}"),
+                        message: format!("component `{id}` removed `lock label \"{tag}\"`"),
+                    });
+                }
+                for tag in hl.difference(&bl) {
+                    items.push(DiffItem {
+                        tier: DiffTier::NonBreaking,
+                        category: "lock_label",
+                        id: format!("{id}::{tag}"),
+                        message: format!("component `{id}` added `lock label \"{tag}\"`"),
+                    });
+                }
+
+                let bv: BTreeSet<&str> = bc.verified_by.iter().map(String::as_str).collect();
+                let hv: BTreeSet<&str> = hc.verified_by.iter().map(String::as_str).collect();
+                for v in bv.difference(&hv) {
+                    items.push(DiffItem {
+                        tier: DiffTier::Breaking,
+                        category: "verified_by",
+                        id: (*id).to_string(),
+                        message: format!("component `{id}` removed bound verifier `{v}`"),
+                    });
+                }
+                for v in hv.difference(&bv) {
+                    items.push(DiffItem {
+                        tier: DiffTier::NonBreaking,
+                        category: "verified_by",
+                        id: (*id).to_string(),
+                        message: format!("component `{id}` added bound verifier `{v}`"),
                     });
                 }
             }
@@ -254,6 +367,55 @@ fn diff_gates(base: &Gate, head: &Gate, items: &mut Vec<DiffItem>) {
                         message: format!("modified ADR `{id}` statement/rationale/status"),
                     });
                 }
+                let br: BTreeMap<&str, &str> = ba
+                    .rejected
+                    .iter()
+                    .map(|r| (r.slug.as_str(), r.reason.as_str()))
+                    .collect();
+                let hr: BTreeMap<&str, &str> = ha
+                    .rejected
+                    .iter()
+                    .map(|r| (r.slug.as_str(), r.reason.as_str()))
+                    .collect();
+                for slug in br.keys() {
+                    if !hr.contains_key(slug) {
+                        items.push(DiffItem {
+                            tier: DiffTier::Breaking,
+                            category: "adr",
+                            id: format!("{id}::{slug}"),
+                            message: format!("ADR `{id}` removed rejected alternative `{slug}`"),
+                        });
+                    }
+                }
+                for (slug, reason) in &hr {
+                    match br.get(slug) {
+                        None => items.push(DiffItem {
+                            tier: DiffTier::NonBreaking,
+                            category: "adr",
+                            id: format!("{id}::{slug}"),
+                            message: format!("ADR `{id}` recorded rejected alternative `{slug}`"),
+                        }),
+                        Some(old_r) if old_r != reason => items.push(DiffItem {
+                            tier: DiffTier::ReviewRequired,
+                            category: "adr",
+                            id: format!("{id}::{slug}"),
+                            message: format!(
+                                "ADR `{id}` changed rationale for rejected alternative `{slug}`"
+                            ),
+                        }),
+                        _ => {}
+                    }
+                }
+                let bg: BTreeSet<&str> = ba.governs.iter().map(String::as_str).collect();
+                let hg: BTreeSet<&str> = ha.governs.iter().map(String::as_str).collect();
+                for dropped in bg.difference(&hg) {
+                    items.push(DiffItem {
+                        tier: DiffTier::ReviewRequired,
+                        category: "adr",
+                        id: (*id).to_string(),
+                        message: format!("ADR `{id}` no longer governs `{dropped}`"),
+                    });
+                }
             }
         }
     }
@@ -290,18 +452,54 @@ fn diff_gates(base: &Gate, head: &Gate, items: &mut Vec<DiffItem>) {
                 message: format!("removed requirement `{id}`"),
             }),
             Some(hr) => {
-                if hr.checks.len() < br.checks.len() {
-                    items.push(DiffItem {
-                        tier: DiffTier::Breaking,
-                        category: "req",
-                        id: (*id).to_string(),
-                        message: format!(
-                            "requirement `{id}` lost checks ({} -> {})",
-                            br.checks.len(),
-                            hr.checks.len()
-                        ),
-                    });
-                } else if hr.title != br.title {
+                let b_checks: BTreeMap<(&str, &str), bool> = br
+                    .checks
+                    .iter()
+                    .map(|c| ((c.kind.name(), c.label.as_str()), c.advisory))
+                    .collect();
+                let h_checks: BTreeMap<(&str, &str), bool> = hr
+                    .checks
+                    .iter()
+                    .map(|c| ((c.kind.name(), c.label.as_str()), c.advisory))
+                    .collect();
+                for ((kind, label), &was_adv) in &b_checks {
+                    match h_checks.get(&(*kind, *label)) {
+                        None => items.push(DiffItem {
+                            tier: DiffTier::Breaking,
+                            category: "req",
+                            id: (*id).to_string(),
+                            message: format!("requirement `{id}` removed check `{label}` ({kind})"),
+                        }),
+                        Some(&now_adv) if !was_adv && now_adv => items.push(DiffItem {
+                            tier: DiffTier::Breaking,
+                            category: "req",
+                            id: (*id).to_string(),
+                            message: format!(
+                                "requirement `{id}` downgraded `{label}` to `advisory`"
+                            ),
+                        }),
+                        Some(&now_adv) if was_adv && !now_adv => items.push(DiffItem {
+                            tier: DiffTier::NonBreaking,
+                            category: "req",
+                            id: (*id).to_string(),
+                            message: format!(
+                                "requirement `{id}` promoted `{label}` from `advisory` to blocking"
+                            ),
+                        }),
+                        _ => {}
+                    }
+                }
+                for (kind, label) in h_checks.keys() {
+                    if !b_checks.contains_key(&(*kind, *label)) {
+                        items.push(DiffItem {
+                            tier: DiffTier::NonBreaking,
+                            category: "req",
+                            id: (*id).to_string(),
+                            message: format!("requirement `{id}` added check `{label}` ({kind})"),
+                        });
+                    }
+                }
+                if hr.title != br.title {
                     items.push(DiffItem {
                         tier: DiffTier::ReviewRequired,
                         category: "req",
@@ -323,47 +521,201 @@ fn diff_gates(base: &Gate, head: &Gate, items: &mut Vec<DiffItem>) {
         }
     }
 
-    // 6. Waivers
-    if head.waivers.len() > base.waivers.len() {
-        items.push(DiffItem {
-            tier: DiffTier::ReviewRequired,
-            category: "waive",
-            id: "waivers".into(),
-            message: format!(
-                "waivers increased ({} -> {})",
-                base.waivers.len(),
-                head.waivers.len()
-            ),
-        });
+    // 6. Waivers (individual diff + expiry extension detection)
+    let waiver_key = |w: &crate::ir::Waiver| -> (String, String) {
+        let sc = w
+            .scope
+            .as_ref()
+            .map(|s| s.include.join(","))
+            .unwrap_or_default();
+        (w.target.clone(), sc)
+    };
+    let base_w: BTreeMap<(String, String), &crate::ir::Waiver> =
+        base.waivers.iter().map(|w| (waiver_key(w), w)).collect();
+    let head_w: BTreeMap<(String, String), &crate::ir::Waiver> =
+        head.waivers.iter().map(|w| (waiver_key(w), w)).collect();
+    for (k, hw) in &head_w {
+        match base_w.get(k) {
+            None => {
+                let exp = hw
+                    .expires
+                    .as_deref()
+                    .map(|e| format!(", expires {e}"))
+                    .unwrap_or_default();
+                items.push(DiffItem {
+                    tier: DiffTier::ReviewRequired,
+                    category: "waive",
+                    id: hw.target.clone(),
+                    message: format!("added waiver for `{}` ({}{exp})", hw.target, hw.reason),
+                });
+            }
+            Some(bw) => {
+                let extended = match (&bw.expires, &hw.expires) {
+                    (Some(_), None) => true,
+                    (Some(b), Some(h)) => h > b,
+                    _ => false,
+                };
+                if extended {
+                    items.push(DiffItem {
+                        tier: DiffTier::ReviewRequired,
+                        category: "waive",
+                        id: hw.target.clone(),
+                        message: format!(
+                            "extended/removed waiver expiry for `{}` ({} -> {})",
+                            hw.target,
+                            bw.expires.as_deref().unwrap_or("none"),
+                            hw.expires.as_deref().unwrap_or("none")
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    for (k, bw) in &base_w {
+        if !head_w.contains_key(k) {
+            items.push(DiffItem {
+                tier: DiffTier::NonBreaking,
+                category: "waive",
+                id: bw.target.clone(),
+                message: format!("removed waiver for `{}`", bw.target),
+            });
+        }
     }
 
-    // 7. Formal models
-    let base_machines: BTreeSet<&str> = base
+    // 7. Formal models (machines, decisions, laws)
+    let base_machines: BTreeMap<&str, _> = base
         .proof
         .machines
         .iter()
-        .map(|m| m.name.as_str())
+        .map(|m| (m.name.as_str(), m))
         .collect();
-    let head_machines: BTreeSet<&str> = head
+    let head_machines: BTreeMap<&str, _> = head
         .proof
         .machines
         .iter()
-        .map(|m| m.name.as_str())
+        .map(|m| (m.name.as_str(), m))
         .collect();
-    for m in base_machines.difference(&head_machines) {
+    for (m, bm) in &base_machines {
+        match head_machines.get(m) {
+            None => items.push(DiffItem {
+                tier: DiffTier::Breaking,
+                category: "machine",
+                id: (*m).to_string(),
+                message: format!("removed formal state machine `{m}`"),
+            }),
+            Some(hm) => {
+                let bi: BTreeSet<&str> = bm.invariants_proved.iter().map(String::as_str).collect();
+                let hi: BTreeSet<&str> = hm.invariants_proved.iter().map(String::as_str).collect();
+                for inv in bi.difference(&hi) {
+                    items.push(DiffItem {
+                        tier: DiffTier::Breaking,
+                        category: "machine",
+                        id: format!("{m}.{inv}"),
+                        message: format!("machine `{m}` removed invariant `{inv}`"),
+                    });
+                }
+                let bl: BTreeSet<&str> = bm.liveness_proved.iter().map(String::as_str).collect();
+                let hl: BTreeSet<&str> = hm.liveness_proved.iter().map(String::as_str).collect();
+                for prop in bl.difference(&hl) {
+                    items.push(DiffItem {
+                        tier: DiffTier::Breaking,
+                        category: "machine",
+                        id: format!("{m}.{prop}"),
+                        message: format!("machine `{m}` removed liveness property `{prop}`"),
+                    });
+                }
+                let bm_exp: BTreeSet<&str> = bm
+                    .markov
+                    .as_ref()
+                    .map(|mk| mk.expects_proved.iter().map(String::as_str).collect())
+                    .unwrap_or_default();
+                let hm_exp: BTreeSet<&str> = hm
+                    .markov
+                    .as_ref()
+                    .map(|mk| mk.expects_proved.iter().map(String::as_str).collect())
+                    .unwrap_or_default();
+                for exp in bm_exp.difference(&hm_exp) {
+                    items.push(DiffItem {
+                        tier: DiffTier::Breaking,
+                        category: "machine",
+                        id: (*m).to_string(),
+                        message: format!("machine `{m}` removed Markov SLA `{exp}`"),
+                    });
+                }
+            }
+        }
+    }
+    for m in head_machines.keys() {
+        if !base_machines.contains_key(m) {
+            items.push(DiffItem {
+                tier: DiffTier::NonBreaking,
+                category: "machine",
+                id: (*m).to_string(),
+                message: format!("added formal state machine `{m}`"),
+            });
+        }
+    }
+
+    let base_decs: BTreeMap<&str, _> = base
+        .proof
+        .decisions
+        .iter()
+        .map(|d| (d.name.as_str(), d))
+        .collect();
+    let head_decs: BTreeMap<&str, _> = head
+        .proof
+        .decisions
+        .iter()
+        .map(|d| (d.name.as_str(), d))
+        .collect();
+    for (d, bd) in &base_decs {
+        match head_decs.get(d) {
+            None => items.push(DiffItem {
+                tier: DiffTier::Breaking,
+                category: "decision",
+                id: (*d).to_string(),
+                message: format!("removed formal decision table `{d}`"),
+            }),
+            Some(hd) if hd.decl.rows.len() != bd.decl.rows.len() => items.push(DiffItem {
+                tier: DiffTier::ReviewRequired,
+                category: "decision",
+                id: (*d).to_string(),
+                message: format!(
+                    "decision table `{d}` row count changed ({} -> {})",
+                    bd.decl.rows.len(),
+                    hd.decl.rows.len()
+                ),
+            }),
+            _ => {}
+        }
+    }
+    for d in head_decs.keys() {
+        if !base_decs.contains_key(d) {
+            items.push(DiffItem {
+                tier: DiffTier::NonBreaking,
+                category: "decision",
+                id: (*d).to_string(),
+                message: format!("added formal decision table `{d}`"),
+            });
+        }
+    }
+
+    let base_laws: BTreeSet<&str> = base.proof.laws.iter().map(|l| l.name.as_str()).collect();
+    let head_laws: BTreeSet<&str> = head.proof.laws.iter().map(|l| l.name.as_str()).collect();
+    for l in base_laws.difference(&head_laws) {
         items.push(DiffItem {
             tier: DiffTier::Breaking,
-            category: "machine",
-            id: (*m).to_string(),
-            message: format!("removed formal state machine `{m}`"),
+            category: "law",
+            id: (*l).to_string(),
+            message: format!("removed formal law `{l}`"),
         });
     }
-    for m in head_machines.difference(&base_machines) {
+    for l in head_laws.difference(&base_laws) {
         items.push(DiffItem {
             tier: DiffTier::NonBreaking,
-            category: "machine",
-            id: (*m).to_string(),
-            message: format!("added formal state machine `{m}`"),
+            category: "law",
+            id: (*l).to_string(),
+            message: format!("added formal law `{l}`"),
         });
     }
 }
@@ -398,7 +750,7 @@ pub fn render_pr_comment(r: &DiffReport) -> String {
         "### ✅ meta-lang Contract Diff — Non-Breaking"
     };
     let mut out = format!(
-        "{verdict}\n\nSpec `{}` (`{}` → `{}`): **{} breaking**, **{} review required**, **{} non-breaking**.\n\n",
+        "<!-- meta-pr-review -->\n{verdict}\n\nSpec `{}` (`{}` → `{}`): **{} breaking**, **{} review required**, **{} non-breaking**.\n\n",
         r.spec, r.base, r.head, r.breaking_count, r.review_count, r.non_breaking_count
     );
     if !r.items.is_empty() {
@@ -409,7 +761,13 @@ pub fn render_pr_comment(r: &DiffReport) -> String {
                 DiffTier::ReviewRequired => "🟡 Review",
                 DiffTier::NonBreaking => "🟢 Non-breaking",
             };
-            out.push_str(&format!("| {sev} | `{}` | {} |\n", i.category, i.message));
+            let escaped = i
+                .message
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('|', "\\|");
+            out.push_str(&format!("| {sev} | `{}` | {escaped} |\n", i.category));
         }
         out.push_str("\n</details>\n");
     }

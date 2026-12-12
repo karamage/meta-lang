@@ -44,7 +44,7 @@ impl Cx<'_> {
                 Some(id) => {
                     self.err(
                         Diagnostic::error(
-                            "E0602",
+                            "E0611",
                             format!("unknown ADR status `{}`", id.name),
                             id.span,
                         )
@@ -171,12 +171,27 @@ impl Cx<'_> {
                 });
             }
 
+            if c.internal && c.parent.is_none() {
+                self.err(
+                    Diagnostic::warning(
+                        "W0612",
+                        format!(
+                            "component `{}` is marked `internal` without a `parent`",
+                            c.id.name
+                        ),
+                        c.id.span,
+                    )
+                    .help("add `parent <component>` so `internal` restricts imports to that parent subtree"),
+                );
+            }
+
             out.push(Component {
                 id: c.id.name.clone(),
                 title: c.title.as_ref().map(|t| t.value.clone()),
                 doc: c.doc.as_ref().map(|d| d.value.clone()),
                 parent: c.parent.as_ref().map(|p| p.name.clone()),
                 external: c.external,
+                internal: c.internal,
                 owns,
                 packages,
                 uses: c.uses.iter().map(|i| i.name.clone()).collect(),
@@ -476,12 +491,43 @@ impl Cx<'_> {
                 });
             }
 
+            if comp.internal {
+                if let Some(parent_id) = &comp.parent {
+                    let (allowed_files, _) = subtree_owns(parent_id);
+                    let (target_files, _) = subtree_owns(&comp.id);
+                    if !target_files.is_empty() && !allowed_files.is_empty() {
+                        checks.push(Check {
+                            label: format!(
+                                "internal component `{}` is only imported within `{parent_id}`",
+                                comp.id
+                            ),
+                            kind: CheckKind::ComponentVisibility {
+                                component: comp.id.clone(),
+                                parent: parent_id.clone(),
+                                allowed_files,
+                                target_files,
+                            },
+                            hint: Some(format!(
+                                "`{}` is `internal` to `{parent_id}`; route external callers through `{parent_id}`'s public interface.",
+                                comp.id
+                            )),
+                            advisory: false,
+                            adrs: comp_adrs.clone(),
+                            line: comp.line,
+                        });
+                    }
+                }
+            }
+
             for v in &comp.verified_by {
                 checks.push(Check {
-                    label: format!("component `{}` verifier \"{v}\" exists", comp.id),
-                    kind: CheckKind::FileExists(v.clone()),
+                    label: format!("component `{}` bound verifier \"{v}\"", comp.id),
+                    kind: CheckKind::LockVerifier {
+                        component: comp.id.clone(),
+                        path: v.clone(),
+                    },
                     hint: Some(format!(
-                        "Restore or create the bound verifier file `{v}` for component `{}`.",
+                        "Restore or lock the bound verifier `{v}` for component `{}`.",
                         comp.id
                     )),
                     advisory: false,
@@ -511,11 +557,20 @@ fn is_iso_date(s: &str) -> bool {
     if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return false;
     }
-    let digits = |r: std::ops::Range<usize>| s[r].parse::<u32>().ok().filter(|_| true);
-    match (digits(0..4), digits(5..7), digits(8..10)) {
-        (Some(y), Some(m), Some(d)) => {
-            (2000..=2100).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d)
-        }
-        _ => false,
+    let digits = |r: std::ops::Range<usize>| s[r].parse::<u32>().ok();
+    let (Some(y), Some(m), Some(d)) = (digits(0..4), digits(5..7), digits(8..10)) else {
+        return false;
+    };
+    if !(2000..=2100).contains(&y) || !(1..=12).contains(&m) || d < 1 {
+        return false;
     }
+    let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    let max_day = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    d <= max_day
 }

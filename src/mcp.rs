@@ -217,6 +217,15 @@ impl Server {
                     extra.push("--only".into());
                     extra.push(only);
                 }
+                if args.get("strict").and_then(Value::as_bool) == Some(true) {
+                    extra.push("--strict".into());
+                }
+                if args.get("only_new").and_then(Value::as_bool) == Some(true) {
+                    extra.push("--only-new".into());
+                }
+                if args.get("static_only").and_then(Value::as_bool) == Some(true) {
+                    extra.push("--static-only".into());
+                }
                 self.run(&self.spec_positional("check", &extra), None)
             }
             "meta_verify" => self.run(
@@ -229,8 +238,84 @@ impl Server {
                     a.push("--max-tokens".into());
                     a.push(t.to_string());
                 }
+                if args.get("snippets").and_then(Value::as_bool) == Some(true) {
+                    a.push("--snippets".into());
+                }
                 a.push("--spec".into());
                 a.push(self.spec.display().to_string());
+                if let Some(r) = &self.root {
+                    a.push("--root".into());
+                    a.push(r.display().to_string());
+                }
+                self.run(&a, None)
+            }
+            "meta_reconcile" => {
+                let mut extra = Vec::new();
+                if let Some(gw) = n("git_window") {
+                    extra.push("--git-window".into());
+                    extra.push(gw.to_string());
+                }
+                self.run(&self.spec_positional("reconcile", &extra), None)
+            }
+            "meta_scan" => {
+                let mut a = vec!["--no-color".to_string(), "scan".into()];
+                if let Some(r) = &self.root {
+                    a.push("--root".into());
+                    a.push(r.display().to_string());
+                }
+                if let Some(sec) = s("section") {
+                    a.push("--section".into());
+                    a.push(sec);
+                }
+                if args.get("anchors").and_then(Value::as_bool) == Some(true) {
+                    a.push("--anchors".into());
+                    if let Some(p) = s("path") {
+                        a.push("--path".into());
+                        a.push(p);
+                    }
+                    if let Some(m) = s("match") {
+                        a.push("--match".into());
+                        a.push(m);
+                    }
+                }
+                self.run(&a, None)
+            }
+            "meta_diff" => {
+                let mut a = vec![
+                    "--no-color".to_string(),
+                    "diff".into(),
+                    "--spec".into(),
+                    self.spec.display().to_string(),
+                ];
+                if let Some(r) = &self.root {
+                    a.push("--root".into());
+                    a.push(r.display().to_string());
+                }
+                if let Some(b) = s("base") {
+                    a.push("--base".into());
+                    a.push(b);
+                }
+                if let Some(h) = s("head") {
+                    a.push(h);
+                }
+                self.run(&a, None)
+            }
+            "meta_history" => {
+                let mut a = vec![
+                    "--no-color".to_string(),
+                    "history".into(),
+                    need("id")?,
+                    "--spec".into(),
+                    self.spec.display().to_string(),
+                ];
+                if let Some(r) = &self.root {
+                    a.push("--root".into());
+                    a.push(r.display().to_string());
+                }
+                if let Some(c) = n("commits") {
+                    a.push("--commits".into());
+                    a.push(c.to_string());
+                }
                 self.run(&a, None)
             }
             "meta_index_overview" => return Ok(self.overview(&args)),
@@ -401,7 +486,10 @@ pub fn tools() -> Vec<Value> {
             "name": "meta_check",
             "description": "Run the full Quality Gate (formal proofs, architecture, locks, Cognition Index freshness, tests and commands) and return agent-formatted failures with fixes. A change is done only when this passes.",
             "inputSchema": obj(json!({
-                "only": { "type": "string", "description": "Comma-separated requirement ids to run." }
+                "only": { "type": "string", "description": "Comma-separated requirement ids to run." },
+                "strict": { "type": "boolean", "description": "Fail on warnings and expired/unused waivers too." },
+                "only_new": { "type": "boolean", "description": "Report only newly introduced static failures vs base." },
+                "static_only": { "type": "boolean", "description": "Skip slow exec checks for instant static feedback." }
             }), &[]),
         }),
         json!({
@@ -415,7 +503,8 @@ pub fn tools() -> Vec<Value> {
             "description": "Inspect a component, ADR, requirement, or formal model within a token budget.",
             "inputSchema": obj(json!({
                 "id": { "type": "string" },
-                "max_tokens": { "type": "integer", "minimum": 200 }
+                "max_tokens": { "type": "integer", "minimum": 200 },
+                "snippets": { "type": "boolean", "description": "Include bounded source snippets for locked symbols and @meta-label sections." }
             }), &["id"]),
             "annotations": { "readOnlyHint": true },
         }),
@@ -471,6 +560,43 @@ pub fn tools() -> Vec<Value> {
                 "path": { "type": "string" },
                 "depth": { "type": "integer", "minimum": 1, "maximum": 8 }
             }), &["path"]),
+            "annotations": { "readOnlyHint": true },
+        }),
+        json!({
+            "name": "meta_reconcile",
+            "description": "Compare declared components against live source imports and Git co-change: file and public symbol coverage, divergences, absences, failing forbids, cohesion, and instability.",
+            "inputSchema": obj(json!({
+                "git_window": { "type": "integer", "minimum": 0, "description": "Git commits for cross-component co-change (default 300)." }
+            }), &[]),
+            "annotations": { "readOnlyHint": true },
+        }),
+        json!({
+            "name": "meta_scan",
+            "description": "Zero-config codebase scan (module groups, Tarjan cycles, external deps, Git churn hotspots, hidden temporal coupling) or paste-ready anchor recipes (`anchors: true`).",
+            "inputSchema": obj(json!({
+                "section": { "type": "string", "description": "Optional section filter: units, groups, cycles, one-way, external, hotspots, cochange." },
+                "anchors": { "type": "boolean", "description": "Return paste-ready `lock symbol`, `lock label`, and `verified_by` snippets." },
+                "path": { "type": "string", "description": "Path prefix filter when `anchors` is true." },
+                "match": { "type": "string", "description": "Symbol/label substring filter when `anchors` is true." }
+            }), &[]),
+            "annotations": { "readOnlyHint": true },
+        }),
+        json!({
+            "name": "meta_diff",
+            "description": "Semantic contract diff of the spec and meta.lock against a Git base revision, classifying Breaking, Review Required, and Non-Breaking changes.",
+            "inputSchema": obj(json!({
+                "base": { "type": "string", "description": "Base Git revision (default HEAD)." },
+                "head": { "type": "string", "description": "Optional head Git revision (default working tree)." }
+            }), &[]),
+            "annotations": { "readOnlyHint": true },
+        }),
+        json!({
+            "name": "meta_history",
+            "description": "Decision history and Git provenance for a component, ADR, or requirement (including rejected alternatives).",
+            "inputSchema": obj(json!({
+                "id": { "type": "string", "description": "Component, ADR, or requirement id." },
+                "commits": { "type": "integer", "minimum": 1, "description": "Maximum Git commits to include." }
+            }), &["id"]),
             "annotations": { "readOnlyHint": true },
         }),
     ]
@@ -611,7 +737,11 @@ mod tests {
             .collect();
         assert!(names.contains(&"meta_index_overview"));
         assert!(names.contains(&"meta_check"));
-        assert_eq!(names.len(), 11);
+        assert!(names.contains(&"meta_reconcile"));
+        assert!(names.contains(&"meta_scan"));
+        assert!(names.contains(&"meta_diff"));
+        assert!(names.contains(&"meta_history"));
+        assert_eq!(names.len(), 15);
     }
 
     #[test]

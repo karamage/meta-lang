@@ -479,6 +479,10 @@ pub fn grounded_language(path: &str) -> bool {
             | "cpp"
             | "cxx"
             | "hpp"
+            | "java"
+            | "kt"
+            | "kts"
+            | "scala"
     )
 }
 
@@ -525,72 +529,11 @@ pub fn ground_api_item(item: &str, declared: &BTreeSet<String>, code: &str) -> G
     }
 }
 
-/// Strip `//`, `/* */` and `#` line comments so a name that only appears in a
-/// comment does not count as present in the code. Deliberately simple: it is
-/// a hallucination guard, not a parser.
+/// Strip `//`, `/* */` and `#` comments while preserving string literals so URLs
+/// like `"https://example.com"` never truncate identifiers on the same line.
 fn strip_comments(path: &str, text: &str) -> String {
-    let hash_comments = matches!(path.rsplit('.').next().unwrap_or(""), "py" | "pyi");
-    let mut out = String::with_capacity(text.len());
-    let mut in_block = false;
-    for line in text.lines() {
-        let mut l = line;
-        if in_block {
-            match l.find("*/") {
-                Some(p) => {
-                    l = &l[p + 2..];
-                    in_block = false;
-                }
-                None => {
-                    out.push('\n');
-                    continue;
-                }
-            }
-        }
-        let mut kept = String::new();
-        let mut rest = l;
-        loop {
-            let line_c = if hash_comments {
-                rest.find('#')
-            } else {
-                rest.find("//")
-            };
-            let block_c = if hash_comments { None } else { rest.find("/*") };
-            match (line_c, block_c) {
-                (Some(lc), Some(bc)) if bc < lc => {
-                    kept.push_str(&rest[..bc]);
-                    match rest[bc + 2..].find("*/") {
-                        Some(e) => rest = &rest[bc + 2 + e + 2..],
-                        None => {
-                            in_block = true;
-                            rest = "";
-                            break;
-                        }
-                    }
-                }
-                (None, Some(bc)) => {
-                    kept.push_str(&rest[..bc]);
-                    match rest[bc + 2..].find("*/") {
-                        Some(e) => rest = &rest[bc + 2 + e + 2..],
-                        None => {
-                            in_block = true;
-                            rest = "";
-                            break;
-                        }
-                    }
-                }
-                (Some(lc), _) => {
-                    kept.push_str(&rest[..lc]);
-                    rest = "";
-                    break;
-                }
-                (None, None) => break,
-            }
-        }
-        kept.push_str(rest);
-        out.push_str(&kept);
-        out.push('\n');
-    }
-    out
+    let ext = path.rsplit('.').next().unwrap_or("");
+    crate::engine::symbols::strip_comments(text, ext)
 }
 
 /// Everything an agent may need about a file to author or check its entry.

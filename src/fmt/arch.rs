@@ -63,6 +63,10 @@ impl Printer<'_> {
             self.pad();
             self.out.push_str("external\n");
         }
+        if c.internal {
+            self.pad();
+            self.out.push_str("internal\n");
+        }
         if !c.owns.is_empty() {
             self.pad();
             let v = self.values(&c.owns);

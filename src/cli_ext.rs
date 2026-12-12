@@ -31,6 +31,18 @@ pub struct ScanArgs {
     /// Number of Git commits to inspect for churn & co-change (0 = disable).
     #[arg(long, default_value_t = 300)]
     pub git_window: usize,
+    /// Print paste-ready `lock symbol`, `lock label`, and `verified_by` anchor recipes.
+    #[arg(long)]
+    pub anchors: bool,
+    /// Filter `--anchors` to files matching this path prefix or substring.
+    #[arg(long)]
+    pub path: Option<String>,
+    /// Filter `--anchors` to symbols/labels matching this substring.
+    #[arg(long, name = "match")]
+    pub name_match: Option<String>,
+    /// Include non-public symbols in `--anchors`.
+    #[arg(long)]
+    pub internal: bool,
     /// Emit JSON.
     #[arg(long)]
     pub json: bool,
@@ -55,6 +67,9 @@ pub struct MapArgs {
     /// Emit Mermaid architecture diagram.
     #[arg(long)]
     pub mermaid: bool,
+    /// Overlay live `forbids` violations onto `--mermaid` output.
+    #[arg(long)]
+    pub with_check: bool,
     /// Emit JSON.
     #[arg(long)]
     pub json: bool,
@@ -65,6 +80,9 @@ pub struct ContractArgs {
     /// One or more files to project edit contracts for (or `-` to read paths from stdin).
     #[arg(required = true)]
     pub files: Vec<String>,
+    /// Input format when reading `-` from stdin: `lines` or `json` (NDJSON from `meta check --format ndjson`).
+    #[arg(long, default_value = "lines", value_parser = ["lines", "json"])]
+    pub stdin_format: String,
     /// Path to the spec.
     #[arg(long, default_value = DEFAULT_SPEC)]
     pub spec: PathBuf,
@@ -78,9 +96,12 @@ pub struct ContractArgs {
 
 #[derive(Args)]
 pub struct InspectArgs {
-    /// Entity IDs to inspect (component, adr, req, machine, decision, law).
+    /// Entity IDs to inspect (component, adr, req, machine, decision, law), or `-` for stdin.
     #[arg(required = true)]
     pub ids: Vec<String>,
+    /// Input format when reading `-` from stdin: `lines` or `json`.
+    #[arg(long, default_value = "lines", value_parser = ["lines", "json"])]
+    pub stdin_format: String,
     /// Path to the spec.
     #[arg(long, default_value = DEFAULT_SPEC)]
     pub spec: PathBuf,
@@ -90,7 +111,7 @@ pub struct InspectArgs {
     /// Token budget (0 = unlimited).
     #[arg(long, default_value_t = 2500)]
     pub max_tokens: usize,
-    /// Include bounded source snippets for locked symbols.
+    /// Include bounded source snippets for locked symbols and `@meta-label` blocks.
     #[arg(long)]
     pub snippets: bool,
     /// Emit JSON.
@@ -100,9 +121,12 @@ pub struct InspectArgs {
 
 #[derive(Args)]
 pub struct HistoryArgs {
-    /// Entity IDs to inspect history for (component, adr, req).
+    /// Entity IDs to inspect history for (component, adr, req), or `-` for stdin.
     #[arg(required = true)]
     pub ids: Vec<String>,
+    /// Input format when reading `-` from stdin: `lines` or `json`.
+    #[arg(long, default_value = "lines", value_parser = ["lines", "json"])]
+    pub stdin_format: String,
     /// Path to the spec.
     #[arg(long, default_value = DEFAULT_SPEC)]
     pub spec: PathBuf,
@@ -173,6 +197,9 @@ pub struct WatchArgs {
     /// Stream NDJSON events instead of human output.
     #[arg(long)]
     pub ndjson: bool,
+    /// Run static & architecture checks only (skip slow `run` commands).
+    #[arg(long)]
+    pub static_only: bool,
     /// Stop after N events (useful for scripts and tests).
     #[arg(long, hide = true)]
     pub max_events: Option<usize>,
@@ -213,6 +240,20 @@ pub struct ServeArgs {
 
 pub fn cmd_scan(a: ScanArgs, color_out: bool) -> u8 {
     let root = a.root.unwrap_or_else(|| PathBuf::from("."));
+    if a.anchors {
+        let recipes = scan::build_anchor_recipes(
+            &root,
+            a.path.as_deref(),
+            a.name_match.as_deref(),
+            a.internal,
+        );
+        if a.json {
+            println!("{}", serde_json::to_string_pretty(&recipes).expect("json"));
+        } else {
+            print!("{}", scan::render_anchor_recipes(&recipes, color_out));
+        }
+        return EXIT_PASS;
+    }
     let rep = scan::run(
         &root,
         &scan::ScanOptions {
@@ -255,11 +296,56 @@ pub fn cmd_map(a: MapArgs, color_err: bool) -> u8 {
     if a.json {
         println!("{}", serde_json::to_string_pretty(&m).expect("json"));
     } else if a.mermaid {
-        print!("{}", query::render_map_mermaid(&m));
+        let violations = if a.with_check {
+            let rec = reconcile::run(&gate, &loaded.spec_rel, &loaded.root, 0);
+            rec.failing_forbids
+                .into_iter()
+                .map(|e| (e.from, e.to))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        print!(
+            "{}",
+            query::render_map_mermaid_with_violations(&m, &violations)
+        );
     } else {
         print!("{}", query::render_map_markdown(&m));
     }
     EXIT_PASS
+}
+
+fn expand_stdin_items(items: &[String], stdin_format: &str, json_keys: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        if item != "-" {
+            out.push(item.clone());
+            continue;
+        }
+        let mut buf = String::new();
+        let _ = std::io::stdin().read_to_string(&mut buf);
+        for line in buf.lines() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if stdin_format == "json" {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(t) {
+                    for &k in json_keys {
+                        if let Some(s) = val.get(k).and_then(|v| v.as_str()) {
+                            if !s.is_empty() && !out.iter().any(|x| x == s) {
+                                out.push(s.to_string());
+                            }
+                            break;
+                        }
+                    }
+                }
+            } else if !out.iter().any(|x| x == t) {
+                out.push(t.to_string());
+            }
+        }
+    }
+    out
 }
 
 pub fn cmd_contract(a: ContractArgs, color_err: bool) -> u8 {
@@ -267,21 +353,7 @@ pub fn cmd_contract(a: ContractArgs, color_err: bool) -> u8 {
         Ok(x) => x,
         Err(code) => return code,
     };
-    let mut targets = Vec::new();
-    for f in &a.files {
-        if f == "-" {
-            let mut buf = String::new();
-            let _ = std::io::stdin().read_to_string(&mut buf);
-            for line in buf.lines() {
-                let t = line.trim();
-                if !t.is_empty() {
-                    targets.push(t.to_string());
-                }
-            }
-        } else {
-            targets.push(f.clone());
-        }
-    }
+    let targets = expand_stdin_items(&a.files, &a.stdin_format, &["file", "path"]);
     let contracts: Vec<_> = targets
         .iter()
         .map(|f| contract::build(&gate, &loaded.spec_rel, &loaded.root, f))
@@ -314,9 +386,14 @@ pub fn cmd_inspect(a: InspectArgs, color_err: bool) -> u8 {
         Ok(x) => x,
         Err(code) => return code,
     };
+    let ids = expand_stdin_items(
+        &a.ids,
+        &a.stdin_format,
+        &["entity", "req", "id", "component"],
+    );
     let mut found = Vec::new();
     let mut missing = Vec::new();
-    for id in &a.ids {
+    for id in &ids {
         match query::inspect_entity(&gate, id, a.max_tokens, a.snippets, &loaded.root) {
             Some(p) => found.push(p),
             None => missing.push(id.clone()),
@@ -359,9 +436,14 @@ pub fn cmd_history(a: HistoryArgs, color_err: bool) -> u8 {
         Ok(x) => x,
         Err(code) => return code,
     };
+    let ids = expand_stdin_items(
+        &a.ids,
+        &a.stdin_format,
+        &["entity", "req", "id", "component"],
+    );
     let mut items = Vec::new();
     let mut missing = Vec::new();
-    for id in &a.ids {
+    for id in &ids {
         match query::build_history(&gate, &loaded.spec_rel, &loaded.root, id, a.commits) {
             Some(h) => items.push(h),
             None => missing.push(id.clone()),
@@ -435,15 +517,16 @@ pub fn cmd_setup(a: SetupArgs, color_out: bool, color_err: bool) -> u8 {
 }
 
 pub fn cmd_watch(a: WatchArgs, color_out: bool, color_err: bool) -> u8 {
-    match ops::run_watch(
-        &a.spec.spec,
-        a.spec.root.as_deref(),
-        a.base,
-        a.interval_ms,
-        a.ndjson,
-        a.max_events,
-        color_out,
-    ) {
+    match ops::run_watch(&ops::WatchOptions {
+        spec: &a.spec.spec,
+        root_override: a.spec.root.as_deref(),
+        base: a.base,
+        interval_ms: a.interval_ms,
+        ndjson: a.ndjson,
+        static_only: a.static_only,
+        max_events: a.max_events,
+        color: color_out,
+    }) {
         Ok(()) => EXIT_PASS,
         Err(e) => fail(&e, color_err),
     }
@@ -552,16 +635,129 @@ fn session_index_block(gate: &meta_lang::ir::Gate, root: &Path) -> String {
     }
 }
 
-pub fn cmd_hook_install(target: &str, spec: &Path, color_out: bool, color_err: bool) -> u8 {
-    let root = spec
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+pub fn cmd_claude_post_tool_use(spec: &Path, base: Option<String>) -> u8 {
+    let mut stdin_buf = String::new();
+    let _ = std::io::stdin().read_to_string(&mut stdin_buf);
+    let payload: serde_json::Value =
+        serde_json::from_str(&stdin_buf).unwrap_or(serde_json::Value::Null);
+    let session_id = payload
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("default");
+
+    let Ok(loaded) = driver::load(spec, None) else {
+        return EXIT_PASS;
+    };
+    let compiled = loaded.compile();
+    let Some(gate) = compiled.gate else {
+        let diag =
+            report::render_diagnostics(&compiled.diagnostics, &loaded.src, Format::Agent, false);
+        let out = serde_json::json!({
+            "decision": "block",
+            "reason": format!("meta-lang spec error:\n{diag}")
+        });
+        println!("{out}");
+        return EXIT_PASS;
+    };
+
+    let rep = meta_lang::engine::run(
+        &gate,
+        &meta_lang::engine::Options {
+            root: loaded.root.clone(),
+            spec_rel: loaded.spec_rel.clone(),
+            base,
+            only: Vec::new(),
+            fail_fast: false,
+            allow_ruler_changes: false,
+            strict: false,
+            only_new: true,
+            skip_exec: true,
+        },
+    );
+
+    let mut cur_keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for req in &rep.requirements {
+        let rid = req.id.as_deref().unwrap_or("");
+        for ch in &req.checks {
+            if ch.status == meta_lang::engine::Status::Fail {
+                if ch.findings.is_empty() {
+                    cur_keys.insert(format!("{rid}|{}|{}", ch.kind, ch.summary));
+                } else {
+                    for f in &ch.findings {
+                        cur_keys.insert(format!(
+                            "{rid}|{}|{}|{}",
+                            ch.kind,
+                            f.file.as_deref().unwrap_or(""),
+                            f.message
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let state_path = post_tool_state_path(&loaded.root, session_id);
+    let prev_keys: std::collections::BTreeSet<String> = std::fs::read_to_string(&state_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    let newly_introduced: Vec<&String> = cur_keys.difference(&prev_keys).collect();
+    let _ = std::fs::write(
+        &state_path,
+        serde_json::to_string(&cur_keys).unwrap_or_default(),
+    );
+
+    if !newly_introduced.is_empty() {
+        let reason = report::render(
+            &rep,
+            Format::Agent,
+            &report::RenderOptions {
+                color: false,
+                verbose: false,
+            },
+        );
+        let out = serde_json::json!({
+            "decision": "block",
+            "reason": reason
+        });
+        println!("{out}");
+    } else if !prev_keys.is_empty() && cur_keys.is_empty() {
+        let out = serde_json::json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "additionalContext": "meta-lang: all newly introduced static & architecture violations are now resolved."
+            }
+        });
+        println!("{out}");
+    }
+    EXIT_PASS
+}
+
+fn post_tool_state_path(root: &Path, session_id: &str) -> PathBuf {
+    let key = format!("{}::{session_id}", root.to_string_lossy());
+    let digest = meta_lang::lock::hash_bytes(key.as_bytes());
+    std::env::temp_dir().join(format!("meta-post-tool-{}.json", &digest[..16]))
+}
+
+pub fn cmd_hook_install(
+    target: &str,
+    spec: &Path,
+    root_override: Option<&Path>,
+    color_out: bool,
+    color_err: bool,
+) -> u8 {
+    let root = root_override.map(Path::to_path_buf).unwrap_or_else(|| {
+        spec.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    });
     let spec_rel = spec
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(DEFAULT_SPEC);
-    match ops::install_hooks(root, target, spec_rel) {
+    match ops::install_hooks(&root, target, spec_rel) {
         Ok(actions) => {
             for a in actions {
                 println!("{} {a}", paint("ok", Tone::Ok, color_out));
@@ -572,8 +768,14 @@ pub fn cmd_hook_install(target: &str, spec: &Path, color_out: bool, color_err: b
     }
 }
 
-pub fn cmd_hook_uninstall(target: &str, color_out: bool, color_err: bool) -> u8 {
-    match ops::uninstall_hooks(Path::new("."), target) {
+pub fn cmd_hook_uninstall(
+    target: &str,
+    root_override: Option<&Path>,
+    color_out: bool,
+    color_err: bool,
+) -> u8 {
+    let root = root_override.unwrap_or_else(|| Path::new("."));
+    match ops::uninstall_hooks(root, target) {
         Ok(actions) => {
             if actions.is_empty() {
                 println!("no meta-lang hooks found to remove");
@@ -586,6 +788,32 @@ pub fn cmd_hook_uninstall(target: &str, color_out: bool, color_err: bool) -> u8 
         }
         Err(e) => fail(&e, color_err),
     }
+}
+
+pub fn cmd_hook_status(root_override: Option<&Path>, as_json: bool, color_out: bool) -> u8 {
+    let root = root_override.unwrap_or_else(|| Path::new("."));
+    let st = ops::hook_status(root);
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&st).expect("json"));
+    } else {
+        let rows = [
+            ("claude SessionStart", st.claude_session_start),
+            ("claude PreToolUse", st.claude_guard),
+            ("claude PostToolUse", st.claude_post_tool_use),
+            ("claude Stop", st.claude_stop),
+            ("git pre-commit", st.git_pre_commit),
+        ];
+        println!("{}", paint("meta hook status", Tone::Accent, color_out));
+        for (name, on) in rows {
+            let mark = if on {
+                paint("✓ installed", Tone::Ok, color_out)
+            } else {
+                paint("- missing", Tone::Dim, color_out)
+            };
+            println!("  {name:<22} {mark}");
+        }
+    }
+    EXIT_PASS
 }
 
 fn load_and_compile(

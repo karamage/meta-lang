@@ -9,6 +9,8 @@ const COMPONENT_ITEMS: &[&str] = &[
     "statement",
     "parent",
     "external",
+    "internal",
+    "visibility",
     "owns",
     "packages",
     "uses",
@@ -66,7 +68,7 @@ impl Parser<'_> {
             } else {
                 let tok = self.bump();
                 let mut d = Diagnostic::error(
-                    "E0045",
+                    "E0050",
                     format!("unexpected {} in `adr` block", tok.kind.describe()),
                     tok.span,
                 );
@@ -110,6 +112,7 @@ impl Parser<'_> {
         let mut doc = None;
         let mut parent = None;
         let mut external = false;
+        let mut internal = false;
         let mut owns = Vec::new();
         let mut packages = Vec::new();
         let mut uses = Vec::new();
@@ -126,6 +129,25 @@ impl Parser<'_> {
                 parent = self.parse_hyphenated_ident("a parent component id");
             } else if self.eat_kw("external").is_some() {
                 external = true;
+            } else if self.eat_kw("internal").is_some() {
+                internal = true;
+            } else if self.eat_kw("visibility").is_some() {
+                if let Some(vis) = self.parse_ident("a visibility (`public` or `internal`)") {
+                    if vis.name == "internal" {
+                        internal = true;
+                    } else if vis.name == "public" {
+                        internal = false;
+                    } else {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0047",
+                                format!("unknown component visibility `{}`", vis.name),
+                                vis.span,
+                            )
+                            .help("expected `public` or `internal`"),
+                        );
+                    }
+                }
             } else if self.eat_kw("owns").is_some() {
                 if let Some(vs) = self.parse_value_list() {
                     owns.extend(vs);
@@ -226,6 +248,7 @@ impl Parser<'_> {
             doc,
             parent,
             external,
+            internal,
             owns,
             packages,
             uses,

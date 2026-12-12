@@ -177,6 +177,8 @@ pub struct Report {
     pub proof: crate::verify::ProofCertificate,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unused_waivers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expired_waivers: Vec<String>,
     pub requirements: Vec<ReqReport>,
 }
 
@@ -199,6 +201,12 @@ pub struct Options {
     pub fail_fast: bool,
     /// Downgrade ruler failures to warnings, for humans editing the gate.
     pub allow_ruler_changes: bool,
+    /// Fail the gate when any warning or unused/expired waiver is present.
+    pub strict: bool,
+    /// Filter out static findings already present on `base`, reporting only newly introduced failures.
+    pub only_new: bool,
+    /// Skip `is_exec()` checks (commands, property/conformance runners) for instant inner-loop checks.
+    pub skip_exec: bool,
 }
 
 pub(super) struct Outcome {
@@ -259,19 +267,28 @@ struct Ctx<'a> {
 }
 
 pub fn run(gate: &Gate, opts: &Options) -> Report {
-    let started = Instant::now();
     let base = opts
         .base
         .clone()
         .or_else(|| gate.base.clone())
         .unwrap_or_else(|| "HEAD".into());
     let ws = Workspace::scan(&opts.root, &base);
+    run_with_workspace(gate, &ws, opts)
+}
+
+pub fn run_with_workspace(gate: &Gate, ws: &Workspace, opts: &Options) -> Report {
+    let started = Instant::now();
+    let base = opts
+        .base
+        .clone()
+        .or_else(|| gate.base.clone())
+        .unwrap_or_else(|| "HEAD".into());
     let locked = std::fs::read_to_string(ws.abs(LOCK_FILE))
         .ok()
         .and_then(|t| lock::parse(&t).ok());
     let cx = Ctx {
         gate,
-        ws: &ws,
+        ws,
         opts,
         locked,
     };
@@ -335,7 +352,9 @@ pub fn run(gate: &Gate, opts: &Options) -> Report {
             if !check.is_exec() {
                 continue;
             }
-            let rep = if ruler_failed && !opts.allow_ruler_changes {
+            let rep = if opts.skip_exec {
+                cx.skipped(check, "skipped: static-only mode")
+            } else if ruler_failed && !opts.allow_ruler_changes {
                 cx.skipped(check, "skipped: the gate's integrity check (RULER) failed, so results could not be trusted")
             } else if opts.fail_fast && failed {
                 cx.skipped(check, "skipped: --fail-fast after an earlier failure")
@@ -347,7 +366,26 @@ pub fn run(gate: &Gate, opts: &Options) -> Report {
         }
     }
 
+    let today = arch::today_iso();
     let mut used_waivers = vec![false; gate.waivers.len()];
+    let mut expired_waivers: Vec<String> = Vec::new();
+    for w in &gate.waivers {
+        if let Some(exp) = &w.expires {
+            if exp.as_str() < today.as_str() {
+                expired_waivers.push(format!(
+                    "waive {:?} (line {}): expired on {exp} ({})",
+                    w.target, w.line, w.reason
+                ));
+            }
+        }
+    }
+
+    let baseline_keys = if opts.only_new {
+        arch::compute_base_finding_keys(gate, &opts.root, &base, &opts.spec_rel)
+    } else {
+        None
+    };
+
     let mut counts = Counts::default();
     let requirements: Vec<ReqReport> = selected
         .iter()
@@ -359,13 +397,42 @@ pub fn run(gate: &Gate, opts: &Options) -> Report {
                 .collect();
             for (ci, c) in checks.iter_mut().enumerate() {
                 if c.status == Status::Fail && !req.checks[ci].is_ruler() {
-                    if let Some((wi, w)) =
-                        match_waiver(&gate.waivers, req.id.as_deref(), &req.checks[ci], c)
+                    if let Some((wi, w, is_expired)) =
+                        match_waiver(&gate.waivers, req.id.as_deref(), &req.checks[ci], c, &today)
                     {
-                        used_waivers[wi] = true;
-                        c.status = Status::Warn;
-                        c.waived_by = Some(w.reason.clone());
-                        c.summary = format!("{} (waived: {})", c.summary, w.reason);
+                        if is_expired {
+                            let exp = w.expires.as_deref().unwrap_or("");
+                            c.summary = format!(
+                                "{} (waiver expired on {exp}; remove waiver or fix violation)",
+                                c.summary
+                            );
+                        } else {
+                            used_waivers[wi] = true;
+                            c.status = Status::Warn;
+                            c.waived_by = Some(w.reason.clone());
+                            c.summary = format!("{} (waived: {})", c.summary, w.reason);
+                        }
+                    }
+                }
+                if let Some(base_set) = &baseline_keys {
+                    if c.status == Status::Fail && !req.checks[ci].is_ruler() && !c.findings.is_empty() {
+                        let req_key = req.id.as_deref().unwrap_or("");
+                        let before = c.findings.len();
+                        c.findings.retain(|f| {
+                            !base_set.contains(&arch::finding_fingerprint(req_key, c.kind, f))
+                        });
+                        if c.findings.is_empty() && before > 0 {
+                            c.status = Status::Pass;
+                            c.summary = format!(
+                                "no new violations ({before} pre-existing on {base})"
+                            );
+                        } else if c.findings.len() < before {
+                            let pre = before - c.findings.len();
+                            c.summary = format!(
+                                "{} new violation(s) ({pre} pre-existing on {base} hidden by --only-new)",
+                                c.findings.len()
+                            );
+                        }
                     }
                 }
             }
@@ -392,7 +459,9 @@ pub fn run(gate: &Gate, opts: &Options) -> Report {
         .waivers
         .iter()
         .enumerate()
-        .filter(|(i, _)| !used_waivers[*i])
+        .filter(|(i, w)| {
+            !used_waivers[*i] && !w.expires.as_deref().is_some_and(|exp| exp < today.as_str())
+        })
         .map(|(_, w)| format!("waive {:?} (line {}): {}", w.target, w.line, w.reason))
         .collect();
 
@@ -400,6 +469,8 @@ pub fn run(gate: &Gate, opts: &Options) -> Report {
         Ok(state) => state.base_desc.clone(),
         Err(_) => base,
     };
+    let passed =
+        counts.fail == 0 && (!opts.strict || (counts.warn == 0 && expired_waivers.is_empty()));
     Report {
         schema: 1,
         spec: opts.spec_rel.clone(),
@@ -411,11 +482,12 @@ pub fn run(gate: &Gate, opts: &Options) -> Report {
             p.extend(gate.protect.include.iter().cloned());
             p
         },
-        passed: counts.fail == 0,
+        passed,
         counts,
         duration_ms: started.elapsed().as_millis() as u64,
         proof: gate.proof.clone(),
         unused_waivers,
+        expired_waivers,
         requirements,
     }
 }
@@ -425,11 +497,15 @@ fn match_waiver<'a>(
     req_id: Option<&str>,
     check: &Check,
     rep: &CheckReport,
-) -> Option<(usize, &'a Waiver)> {
+    today: &str,
+) -> Option<(usize, &'a Waiver, bool)> {
     let comp_id = match &check.kind {
-        CheckKind::ComponentForbid { component, .. } => Some(component.as_str()),
+        CheckKind::ComponentForbid { component, .. }
+        | CheckKind::ComponentVisibility { component, .. }
+        | CheckKind::LockVerifier { component, .. } => Some(component.as_str()),
         _ => None,
     };
+    let mut expired_match: Option<(usize, &'a Waiver)> = None;
     for (idx, w) in waivers.iter().enumerate() {
         let target_matches = req_id == Some(w.target.as_str())
             || comp_id == Some(w.target.as_str())
@@ -449,9 +525,15 @@ fn match_waiver<'a>(
                 continue;
             }
         }
-        return Some((idx, w));
+        if w.expires.as_deref().is_some_and(|exp| exp < today) {
+            if expired_match.is_none() {
+                expired_match = Some((idx, w));
+            }
+            continue;
+        }
+        return Some((idx, w, false));
     }
-    None
+    expired_match.map(|(idx, w)| (idx, w, true))
 }
 
 /// A requirement passes only if something it asks of the code ran. Compile-time
@@ -576,11 +658,26 @@ impl<'a> Ctx<'a> {
                     reason: reason.as_deref(),
                 },
             ),
+            CheckKind::ComponentVisibility {
+                component,
+                parent,
+                allowed_files,
+                target_files,
+            } => arch::check_component_visibility(
+                self.ws,
+                component,
+                parent,
+                allowed_files,
+                target_files,
+            ),
             CheckKind::LockSymbol { symbol, file } => {
                 arch::check_lock_symbol(self.ws, symbol, file.as_deref(), self.locked.as_ref())
             }
             CheckKind::LockLabel { tag } => {
                 arch::check_lock_label(self.ws, tag, self.locked.as_ref())
+            }
+            CheckKind::LockVerifier { component, path } => {
+                arch::check_lock_verifier(self.ws, component, path, self.locked.as_ref())
             }
             CheckKind::Json { path, rules } => {
                 json_check::check_json(&self.ws.root, &self.opts.spec_rel, path, rules)

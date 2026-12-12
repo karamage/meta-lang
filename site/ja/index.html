@@ -990,7 +990,7 @@ done</pre></div>
 <div class="code"><div class="label">.github/workflows/gate.yml（抜粋）</div><pre data-lang="yaml">- uses: actions/checkout@v4
   with:
     fetch-depth: 0
-- uses: karamage/meta-lang@v0.1.0
+- uses: karamage/meta-lang@v0.1.3
   with:
     spec: gate.meta</pre></div>
 <p>Action を使わずに <code>meta check --format github --base origin/main</code> を実行しても同じです。</p>

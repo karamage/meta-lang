@@ -2,6 +2,27 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+Deep hardening and AEL-parity upgrades across static analysis, component governance, agent hooks, Workbench analytics, exporters, and MCP/LSP:
+
+### Static Analysis & Architecture Governance
+- **Grouped Rust `use` expansion & comment/test masking:** `imports::extract` now expands nested brace-grouped Rust imports (`use crate::{a, b::{self, c}}`), strips comments/raw strings cleanly, excludes `#[cfg(test)]` blocks/items from boundary checks, and supports JVM external packages. `check_layers` now shares the unified `import_hits_fileset` resolver across all languages.
+- **Smarter symbol & `@meta-label` extraction:** Balanced delimiter signature headers (handling `where` clauses and TS destructured object params), qualified Rust `impl Type` methods (`Type::method`), TypeScript class methods & test blocks, Java/Kotlin symbol extraction, non-greedy `@meta-label` scopes, and edit-distance paste-ready anchor fix recipes.
+- **Component `internal` visibility:** Declare `internal` (or `visibility internal`) on a child component so imports from outside its `parent` subtree fail the gate deterministically.
+- **Bound verifier locking (`verified_by`):** Component `verified_by` test files are now SHA-256 pinned in `meta.lock` (`verifier:<path>`) so weakening or tampering with a bound test fails the gate.
+- **Enforced waiver expiration:** Real calendar-date validation (`YYYY-MM-DD`, leap-year accurate) plus runtime expiration enforcement — expired waivers never suppress failures and are surfaced in `meta check`, `meta doctor`, and the Workbench.
+- **Check flags & NDJSON piping:** Added `meta check --strict`, `--only-new` (baseline diff via `git archive`), `--static-only`, and `--format ndjson`.
+
+### Agentic CLI, Hooks, Workbench, Exporters & MCP
+- **Real-time `PostToolUse` hook:** `meta hook claude-post-tool-use` runs fast `--only-new --static-only` checks after every file edit, blocking only on newly introduced violations and notifying on resolution. `meta hook install claude-code` and `meta init --claude` now wire all 4 hooks (`SessionStart`, `PreToolUse`, `PostToolUse`, `Stop`) anchored on `$CLAUDE_PROJECT_DIR`.
+- **Staged-index `git-pre-commit` hook:** Checks out the exact staged Git index into an isolated temp snapshot (with EOL filters disabled) so unstaged worktree edits cannot mask staged violations; refuses to modify external `core.hooksPath`; adds `meta hook status` and `--root` support.
+- **Deep semantic `meta diff`:** Diffs individual requirement checks & `advisory` downgrades, component `owns`/`packages`/`internal`/`lock symbol`/`lock label`/`verified_by`, ADR `rejected` alternatives & `governs`, individual waivers & expiry extensions, and formal `machine`/`decision`/`law` proofs; adds `<!-- meta-pr-review -->` HTML-escaped PR comments.
+- **`meta scan --anchors` & composable piping:** Paste-ready `lock symbol` / `lock label` / `verified_by` recipes; real symbol/label slices in `meta inspect --snippets`; `meta map --mermaid --with-check` live violation overlay; batch stdin (`- --stdin-format lines|json`) on `contract`, `inspect`, and `history`; `meta watch --static-only` with nanosecond + Git HEAD stamps.
+- **Workbench upgrades (`meta serve`):** Shared `Workspace` snapshot building, HTTP socket timeouts, interactive **Boundary Matrix** (`uses` / `forbids` / live violations), live **Contract Diff** tab, **Waiver Audit** & **Symbol Coverage Meter**, and 5s live auto-refresh toggle.
+- **Exporters, MCP & LSP:** `--emit markdown` & `--emit agent-prompt` now include components, ADRs, rejected alternatives, and waivers; `--emit github-actions` uses fast prebuilt installation + `--strict` + `meta diff`; `meta mcp` expands to 15 tools (`meta_reconcile`, `meta_scan`, `meta_diff`, `meta_history` + fixed `meta_inspect --root`); `meta lsp` adds hover for `adr`, `component`, `waive`, and `law`; `meta index show <files> --json` now honors `--json`.
+- **Packaging & security:** `install.sh` verifies `.sha256` digests, `action.yml` uses the pinned action checkout's `install.sh`, and added `SECURITY.md` + GitHub issue/PR templates.
+
 ## [0.1.3] - 2026-12-12
 
 The Cognition Index and an MCP server, after a study of [AOCI-CODE](https://github.com/aoci-spec/aoci-code): agents now keep a persistent, Git-versioned, one-line-per-file description of the codebase that the gate keeps true.
@@ -107,6 +128,7 @@ Initial release.
 - Claude Code integration: `meta hook claude-guard` (PreToolUse) and `meta hook claude-stop` (Stop).
 - A reusable GitHub Action and an install script for prebuilt binaries.
 
+[0.1.3]: https://github.com/karamage/meta-lang/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/karamage/meta-lang/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/karamage/meta-lang/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/karamage/meta-lang/releases/tag/v0.1.0

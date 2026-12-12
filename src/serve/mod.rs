@@ -79,13 +79,20 @@ pub struct CognitionRow {
 }
 
 pub fn cognition_snapshot(gate: &Gate, root: &Path) -> Option<CognitionSnapshot> {
+    let ws = engine::workspace::Workspace::scan(root, "HEAD");
+    cognition_snapshot_ws(gate, &ws)
+}
+
+fn cognition_snapshot_ws(
+    gate: &Gate,
+    ws: &engine::workspace::Workspace,
+) -> Option<CognitionSnapshot> {
     use crate::intel::index;
     let scope = index::resolve_scope(Some(gate), None);
-    if scope.implicit && !root.join(&scope.index).exists() {
+    if scope.implicit && !ws.root.join(&scope.index).exists() {
         return None;
     }
-    let ws = engine::workspace::Workspace::scan(root, "HEAD");
-    let (stats, audit, idx) = index::stats(&ws, &scope);
+    let (stats, audit, idx) = index::stats(ws, &scope);
     let stale: std::collections::BTreeSet<&str> =
         audit.stale.iter().map(|s| s.path.as_str()).collect();
     let invalid: std::collections::BTreeMap<&str, &Vec<String>> = audit
@@ -137,11 +144,13 @@ pub fn build_snapshot(
     live: bool,
     run_exec: bool,
 ) -> WorkbenchSnapshot {
+    let ws = engine::workspace::Workspace::scan(&loaded.root, "HEAD");
     let git = git_info(&loaded.root);
     let map = query::build_map(gate, &loaded.spec_rel, &loaded.root);
     let check = if run_exec {
-        engine::run(
+        engine::run_with_workspace(
             gate,
+            &ws,
             &Options {
                 root: loaded.root.clone(),
                 spec_rel: loaded.spec_rel.clone(),
@@ -149,11 +158,13 @@ pub fn build_snapshot(
                 only: Vec::new(),
                 fail_fast: false,
                 allow_ruler_changes: true,
+                strict: false,
+                only_new: false,
+                skip_exec: false,
             },
         )
     } else {
-        // Fast static-only check for instantaneous Workbench loads (skips heavy `run` commands)
-        run_fast_check(gate, loaded)
+        run_fast_check_ws(gate, &ws, loaded)
     };
     let rec = reconcile::run(gate, &loaded.spec_rel, &loaded.root, 120);
     let sc = scan::run(
@@ -165,7 +176,6 @@ pub fn build_snapshot(
         },
     );
 
-    let ws = engine::workspace::Workspace::scan(&loaded.root, "HEAD");
     let files: Vec<String> = ws
         .files
         .iter()
@@ -205,59 +215,43 @@ pub fn build_snapshot(
         files,
         contracts,
         machines,
-        cognition: cognition_snapshot(gate, &loaded.root),
+        cognition: cognition_snapshot_ws(gate, &ws),
     }
 }
 
 /// Export a single-file, zero-dependency offline Workbench HTML containing
 /// the full compiled snapshot (for GitHub Pages demos or CI artifacts).
+/// Redacts local host paths so static bundles never leak developer directories.
 pub fn export_static_workbench(loaded: &Loaded, gate: &Gate) -> String {
-    let snap = build_snapshot(loaded, gate, false, false);
+    let mut snap = build_snapshot(loaded, gate, false, false);
+    snap.scan.root = ".".into();
     let json = serde_json::to_string(&snap).expect("snapshot serializes");
     workbench::render_html(Some(&json))
 }
 
 fn run_fast_check(gate: &Gate, loaded: &Loaded) -> engine::Report {
-    // Run the full engine on static + ruler checks by filtering out slow `run` commands
-    // via a lightweight fast path: actually if there are no `run` commands, run normally;
-    // otherwise run with `allow_ruler_changes: true` on non-exec requirements or full run if fast.
-    let has_slow_run = gate.requirements.iter().any(|r| {
-        r.checks
-            .iter()
-            .any(|c| matches!(c.kind, crate::ir::CheckKind::Run(_)))
-    });
-    if !has_slow_run {
-        return engine::run(
-            gate,
-            &Options {
-                root: loaded.root.clone(),
-                spec_rel: loaded.spec_rel.clone(),
-                base: None,
-                only: Vec::new(),
-                fail_fast: false,
-                allow_ruler_changes: true,
-            },
-        );
-    }
-    let only: Vec<String> = gate
-        .requirements
-        .iter()
-        .filter(|r| {
-            !r.checks
-                .iter()
-                .any(|c| matches!(c.kind, crate::ir::CheckKind::Run(_)))
-        })
-        .filter_map(|r| r.id.clone())
-        .collect();
-    engine::run(
+    let ws = engine::workspace::Workspace::scan(&loaded.root, "HEAD");
+    run_fast_check_ws(gate, &ws, loaded)
+}
+
+fn run_fast_check_ws(
+    gate: &Gate,
+    ws: &engine::workspace::Workspace,
+    loaded: &Loaded,
+) -> engine::Report {
+    engine::run_with_workspace(
         gate,
+        ws,
         &Options {
             root: loaded.root.clone(),
             spec_rel: loaded.spec_rel.clone(),
             base: None,
-            only,
+            only: Vec::new(),
             fail_fast: false,
             allow_ruler_changes: true,
+            strict: false,
+            only_new: false,
+            skip_exec: true,
         },
     )
 }
@@ -349,6 +343,8 @@ pub fn bind_ephemeral(cfg: ServeConfig) -> Result<(TcpListener, u16), String> {
 }
 
 pub fn handle_connection(mut stream: TcpStream, cfg: &ServeConfig) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
     if reader.read_line(&mut request_line)? == 0 {
@@ -487,6 +483,9 @@ fn dispatch_api(path: &str, params: &[(String, String)], cfg: &ServeConfig) -> (
                         only: Vec::new(),
                         fail_fast: false,
                         allow_ruler_changes: true,
+                        strict: false,
+                        only_new: false,
+                        skip_exec: false,
                     },
                 )
             } else {

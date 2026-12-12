@@ -40,7 +40,7 @@
   <tr>
     <td align="center" width="33%">
       <h3><a href="https://karamage.github.io/meta-lang/workbench.html">meta-lang 自身 ↗</a></h3>
-      <a href="gate.meta">gate.meta</a> · 15コンポーネント・2 ADR・公開シンボル99%カバー
+      <a href="gate.meta">gate.meta</a> · 15コンポーネント・4 ADR・公開シンボル99%カバー
     </td>
     <td align="center" width="33%">
       <h3><a href="https://karamage.github.io/meta-lang/workbench-redis.html">Redis Reactor ↗</a></h3>
@@ -121,7 +121,7 @@ meta mcp install claude-code         # MCP サーバーを .mcp.json に登録�
 
 書き込みは全件成功か全件失敗のどちらかで、読んだソースのハッシュとインデックスファイル自体の両方に対する compare-and-swap、一時ファイルからの rename による原子的な置き換えで行います。`meta contract <file>` はそのファイルの行と依存元を表示し、`meta map` と SessionStart フックはインデックス全体を配信します（大きい場合はカーソル付きで分割）。Workbench には絞り込み可能な **Cognition Index** ビューがあります。
 
-`meta mcp` は stdio で 11 個のツール（`meta_map`・`meta_contract`・`meta_check`・`meta_verify`・`meta_inspect`・`meta_index_overview` / `_plan` / `_update` / `_search` / `_impact` / `_status`）を公開します。すべてのツールは同じ `meta` バイナリを実行するので、`meta_check` の判定は CI や Stop フックの判定と一致します。
+`meta mcp` は stdio で 15 個のツール（`meta_map`・`meta_contract`・`meta_check`・`meta_verify`・`meta_inspect`・`meta_reconcile`・`meta_scan`・`meta_diff`・`meta_history`・`meta_index_overview` / `_plan` / `_update` / `_search` / `_impact` / `_status`）を公開します。すべてのツールは同じ `meta` バイナリを実行するので、`meta_check` の判定は CI や Stop フックの判定と一致します。
 
 Cognition Index は [AOCI-CODE](https://github.com/aoci-spec/aoci-code) のファイル単位 FRAS の考え方を、meta-lang の決定論的ゲートに合わせて取り込んだものです。AOCI はモデルが書いたマップを MCP ワークフローで管理し、データベーススキーマも索引化します。meta-lang はシンボルとパスによる裏付け検査と 1 行のゲートを加え、各行を仕様内のコンポーネント・ADR・コントラクトと結び付けます。
 
@@ -210,21 +210,22 @@ ESCROW_BUG=1 meta check examples/escrow/escrow.meta
 
 | フェーズ | コマンド | 役割 |
 |---|---|---|
-| **1. 既存コード分析** | `meta scan` | 設定ゼロでリポジトリを解析。モジュール群・循環依存・片方向境界・外部依存・Git 変更ホットスポット・**インポートなしの隠れた共変更（co-change）**を抽出。 |
+| **1. 既存コード分析** | `meta scan [--anchors]` | 設定ゼロでリポジトリを解析。モジュール群・循環依存・片方向境界・外部依存・Git 変更ホットスポット・**インポートなしの隠れた共変更（co-change）**、さらにコピペ可能な `--anchors` レシピを抽出。 |
 | **2. 初期導入** | `meta setup` | スキャン結果から `gate.meta` を生成し、6 つの Agent Skills（`meta-spec`, `meta-verify`, `meta-debug`, `meta-bind`, `meta-arch`, `meta-index`）を導入、引き継ぎプロンプトを出力。 |
-| **3. 全体把握** | `meta map [--mermaid]` | ソースを読まずにシステム全体のコンポーネント・境界・ADR・形式モデル一覧を把握。 |
-| **4. 編集前確認** | `meta contract <file>` | 編集対象ファイルの禁止インポート・ロック済みシグネチャ・`@meta-label`・関連 ADR・検証コマンドを表示。 |
-| **5. 詳細調査** | `meta inspect <id> --max-tokens 2500`<br>`meta history <id>` | トークン予算内でエンティティ詳細と省略項目一覧を取得、さらに ADR と Git 履歴を確認。 |
+| **3. 全体把握** | `meta map [--mermaid --with-check]` | ソースを読まずにシステム全体のコンポーネント・境界（違反ハイライト付き）・ADR・形式モデル一覧を把握。 |
+| **4. 編集前確認** | `meta contract <file>` | 編集対象ファイルの禁止インポート・ロック済みシグネチャ・`@meta-label`・関連 ADR・検証コマンドを表示（`--format ndjson` からのパイプ入力に対応）。 |
+| **5. 詳細調査** | `meta inspect <id> --snippets`<br>`meta history <id>` | トークン予算内でエンティティ詳細・ロック済みシンボル抜粋・省略項目一覧を取得、さらに ADR と Git 履歴を確認。 |
 | **6. 実態突合** | `meta reconcile` | 宣言した `component` と実際のインポート・Git 共変更を突合し、カバレッジ・逸脱・凝集度・不安定度を報告。 |
 | **6½. 理解の更新** | `meta index plan` → `meta index set` | 変更したファイルの Cognition Index の行を書き直す。`must be indexed` でゲートの一部になる。 |
-| **7. ゲート実行** | `meta check --format agent`<br>`meta watch [--ndjson]` | 決定論的ゲート検証（またはファイル変更監視によるライブ検証）。 |
-| **8. レビュー＆可視化** | `meta diff --base origin/main --pr-comment`<br>`meta serve` | 破壊的変更を分類する仕様差分＆PR コメント出力と、ローカル Workbench UI の起動。 |
+| **7. ゲート実行** | `meta check --format agent [--only-new --strict]`<br>`meta watch [--static-only --ndjson]` | 決定論的ゲート検証（期限切れ waiver 強制・`verified_by` 改ざん検知・`--only-new` 差分フィルタ）またはライブ監視。 |
+| **8. レビュー＆可視化** | `meta diff --base origin/main --pr-comment`<br>`meta serve` | 破壊的変更を分類する仕様差分＆PR コメント出力と、Boundary Matrix・ライブ Diff を備えたローカル Workbench UI の起動。 |
 
 ```sh
-meta hook install claude-code     # SessionStart (`meta map` 注入) / PreToolUse (改ざん防止) / Stop (ゲート強制)
-meta hook install git-pre-commit  # Git pre-commit フックを安全に導入
-meta mcp install claude-code      # MCP サーバーを登録（.mcp.json。cursor / vscode / codex も可）
-meta doctor                       # Git・仕様・meta.lock・フック・Skills・インデックス・MCP・PATH の健全性診断
+meta hook install claude-code     # SessionStart / PreToolUse (改ざん防止) / PostToolUse (`--only-new`) / Stop (ゲート強制)
+meta hook install git-pre-commit  # ステージ済みスナップショットで検証する Git pre-commit フックを導入
+meta hook status                  # Claude Code / Git フックの導入状態を確認
+meta mcp install claude-code      # 15 ツールの MCP サーバーを登録（.mcp.json。cursor / vscode / codex / all）
+meta doctor                       # Git・仕様・meta.lock・waiver 期限・フック・Skills・インデックス・MCP・PATH の健全性診断
 meta doc                          # オフライン内蔵リファレンス
 ```
 

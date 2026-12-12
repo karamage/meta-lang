@@ -23,12 +23,16 @@ Every change must pass `meta check`. That runs `cargo fmt --check`, `cargo clipp
 | `src/verify/` | `meta verify`: laws, decision-table proofs, state-machine model checking, test-vector and trace synthesis |
 | `src/compile/` | Name resolution, validation, tier policies, lowering to the IR |
 | `src/ir.rs`, `src/lock.rs` | The compiled gate plan; `meta.lock` |
-| `src/engine/` | Execution: file index, git, processes, imports and architecture, JSON rules, property testing, conformance and shrinking |
-| `src/report/` | `human`, `agent`, `json`, `github` and `sarif` output |
-| `src/emit/` | `meta compile --emit` (plan, json, markdown, TLA+, SMT-LIB, agent-prompt, github-actions) |
-| `src/fmt.rs`, `src/lsp.rs` | `meta fmt` and `meta lsp` |
-| `src/hook.rs`, `src/init.rs` | Agent hooks and project scaffolding |
-| `tests/cli.rs`, `tests/formal.rs` | End-to-end tests against real git repositories |
+| `src/engine/` | Execution: file index, git, processes, imports/symbols/architecture, Cognition Index, JSON rules, property testing, conformance and shrinking |
+| `src/report/` | `human`, `agent`, `json`, `github`, `sarif`, and `ndjson` output |
+| `src/emit/` | `meta compile --emit` (plan, json, markdown, TLA+, SMT-LIB, DOT, HTML explorer, offline Workbench, scaffolds, agent-prompt, github-actions) |
+| `src/intel/` | `scan` (with `--anchors`), `reconcile`, `map`, `contract`, `inspect`, `history`, `diff`, and Cognition Index planning |
+| `src/serve/` | Zero-dependency local HTTP Workbench server (`meta serve`) and embedded SPA |
+| `src/fmt/`, `src/lsp.rs`, `src/mcp.rs` | `meta fmt`, built-in LSP (`meta lsp`), and 15-tool MCP server (`meta mcp`) |
+| `src/hook.rs`, `src/init.rs`, `src/ops.rs` | Agent hooks (`SessionStart`, `PreToolUse`, `PostToolUse`, `Stop`), staged-index Git pre-commit, `setup`, `watch`, `doctor` |
+| `tests/{cli,formal,arch_intel,cognition}.rs` | End-to-end tests against real git repositories |
+
+Every Rust source file under `src/` also has a hash-bound line in [`meta.index`](meta.index). After editing a file, refresh it with `meta index plan` and `meta index set`.
 
 Layers only depend downwards, in the order listed under `layers` in [`gate.meta`](gate.meta), and the module graph has no cycles. The gate enforces both.
 

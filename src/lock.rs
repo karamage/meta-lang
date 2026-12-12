@@ -34,8 +34,12 @@ pub fn label_key(tag: &str) -> String {
     format!("label:{tag}")
 }
 
+pub fn verifier_key(path: &str) -> String {
+    format!("verifier:{path}")
+}
+
 pub fn is_anchor_key(key: &str) -> bool {
-    key.starts_with("sym:") || key.starts_with("label:")
+    key.starts_with("sym:") || key.starts_with("label:") || key.starts_with("verifier:")
 }
 
 /// Human-readable reviewable delta between an existing lockfile and a new one.
@@ -138,6 +142,12 @@ impl Drift {
                     &p[6..]
                 )
             }
+            Drift::Changed(p) if p.starts_with("verifier:") => {
+                format!(
+                    "bound verifier `{}` was modified since it was locked",
+                    &p[9..]
+                )
+            }
             Drift::Changed(p) => format!("{p} changed since it was locked"),
             Drift::Missing(p) if p.starts_with("sym:") => {
                 format!(
@@ -151,6 +161,12 @@ impl Drift {
                     &p[6..]
                 )
             }
+            Drift::Missing(p) if p.starts_with("verifier:") => {
+                format!(
+                    "bound verifier `{}` is missing or no longer declared",
+                    &p[9..]
+                )
+            }
             Drift::Missing(p) => {
                 format!("{p} is pinned in meta.lock but is missing or no longer protected")
             }
@@ -161,6 +177,12 @@ impl Drift {
                 format!(
                     "locked `@meta-label {}` is not yet pinned in meta.lock",
                     &p[6..]
+                )
+            }
+            Drift::Unpinned(p) if p.starts_with("verifier:") => {
+                format!(
+                    "bound verifier `{}` is not yet pinned in meta.lock",
+                    &p[9..]
                 )
             }
             Drift::Unpinned(p) => {

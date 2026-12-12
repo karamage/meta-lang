@@ -255,12 +255,27 @@ pub fn install_claude_hooks(settings_path: &Path, spec_rel: &str) -> Result<bool
     let spec_arg = format!("\"$CLAUDE_PROJECT_DIR/{spec_rel}\"");
     let wanted = [
         (
+            "SessionStart",
+            json!({
+                "hooks": [{ "type": "command", "command": format!("meta hook claude-session-start --spec {spec_arg}") }]
+            }),
+            "meta hook claude-session-start",
+        ),
+        (
             "PreToolUse",
             json!({
                 "matcher": "Edit|MultiEdit|Write|NotebookEdit|Bash",
                 "hooks": [{ "type": "command", "command": format!("meta hook claude-guard --spec {spec_arg}") }]
             }),
             "meta hook claude-guard",
+        ),
+        (
+            "PostToolUse",
+            json!({
+                "matcher": "Edit|MultiEdit|Write",
+                "hooks": [{ "type": "command", "command": format!("meta hook claude-post-tool-use --spec {spec_arg}") }]
+            }),
+            "meta hook claude-post-tool-use",
         ),
         (
             "Stop",

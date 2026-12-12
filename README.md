@@ -41,7 +41,7 @@
   <tr>
     <td align="center" width="33%">
       <h3><a href="https://karamage.github.io/meta-lang/workbench.html">meta-lang (self) ↗</a></h3>
-      <a href="gate.meta">gate.meta</a> · 15 components · 2 ADRs · 99% symbol coverage
+      <a href="gate.meta">gate.meta</a> · 15 components · 4 ADRs · 99% symbol coverage
     </td>
     <td align="center" width="33%">
       <h3><a href="https://karamage.github.io/meta-lang/workbench-redis.html">Redis Reactor ↗</a></h3>
@@ -134,7 +134,7 @@ Writes are all-or-nothing, compare-and-swap on the source hash you read and on t
 meta mcp install claude-code   # or cursor, vscode, codex, all — writes `meta` on PATH, so the config is safe to commit
 ```
 
-`meta mcp` exposes 11 tools over stdio: `meta_map`, `meta_contract`, `meta_check`, `meta_verify`, `meta_inspect`, and `meta_index_overview` / `_plan` / `_update` / `_search` / `_impact` / `_status`. Every tool runs the same `meta` binary, so an agent calling `meta_check` gets exactly the verdict CI and the Stop hook get.
+`meta mcp` exposes 15 tools over stdio: `meta_map`, `meta_contract`, `meta_check` (`strict`/`only_new`/`static_only`), `meta_verify`, `meta_inspect` (`snippets`), `meta_reconcile`, `meta_scan` (`anchors`), `meta_diff`, `meta_history`, and `meta_index_overview` / `_plan` / `_update` / `_search` / `_impact` / `_status`. Every tool runs the same `meta` binary, so an agent calling `meta_check` gets exactly the verdict CI and the Stop hook get.
 
 The Cognition Index adapts the per-file FRAS idea of [AOCI-CODE](https://github.com/aoci-spec/aoci-code) to meta-lang's deterministic gate: AOCI governs a model-written map through MCP workflows (and also indexes database schemas); meta-lang adds symbol and path grounding, a one-line gate, and ties each line to the components, ADRs, and contracts already in your spec.
 
@@ -149,10 +149,10 @@ Most tools solve only one half of the problem:
 **`meta-lang` unifies both in a single, zero-runtime Rust binary:**
 
 - **Formal proofs in milliseconds (`meta verify`):** Decision tables proved complete & conflict-free; concurrent state machines checked for races, deadlocks, crash recovery (`ephemeral`), full LTL + CTL `possibly`, `N!` symmetry reduction, and exact Markov chain probability & tail-latency SLAs (`p50`/`p95`/`p99`).
-- **Source-bound architecture & ADRs (`component`, `adr`, `layers`, `waive`):** Bind components to files and external packages across Rust, TypeScript/JS, Python, Go, C/C++, Java, and Kotlin. When a boundary breaks, `meta check` names the governing **`adr`**, its **`rationale`**, a live peer precedent, and explicitly warns the agent: *"Do not re-propose already-rejected alternatives."*
-- **Per-file contracts & reflexion reconciliation (`meta contract`, `meta reconcile`, `meta scan`):** Before editing any file, an agent runs `meta contract <file>` to get its exact boundaries, locked signatures, `@meta-label` sections, governing ADRs, and verify command. `meta scan` and `meta reconcile` expose hidden temporal coupling (Git co-change without imports), dependency cycles, and cohesion/instability metrics.
-- **Tamper-proof ruler & signature locks (`meta.lock`):** Pin `gate.meta`, acceptance tests, formatter-invariant API signatures (`lock symbol`), and critical code blocks (`// @meta-label <tag>`) with SHA-256.
-- **Zero-dependency live Workbench (`meta serve`):** Inspect the interactive architecture atlas, step through verified state machines, filter live gate checks, read per-file edit contracts, and browse ADRs — built right into the Rust binary with zero Node/npm build required.
+- **Source-bound architecture & ADRs (`component`, `internal`, `adr`, `layers`, `waive`):** Bind components to files and external packages across Rust (including grouped `use crate::{a, b}` & `#[cfg(test)]` exclusion), TypeScript/JS, Python, Go, C/C++, Java, and Kotlin. Enforce `internal` parent-subtree visibility, calendar-enforced `waive ... expires`, and `verified_by` test integrity in `meta.lock`. When a boundary breaks, `meta check` names the governing **`adr`**, its **`rationale`**, a live peer precedent, and explicitly warns the agent: *"Do not re-propose already-rejected alternatives."*
+- **Per-file contracts, anchor recipes & reflexion reconciliation (`meta contract`, `meta reconcile`, `meta scan --anchors`):** Before editing any file, an agent runs `meta contract <file>` (or pipes `meta check --format ndjson | meta contract - --stdin-format json`) to get its exact boundaries, locked signatures, `@meta-label` sections, governing ADRs, and verify command. `meta scan --anchors` prints paste-ready `lock symbol` / `lock label` / `verified_by` snippets; `meta scan` and `meta reconcile` expose hidden temporal coupling (Git co-change without imports), dependency cycles, and cohesion/instability metrics.
+- **Tamper-proof ruler, bound verifiers & signature locks (`meta.lock`):** Pin `gate.meta`, acceptance tests, component `verified_by` verifiers, formatter-invariant API signatures (`lock symbol`), and critical code blocks (`// @meta-label <tag>`) with SHA-256.
+- **Zero-dependency live Workbench (`meta serve`):** Inspect the interactive architecture atlas + **Boundary Matrix**, step through verified state machines, filter live gate checks & waiver audits, inspect live Git **Contract Diffs**, read per-file edit contracts, and browse ADRs — built right into the Rust binary with zero Node/npm build required.
 
 ---
 
@@ -289,23 +289,24 @@ Coding agents work best when orientation is fast, boundaries are machine-checked
 
 | Phase | Command | What it does |
 |---|---|---|
-| **1. Discover (brownfield)** | `meta scan` | Zero-config repo scan: manifests, module groups, Tarjan cycles, one-way edges, external deps, Git churn hotspots (`commits × LOC`), and **hidden temporal coupling** (co-change without imports). |
+| **1. Discover (brownfield)** | `meta scan [--anchors]` | Zero-config repo scan: manifests, module groups, Tarjan cycles, one-way edges, external deps, Git churn hotspots (`commits × LOC`), **hidden temporal coupling** (co-change without imports), and paste-ready `--anchors` recipes. |
 | **2. Onboard** | `meta setup` | Scans the repo, generates a component-aware `gate.meta`, installs 6 Agent Skills (`meta-spec`, `meta-verify`, `meta-debug`, `meta-bind`, `meta-arch`, `meta-index`), and prints a ready-to-paste reflexion-loop prompt. |
-| **3. Orient** | `meta map [--mermaid]`<br>`meta index show` | Zero-source-read system map of components, boundaries, layers, ADRs, verified formal models, and protected ruler files, plus the whole Cognition Index. |
-| **4. Before editing** | `meta contract <file>` | Per-file edit contract: owning component & layer, forbidden imports, governing ADRs + `rejected_alternatives`, locked symbols/`@meta-label` states, and verify command. |
-| **5. Deep dive** | `meta inspect <id> --max-tokens 2500`<br>`meta history <id>` | Token-budgeted entity neighborhood inspector (with deterministic shedding & omitted ledger) and ADR + Git provenance history. |
+| **3. Orient** | `meta map [--mermaid --with-check]`<br>`meta index show` | Zero-source-read system map of components, boundaries (with live violation overlays), layers, ADRs, verified formal models, and protected ruler files, plus the whole Cognition Index. |
+| **4. Before editing** | `meta contract <file>` | Per-file edit contract (supports `- --stdin-format json` piping from `--format ndjson`): owning component & layer, forbidden imports, governing ADRs + `rejected_alternatives`, locked symbols/`@meta-label` states, and verify command. |
+| **5. Deep dive** | `meta inspect <id> --snippets`<br>`meta history <id>` | Token-budgeted entity neighborhood inspector (with bounded symbol/label source snippets & omitted ledger) and ADR + Git provenance history. |
 | **6. Reconcile** | `meta reconcile` | Compares declared `component`s against live source imports & Git co-change: file & public symbol coverage, agreements, divergences, absences, cohesion, and Robert Martin instability. |
 | **6½. Remember** | `meta index plan` → `meta index set` | Refresh the Cognition Index lines of the files you changed; `must be indexed` makes it part of the gate. |
-| **7. Verify & Gate** | `meta check --format agent`<br>`meta watch [--ndjson]` | Deterministic verification & execution gate (with ADR rationales, rejected alternatives, and tamper-proof `meta.lock`) or live continuous watcher. |
-| **8. Review & Explore** | `meta diff --base origin/main --pr-comment`<br>`meta serve` | Semantic contract diff with breaking-change classification + collapsible GitHub PR comments, and the zero-dependency live local Workbench UI. |
+| **7. Verify & Gate** | `meta check --format agent [--only-new --strict]`<br>`meta watch [--static-only --ndjson]` | Deterministic verification & execution gate (with ADR rationales, rejected alternatives, enforced waiver expiry, and tamper-proof `meta.lock`) or live continuous watcher. |
+| **8. Review & Explore** | `meta diff --base origin/main --pr-comment`<br>`meta serve` | Deep semantic contract diff (components, ADRs, checks, waivers, formal models, `meta.lock`) with breaking-change classification + collapsible GitHub PR comments, and the zero-dependency live local Workbench UI. |
 
 ### Hooks & CI
 
 ```sh
-meta hook install claude-code     # SessionStart (injects `meta map`), PreToolUse (ruler guard), Stop (quality gate)
-meta hook install git-pre-commit  # Managed repo-local Git pre-commit gate
-meta mcp install claude-code      # Register the MCP server (.mcp.json; also cursor, vscode, codex)
-meta doctor                       # Read-only check of Git, spec, meta.lock, hooks, skills, index, MCP & PATH
+meta hook install claude-code     # SessionStart (injects `meta map`), PreToolUse (ruler guard), PostToolUse (`--only-new`), Stop (quality gate)
+meta hook install git-pre-commit  # Staged-index snapshot Git pre-commit gate (unstaged edits cannot mask staged violations)
+meta hook status                  # Inspect installed Claude Code & Git hooks
+meta mcp install claude-code      # Register the 15-tool MCP server (.mcp.json; also cursor, vscode, codex, all)
+meta doctor                       # Read-only check of Git, spec, meta.lock, waivers, hooks, skills, index, MCP & PATH
 meta doc                          # Built-in offline reference guides for humans and agents
 ```
 
@@ -315,9 +316,10 @@ In CI, compare against the target branch so even committed ruler tampering is ca
 - uses: actions/checkout@v4
   with:
     fetch-depth: 0
-- uses: karamage/meta-lang@v0.1.2
+- uses: karamage/meta-lang@v0.1.3
   with:
     spec: gate.meta
+    args: --strict
 ```
 
 And post a structured contract diff on pull requests with `meta diff --base origin/main --pr-comment --fail-on-breaking`.

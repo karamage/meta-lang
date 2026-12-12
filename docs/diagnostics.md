@@ -202,13 +202,13 @@ These come from `meta verify`, which `meta check` and `meta compile` also run be
 
 | Code | Meaning |
 |---|---|
-| E0045 | Unexpected token inside an `adr` block |
 | E0046 | Expected `symbol` or `label` after `lock` |
-| E0047 | Unexpected token inside a `component` block |
+| E0047 | Unexpected token or unknown visibility inside a `component` block |
 | E0048 | Unexpected token inside a `waive` block |
 | E0049 | `waive` block is missing a required `reason "..."` |
+| E0050 | Unexpected token inside an `adr` block |
 | E0601 | Duplicate `adr` id in the same spec |
-| E0602 | Duplicate `component` id or unknown `adr` status (expected `active` or `challenged`) |
+| E0602 | Duplicate `component` id in the same spec |
 | E0603 | Unknown `adr` id referenced in a `per` clause |
 | E0604 | Unknown `component` id referenced in `parent`, `uses`, or `forbids` |
 | W0605 | An `adr` `governs` clause names an unknown component or requirement id |
@@ -216,4 +216,6 @@ These come from `meta verify`, which `meta check` and `meta compile` also run be
 | E0607 | A `component` lists the same target in both `uses` and `forbids` |
 | E0608 | Cycle detected in `component` `parent` hierarchy |
 | W0609 | An `adr` has status `challenged` and should be reviewed |
-| E0610 | Invalid `waive` expiration date (expected `YYYY-MM-DD`) |
+| E0610 | Invalid `waive` expiration date (expected calendar-valid `YYYY-MM-DD`) |
+| E0611 | Unknown `adr` status (expected `active` or `challenged`) |
+| W0612 | Component is marked `internal` without declaring a `parent` |

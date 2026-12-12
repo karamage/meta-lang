@@ -1,0 +1,16 @@
+name: Feature request
+description: Propose a new language construct, check, exporter, or agent integration
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What architectural, verification, or agent-harness problem are you solving?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: Example `.meta` syntax or CLI behavior, if you have one in mind.

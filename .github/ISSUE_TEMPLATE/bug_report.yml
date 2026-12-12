@@ -1,0 +1,26 @@
+name: Bug report
+description: Report a compiler, model-checker, static-analysis, hook, MCP, or Workbench bug
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Paste the `.meta` snippet, command, and output.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: meta-lang version & OS
+      placeholder: "meta 0.1.3 (macOS arm64)"
+    validations:
+      required: true

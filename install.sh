@@ -6,7 +6,7 @@ set -eu
 
 REPO="karamage/meta-lang"
 VERSION="latest"
-TO="${HOME}/.local/bin"
+TO="${INSTALL_DIR:-${HOME}/.local/bin}"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -31,15 +31,31 @@ case "$os-$arch" in
 esac
 
 if [ "$VERSION" = "latest" ]; then
-  url="https://github.com/$REPO/releases/latest/download/meta-$target.tar.gz"
+  base_url="https://github.com/$REPO/releases/latest/download"
 else
-  url="https://github.com/$REPO/releases/download/$VERSION/meta-$target.tar.gz"
+  base_url="https://github.com/$REPO/releases/download/$VERSION"
 fi
+url="$base_url/meta-$target.tar.gz"
+sha_url="$url.sha256"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 echo "downloading $url"
 curl -fsSL "$url" -o "$tmp/meta.tar.gz"
+if curl -fsSL "$sha_url" -o "$tmp/meta.tar.gz.sha256" 2>/dev/null; then
+  expected=$(awk '{print $1}' "$tmp/meta.tar.gz.sha256")
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual=$(sha256sum "$tmp/meta.tar.gz" | awk '{print $1}')
+  elif command -v shasum >/dev/null 2>&1; then
+    actual=$(shasum -a 256 "$tmp/meta.tar.gz" | awk '{print $1}')
+  else
+    actual=""
+  fi
+  if [ -n "$actual" ] && [ "$actual" != "$expected" ]; then
+    echo "error: sha256 checksum mismatch for $url (expected $expected, got $actual)" >&2
+    exit 1
+  fi
+fi
 tar -xzf "$tmp/meta.tar.gz" -C "$tmp"
 mkdir -p "$TO"
 cp "$tmp/meta" "$TO/meta"

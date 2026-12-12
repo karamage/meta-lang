@@ -268,6 +268,46 @@ fn markdown(gate: &Gate, spec_rel: &str) -> String {
     }
 
     // Verified State Machines + Mermaid Diagrams!
+    if !gate.adrs.is_empty() || !gate.components.is_empty() {
+        out.push_str("## Architecture & Governing Decisions\n\n");
+        out.push_str("Run `meta contract <file>` before editing any file to inspect its boundaries and locked anchors.\n\n");
+        for c in &gate.components {
+            if !c.forbids.is_empty() || c.internal {
+                let forbids = c
+                    .forbids
+                    .iter()
+                    .map(|f| f.target.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let vis = if c.internal { " [internal]" } else { "" };
+                out.push_str(&format!(
+                    "- Component `{}`{vis} (owns `{}`): forbids {}\n",
+                    c.id,
+                    c.owns.include.join(", "),
+                    if forbids.is_empty() {
+                        "external callers"
+                    } else {
+                        &forbids
+                    }
+                ));
+            }
+        }
+        for a in &gate.adrs {
+            out.push_str(&format!(
+                "- ADR `{}`: {}\n",
+                a.id,
+                a.statement.as_deref().unwrap_or(&a.title)
+            ));
+            for rej in &a.rejected {
+                out.push_str(&format!(
+                    "  - Do NOT re-propose `{}`: {}\n",
+                    rej.slug, rej.reason
+                ));
+            }
+        }
+        out.push('\n');
+    }
+
     if !gate.proof.machines.is_empty() {
         out.push_str("## Verified State Machines\n\n");
         for m in &gate.proof.machines {
@@ -389,6 +429,112 @@ fn markdown(gate: &Gate, spec_rel: &str) -> String {
         }
     }
 
+    if !gate.components.is_empty() {
+        out.push_str("## Architecture Components\n\n");
+        out.push_str("| Component | Owns / Packages | Uses | Forbids | Locks & Verifiers |\n|---|---|---|---|---|\n");
+        for c in &gate.components {
+            let scope = if c.external {
+                format!("*(external)* `{}`", c.packages.join("`, `"))
+            } else {
+                format!(
+                    "{}`{}`",
+                    if c.internal { "*(internal)* " } else { "" },
+                    c.owns.include.join("`, `")
+                )
+            };
+            let uses = if c.uses.is_empty() {
+                "—".into()
+            } else {
+                c.uses.join(", ")
+            };
+            let forbids = if c.forbids.is_empty() {
+                "—".into()
+            } else {
+                c.forbids
+                    .iter()
+                    .map(|f| {
+                        if f.per.is_empty() {
+                            f.target.clone()
+                        } else {
+                            format!("{} (per {})", f.target, f.per.join(", "))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let mut anchors = Vec::new();
+            for s in &c.lock_symbols {
+                anchors.push(format!("sym:`{}`", s.symbol));
+            }
+            for l in &c.lock_labels {
+                anchors.push(format!("label:`{l}`"));
+            }
+            for v in &c.verified_by {
+                anchors.push(format!("verifier:`{v}`"));
+            }
+            let anchors = if anchors.is_empty() {
+                "—".into()
+            } else {
+                anchors.join(", ")
+            };
+            out.push_str(&format!(
+                "| `{}` | {} | {} | {} | {} |\n",
+                md_escape(&c.id),
+                md_escape(&scope),
+                md_escape(&uses),
+                md_escape(&forbids),
+                md_escape(&anchors)
+            ));
+        }
+        out.push('\n');
+    }
+
+    if !gate.adrs.is_empty() {
+        out.push_str("## Architectural Decisions (ADRs)\n\n");
+        for a in &gate.adrs {
+            out.push_str(&format!(
+                "### `{}` — {} (`{}`)\n\n",
+                a.id,
+                md_escape(&a.title),
+                a.status
+            ));
+            if let Some(st) = &a.statement {
+                out.push_str(&format!("- **Statement:** {}\n", md_escape(st)));
+            }
+            if let Some(rat) = &a.rationale {
+                out.push_str(&format!("- **Rationale:** {}\n", md_escape(rat)));
+            }
+            if !a.governs.is_empty() {
+                out.push_str(&format!("- **Governs:** `{}`\n", a.governs.join("`, `")));
+            }
+            for rej in &a.rejected {
+                out.push_str(&format!(
+                    "- **Rejected `{}`:** {}\n",
+                    md_escape(&rej.slug),
+                    md_escape(&rej.reason)
+                ));
+            }
+            out.push('\n');
+        }
+    }
+
+    if !gate.waivers.is_empty() {
+        out.push_str("## Temporary Waivers\n\n");
+        for w in &gate.waivers {
+            let exp = w
+                .expires
+                .as_deref()
+                .map(|e| format!(" (expires `{e}`)"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- **`{}`**{exp}: {}\n",
+                md_escape(&w.target),
+                md_escape(&w.reason)
+            ));
+        }
+        out.push('\n');
+    }
+
     // Requirements
     out.push_str("## Quality Gate Requirements\n\n");
     for r in gate
@@ -457,6 +603,46 @@ fn agent_prompt(gate: &Gate, spec_rel: &str) -> String {
         gate.tier.name(),
         protected_list(gate, spec_rel).join(", ")
     );
+
+    if !gate.adrs.is_empty() || !gate.components.is_empty() {
+        out.push_str("## Architecture & Governing Decisions\n\n");
+        out.push_str("Run `meta contract <file>` before editing any file to inspect its boundaries and locked anchors.\n\n");
+        for c in &gate.components {
+            if !c.forbids.is_empty() || c.internal {
+                let forbids = c
+                    .forbids
+                    .iter()
+                    .map(|f| f.target.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let vis = if c.internal { " [internal]" } else { "" };
+                out.push_str(&format!(
+                    "- Component `{}`{vis} (owns `{}`): forbids {}\n",
+                    c.id,
+                    c.owns.include.join(", "),
+                    if forbids.is_empty() {
+                        "external callers"
+                    } else {
+                        &forbids
+                    }
+                ));
+            }
+        }
+        for a in &gate.adrs {
+            out.push_str(&format!(
+                "- ADR `{}`: {}\n",
+                a.id,
+                a.statement.as_deref().unwrap_or(&a.title)
+            ));
+            for rej in &a.rejected {
+                out.push_str(&format!(
+                    "  - Do NOT re-propose `{}`: {}\n",
+                    rej.slug, rej.reason
+                ));
+            }
+        }
+        out.push('\n');
+    }
 
     if !gate.proof.machines.is_empty() {
         out.push_str("## Formal State Machines to Conform To\n\n");
@@ -564,12 +750,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0 # the gate diffs against the base branch
+          fetch-depth: 0 # required to diff against the target branch
 
-      - uses: dtolnay/rust-toolchain@stable
-
-      - name: Install meta
-        run: cargo install --locked --git {REPO_URL} meta-lang
+      - name: Install meta-lang
+        run: curl -fsSL https://raw.githubusercontent.com/karamage/meta-lang/main/install.sh | sh
+        env:
+          INSTALL_DIR: /usr/local/bin
 
       - name: Verify formal specification
         run: meta verify {spec_rel}
@@ -578,7 +764,11 @@ jobs:
         run: |
           BASE="{base_note}"
           if [ -n "${{{{ github.base_ref }}}}" ]; then BASE="origin/${{{{ github.base_ref }}}}"; fi
-          meta check {spec_rel} --format github --base "$BASE"
+          meta check {spec_rel} --format github --strict --base "$BASE"
+
+      - name: Semantic contract diff (PRs)
+        if: github.event_name == 'pull_request'
+        run: meta diff --spec {spec_rel} --base "origin/${{{{ github.base_ref }}}}" --fail-on-breaking
 "#,
         name = gate.name,
     )

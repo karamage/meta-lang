@@ -81,6 +81,163 @@ impl Default for ScanOptions {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct AnchorRecipe {
+    pub file: String,
+    pub symbols: Vec<AnchorSymbolRecipe>,
+    pub labels: Vec<AnchorLabelRecipe>,
+    pub candidate_verifiers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AnchorSymbolRecipe {
+    pub name: String,
+    pub kind: &'static str,
+    pub public: bool,
+    pub line: usize,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AnchorLabelRecipe {
+    pub tag: String,
+    pub line: usize,
+    pub snippet: String,
+}
+
+/// Generate paste-ready `.meta` anchor recipes (`lock symbol`, `lock label`,
+/// and candidate `verified_by` test files) for files matching `path_prefix`.
+pub fn build_anchor_recipes(
+    root: &Path,
+    path_prefix: Option<&str>,
+    name_match: Option<&str>,
+    include_private: bool,
+) -> Vec<AnchorRecipe> {
+    let ws = Workspace::scan(root, "HEAD");
+    let test_files: Vec<&str> = ws
+        .files
+        .iter()
+        .filter(|f| is_source_file(f) && is_non_production(f))
+        .map(String::as_str)
+        .collect();
+
+    let mut out = Vec::new();
+    for rel in &ws.files {
+        if !is_source_file(rel) || is_non_production(rel) {
+            continue;
+        }
+        if let Some(pref) = path_prefix {
+            if !rel.starts_with(pref) && !rel.contains(pref) {
+                continue;
+            }
+        }
+        let Some(text) = ws.read_text(rel) else {
+            continue;
+        };
+        let syms: Vec<AnchorSymbolRecipe> = symbols::extract_symbols(rel, &text)
+            .into_iter()
+            .filter(|s| include_private || s.public)
+            .filter(|s| {
+                name_match.is_none_or(|pat| {
+                    s.name
+                        .to_ascii_lowercase()
+                        .contains(&pat.to_ascii_lowercase())
+                })
+            })
+            .map(|s| AnchorSymbolRecipe {
+                snippet: format!("lock symbol \"{}\" in \"{rel}\"", s.name),
+                name: s.name,
+                kind: s.kind,
+                public: s.public,
+                line: s.line,
+            })
+            .collect();
+        let lbls: Vec<AnchorLabelRecipe> = symbols::extract_labels(rel, &text)
+            .into_iter()
+            .filter(|l| {
+                name_match.is_none_or(|pat| {
+                    l.tag
+                        .to_ascii_lowercase()
+                        .contains(&pat.to_ascii_lowercase())
+                })
+            })
+            .map(|l| AnchorLabelRecipe {
+                snippet: format!("lock label \"{}\"", l.tag),
+                tag: l.tag,
+                line: l.line,
+            })
+            .collect();
+
+        if syms.is_empty() && lbls.is_empty() {
+            continue;
+        }
+
+        // Find sibling or name-matching test files as candidate `verified_by` verifiers
+        let stem = rel
+            .rsplit('/')
+            .next()
+            .unwrap_or(rel)
+            .split('.')
+            .next()
+            .unwrap_or("");
+        let mut verifiers: Vec<String> = test_files
+            .iter()
+            .filter(|tf| {
+                (!stem.is_empty() && stem != "mod" && stem != "index" && tf.contains(stem))
+                    || ws
+                        .read_text(tf)
+                        .is_some_and(|t| !stem.is_empty() && t.contains(stem))
+            })
+            .take(4)
+            .map(|s| (*s).to_string())
+            .collect();
+        verifiers.sort();
+        verifiers.dedup();
+
+        out.push(AnchorRecipe {
+            file: rel.clone(),
+            symbols: syms,
+            labels: lbls,
+            candidate_verifiers: verifiers,
+        });
+    }
+    out
+}
+
+pub fn render_anchor_recipes(recipes: &[AnchorRecipe], color: bool) -> String {
+    if recipes.is_empty() {
+        return "meta scan --anchors: no matching symbols or `@meta-label` anchors found.\n".into();
+    }
+    let mut out = format!(
+        "{} ({} file(s))\n",
+        paint("meta scan --anchors", Tone::Accent, color),
+        recipes.len()
+    );
+    for r in recipes {
+        out.push_str(&format!("\n{}\n", paint(&r.file, Tone::Strong, color)));
+        for s in &r.symbols {
+            let vis = if s.public { "pub" } else { "priv" };
+            out.push_str(&format!(
+                "  {}  # {}:{} ({} {})\n",
+                s.snippet, r.file, s.line, vis, s.kind
+            ));
+        }
+        for l in &r.labels {
+            out.push_str(&format!("  {}  # {}:{}\n", l.snippet, r.file, l.line));
+        }
+        if !r.candidate_verifiers.is_empty() {
+            let quoted = r
+                .candidate_verifiers
+                .iter()
+                .map(|v| format!("\"{v}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("  verified_by {quoted}\n"));
+        }
+    }
+    out
+}
+
 pub fn run(root: &Path, opts: &ScanOptions) -> ScanReport {
     let ws = Workspace::scan(root, "HEAD");
     let units = discover_manifests(&ws);

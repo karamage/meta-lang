@@ -314,6 +314,13 @@ pub fn render_map_markdown(m: &SystemMap) -> String {
 }
 
 pub fn render_map_mermaid(m: &SystemMap) -> String {
+    render_map_mermaid_with_violations(m, &[])
+}
+
+pub fn render_map_mermaid_with_violations(
+    m: &SystemMap,
+    violations: &[(String, String)],
+) -> String {
     let mut out = String::from("flowchart LR\n");
     for c in &m.components {
         let lbl = c.title.as_deref().unwrap_or(&c.id).replace('"', "'");
@@ -323,31 +330,43 @@ pub fn render_map_mermaid(m: &SystemMap) -> String {
             out.push_str(&format!("  {}[\"{}\"]\n", sanitize(&c.id), lbl));
         }
     }
-    let mut forbid_idx = 0usize;
     let mut edge_idx = 0usize;
     let mut forbid_styles = Vec::new();
+    let mut viol_styles = Vec::new();
     for c in &m.components {
         for u in &c.uses {
             out.push_str(&format!("  {} --> {}\n", sanitize(&c.id), sanitize(u)));
             edge_idx += 1;
         }
         for (f, _) in &c.forbids {
-            out.push_str(&format!(
-                "  {} -. forbids .-> {}\n",
-                sanitize(&c.id),
-                sanitize(f)
-            ));
-            forbid_styles.push(edge_idx);
+            let violated = violations.iter().any(|(a, b)| a == &c.id && b == f);
+            if violated {
+                out.push_str(&format!(
+                    "  {} == \"VIOLATION\" ==> {}\n",
+                    sanitize(&c.id),
+                    sanitize(f)
+                ));
+                viol_styles.push(edge_idx);
+            } else {
+                out.push_str(&format!(
+                    "  {} -. forbids .-> {}\n",
+                    sanitize(&c.id),
+                    sanitize(f)
+                ));
+                forbid_styles.push(edge_idx);
+            }
             edge_idx += 1;
-            forbid_idx += 1;
         }
     }
-    if forbid_idx > 0 {
-        for idx in forbid_styles {
-            out.push_str(&format!(
-                "  linkStyle {idx} stroke:#e04f3e,stroke-width:2px,stroke-dasharray:5 5\n"
-            ));
-        }
+    for idx in forbid_styles {
+        out.push_str(&format!(
+            "  linkStyle {idx} stroke:#e04f3e,stroke-width:2px,stroke-dasharray:5 5\n"
+        ));
+    }
+    for idx in viol_styles {
+        out.push_str(&format!(
+            "  linkStyle {idx} stroke:#dc2626,stroke-width:4px\n"
+        ));
     }
     if m.components.is_empty() && !m.layers.is_empty() {
         for (li, ls) in m.layers.iter().enumerate() {
@@ -554,17 +573,55 @@ fn component_sections(
         secs.push(("anchors".into(), anchors));
     }
 
-    if snippets && !c.lock_symbols.is_empty() {
+    if snippets && (!c.lock_symbols.is_empty() || !c.lock_labels.is_empty()) {
+        let ws = crate::engine::workspace::Workspace::scan(root, "HEAD");
         let mut snip = String::from("\n## Source Snippets\n");
+        let mut any = false;
         for ls in &c.lock_symbols {
-            if let Some(f) = &ls.file {
-                if let Ok(text) = std::fs::read_to_string(root.join(f)) {
-                    let excerpt: String = text.lines().take(25).collect::<Vec<_>>().join("\n");
-                    snip.push_str(&format!("\n### `{f}`\n```\n{excerpt}\n```\n"));
+            let resolved = crate::engine::arch::resolve_symbol(&ws, &ls.symbol, ls.file.as_deref());
+            if let Some(sym) = resolved.first() {
+                if let Some(text) = ws.read_text(&sym.file) {
+                    let lines: Vec<&str> = text.lines().collect();
+                    let start = sym.line.saturating_sub(2);
+                    let end = (sym.line + 25).min(lines.len());
+                    let excerpt = lines[start..end]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, l)| format!("{:>4} | {l}", start + i + 1))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    snip.push_str(&format!(
+                        "\n### `{}` in `{}:{}`\n```\n{excerpt}\n```\n",
+                        sym.name, sym.file, sym.line
+                    ));
+                    any = true;
                 }
             }
         }
-        secs.push(("snippets".into(), snip));
+        for tag in &c.lock_labels {
+            let resolved = crate::engine::arch::resolve_label(&ws, tag);
+            if let Some(lbl) = resolved.first() {
+                if let Some(text) = ws.read_text(&lbl.file) {
+                    let lines: Vec<&str> = text.lines().collect();
+                    let start = lbl.line.saturating_sub(1);
+                    let end = lbl.end_line.min(start + 40).min(lines.len());
+                    let excerpt = lines[start..end]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, l)| format!("{:>4} | {l}", start + i + 1))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    snip.push_str(&format!(
+                        "\n### `@meta-label {tag}` in `{}:{}-{}`\n```\n{excerpt}\n```\n",
+                        lbl.file, lbl.line, lbl.end_line
+                    ));
+                    any = true;
+                }
+            }
+        }
+        if any {
+            secs.push(("snippets".into(), snip));
+        }
     }
 
     secs
