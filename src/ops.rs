@@ -619,6 +619,7 @@ pub fn run_watch(opts: &WatchOptions<'_>) -> Result<(), String> {
                         strict: false,
                         only_new: false,
                         skip_exec: opts.static_only,
+                        save_failure: None,
                     },
                 );
                 rep.requirements

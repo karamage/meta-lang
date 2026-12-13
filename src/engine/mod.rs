@@ -17,6 +17,7 @@ pub mod fs;
 pub mod git;
 pub mod imports;
 pub mod json_check;
+pub mod log_validate;
 pub mod process;
 pub mod prop;
 pub mod symbols;
@@ -207,6 +208,8 @@ pub struct Options {
     pub only_new: bool,
     /// Skip `is_exec()` checks (commands, property/conformance runners) for instant inner-loop checks.
     pub skip_exec: bool,
+    /// Optional explicit path to save a shrunk `bind json` conformance failure log.
+    pub save_failure: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -704,6 +707,7 @@ impl<'a> Ctx<'a> {
                 check.line,
                 plan,
                 &self.gate.model,
+                self.opts.save_failure.as_deref(),
             ),
             CheckKind::Run(plan) => self.run_check(plan),
             CheckKind::Cases(plan) => self.cases(plan),

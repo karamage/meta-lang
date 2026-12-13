@@ -320,14 +320,32 @@ General temporal formulas are checked via a Vardi–Wolper generalized Büchi au
 - **Ephemeral state (`ephemeral cache: Map<Node, Ver>`)**: when `verify { crashes true }` is set, a node crash resets all `ephemeral` fields to their `init` values and drops running threads while preserving durable fields.
 - **Markov chains & performance (`weight`, `cost`, `expect`)**: declaring `weight N` or `cost name = N` on actions turns the explored graph into an exact Discrete-Time Markov Chain. `meta verify` computes absorption / steady-state probabilities, expected mean costs, and exact absorption percentiles (`p50`, `p90`, `p95`, `p99`), and verifies quantitative bounds (`expect prob(status == Succeeded) >= 99%`, `expect cost(latency, p95) <= 200`, failing with `E0542`).
 
-### Simulation, guided traces, HTML explorer, and MBT scaffolds
+### Simulation, typed traces, strict replay, ITF export, and scenarios
 
 - `meta verify --depth N --max-states N --threads N --crashes true|false`: override search bounds from the CLI without editing the spec.
-- `meta sim spec.meta --runs 200 --steps 50 --seed 2026`: Monte Carlo simulation for large models, checking safety & deadlocks and reporting action coverage histograms and empirical costs.
-- `meta trace spec.meta --steps "deposit(amount: 100), dispute()" --extend 1`: replay a concrete scenario with field diffs (`Δ`) and fan out `N` steps ahead to see every enabled continuation.
+- `meta verify spec.meta --machine Worker --goal RetriedTwice --trace-out worker.trace.json`: save a shortest BFS `reachable` witness (or, without `--goal`, the first safety counterexample) as a lossless typed `meta-trace/v1` file bound to the SHA-256 digest of the spec and its recursive `include`s. Pass `--trace-format itf` for experimental ADR-015 Informal Trace Format export (`#bigint`, `#set`, `#map`, unit/option variants, and `mbt::actionTaken`/`mbt::nondetPicks`).
+- `meta sim spec.meta --runs 200 --steps 50 --seed 2026 [--observe Goal --stop-on-hit --trace-out hit.trace.json]`: Monte Carlo simulation for large models, checking the exact same initial-state and per-step safety obligations as `meta verify`, observing `reachable` goals without perturbing the PRNG stream, and reporting action coverage histograms and empirical costs.
+- `meta trace spec.meta --steps "deposit(amount: 100), dispute()" --extend 1`: replay a concrete sequence with field diffs (`Δ`) and fan out `N` steps ahead. Explicit calls (`action(k: val)`) are parsed and evaluated directly against parameter types and refinements without relying on exploration samples.
+- `meta trace spec.meta --replay worker.trace.json`: strictly re-evaluate a saved `meta-trace/v1` trace from `init`, checking spec digest, types, exact states, choice bindings, and final outcome (exits `0` only on a matched passing/goal trace, `1` on mismatch or a faithfully reproduced violation, `2` on format/digest/evaluation errors).
+- `meta trace spec.meta --emit-scenario worker.trace.json`: generate a `scenario` block draft on stdout from a saved trace (without baking violated states as passing expectations).
+- **Named `scenario` blocks** inside `machine`: declare executable regression tests directly in the spec using `call action(...)`, `reject action(...)`, and `expect <bool-expr>`. Scenarios run automatically during `meta verify` and `meta check` (failing with `E0543` on mismatch), can be run individually via `meta trace spec.meta --scenario Name`, and never alter exploration inputs or `proof exhaustive` verdicts:
+
+```meta
+scenario DisputeFreezesFunds {
+  call deposit(amount: 100)
+  expect status == Funded and held == 100
+  call dispute()
+  reject release()
+  expect status == Disputed and held == 100
+  call refund()
+  expect status == Refunded and held == 0
+}
+```
+
+- `meta check spec.meta --save-failure fail.log.json` and `meta trace spec.meta --validate-log fail.log.json`: save a shrunk `bind json` conformance failure log (`meta-conformance-log/v1`) and validate recorded `meta-machine/v1` request/response logs offline without spawning any external process.
 - `meta compile spec.meta --emit html -o explorer.html`: zero-dependency offline interactive HTML State-Space & Trace Explorer.
 - `meta compile spec.meta --emit scaffold-py|scaffold-ts|scaffold-go|scaffold-rust`: generate typed `meta-machine/v1` and `meta-decision/v1` conformance adapter scaffolds.
-- `meta init --skills`: install standard AI Coding Assistant Agent Skills (`meta-spec`, `meta-verify`, `meta-debug`, `meta-bind`) into `.claude/skills/`.
+- `meta init --skills`: install standard AI Coding Assistant Agent Skills (`meta-spec`, `meta-verify`, `meta-debug`, `meta-bind`, `meta-arch`, `meta-index`) into `.claude/skills/`.
 
 A behaviour may *stutter*: nothing obliges the system to take an action, so a property that needs progress fails until you say which actions must eventually happen. That is what fairness is for, and it is the same model as TLA+:
 

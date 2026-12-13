@@ -5,48 +5,90 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use super::*;
 
+pub(super) struct ExploreTraceCtx<'a> {
+    pub slot: &'a mut Option<Result<record::TraceRecord, String>>,
+    pub req_id: Option<&'a str>,
+    pub base_opts: &'a record::TraceOptions,
+}
+
 impl Mc<'_> {
     /// Compute the set of action names enabled in `state` (ignoring depth,
-    /// max_states and thread caps; excluding crashes).
-    pub(super) fn enabled_set(&self, state: &StateMap) -> BTreeSet<Val> {
+    /// max_states and thread caps; excluding crashes), propagating evaluation
+    /// errors and indeterminate sampled domains instead of silently dropping them.
+    pub(super) fn enabled_set_checked(&self, state: &StateMap) -> Result<BTreeSet<Val>, StepErr> {
         let mut enabled = BTreeSet::new();
         let mut guard_ctx = EvalCtx::with_vars(self.model, state.clone());
         for (ai, act) in self.mac.actions.iter().enumerate() {
             let mut is_enabled = false;
-            for args in &self.arg_tuples[ai] {
+            for args in &self.input_plans[ai].tuples {
                 if let Some(req) = &act.require {
                     for (k, v) in args {
                         guard_ctx.vars.insert(k.clone(), v.clone());
                     }
-                    let ok = matches!(eval_expr(req, &guard_ctx), Ok(Val::Bool(true)));
+                    let res = eval_expr(req, &guard_ctx);
                     for (k, _) in args {
                         guard_ctx.vars.remove(k);
                     }
-                    if !ok {
-                        continue;
+                    match res {
+                        Ok(Val::Bool(true)) => {}
+                        Ok(Val::Bool(false)) => continue,
+                        Ok(other) => {
+                            return Err(StepErr {
+                                code: "E0530",
+                                msg: format!(
+                                    "`require` expected `Bool`, got `{}`",
+                                    other.display()
+                                ),
+                                span: req.span(),
+                            });
+                        }
+                        Err(e) => {
+                            return Err(StepErr {
+                                code: "E0530",
+                                msg: e.message,
+                                span: req.span(),
+                            });
+                        }
                     }
                 }
                 if act.steps.is_empty() {
                     is_enabled = true;
                     break;
                 }
-                let Ok(locals) = self.init_locals(ai, state, args) else {
-                    continue;
-                };
+                let locals = self.init_locals(ai, state, args)?;
                 if act.is_multi_step() {
-                    if matches!(
-                        self.run_step_branches(ai, 0, state, args, &locals),
-                        Ok(v) if !v.is_empty()
-                    ) {
+                    if !self
+                        .run_step_branches(ai, 0, state, args, &locals)?
+                        .is_empty()
+                    {
                         is_enabled = true;
                         break;
                     }
-                } else {
-                    if let Ok(branches) = self.run_atomic_branches(ai, state, args, &locals) {
-                        if !branches.is_empty() {
-                            is_enabled = true;
-                            break;
-                        }
+                } else if !self
+                    .run_atomic_branches(ai, state, args, &locals)?
+                    .is_empty()
+                {
+                    is_enabled = true;
+                    break;
+                }
+            }
+            if !is_enabled && !self.input_plans[ai].complete {
+                match inputs::probe_action_enabled(self, state, ai, Mode::Interleaved)? {
+                    inputs::EnabledProbe::Enabled => is_enabled = true,
+                    inputs::EnabledProbe::Disabled => {}
+                    inputs::EnabledProbe::Unknown => {
+                        let reason = self.input_plans[ai]
+                            .truncation_reason
+                            .as_deref()
+                            .unwrap_or("action inputs were sampled");
+                        return Err(StepErr {
+                            code: "E0539",
+                            msg: format!(
+                                "cannot determine `enabled({})` because inputs are incomplete ({reason})",
+                                act.name.name
+                            ),
+                            span: act.span,
+                        });
                     }
                 }
             }
@@ -54,19 +96,22 @@ impl Mc<'_> {
                 enabled.insert(Val::Str(act.name.name.clone()));
             }
         }
-        enabled
+        Ok(enabled)
     }
 
-    pub(super) fn pred_ctx(&self, state: &StateMap) -> EvalCtx<'_> {
+    pub(super) fn pred_ctx_checked(&self, state: &StateMap) -> Result<EvalCtx<'_>, StepErr> {
         let mut vars = state.clone();
         if self.uses_enabled {
-            vars.insert(ENABLED_KEY.into(), Val::Set(self.enabled_set(state)));
+            vars.insert(
+                ENABLED_KEY.into(),
+                Val::Set(self.enabled_set_checked(state)?),
+            );
         }
-        EvalCtx::with_vars(self.model, vars)
+        Ok(EvalCtx::with_vars(self.model, vars))
     }
 
     pub(super) fn eval_pred_in(&self, expr: &Expr, state: &StateMap) -> Result<bool, String> {
-        let ctx = self.pred_ctx(state);
+        let ctx = self.pred_ctx_checked(state).map_err(|e| e.msg)?;
         match eval_expr(expr, &ctx) {
             Ok(Val::Bool(b)) => Ok(b),
             Ok(other) => Err(format!("expected `Bool`, got `{}`", other.display())),
@@ -263,7 +308,7 @@ impl Mc<'_> {
         let mut guard_ctx = EvalCtx::with_vars(self.model, state.clone());
 
         for (ai, act) in self.mac.actions.iter().enumerate() {
-            for args in &self.arg_tuples[ai] {
+            for args in &self.input_plans[ai].tuples {
                 let kind = if act.is_multi_step() && mode == Mode::Interleaved {
                     EdgeKind::Start
                 } else {
@@ -489,6 +534,7 @@ impl Mc<'_> {
         mode: Mode,
         limits: Limits,
         diags: &mut Vec<Diagnostic>,
+        mut trace_ctx: Option<ExploreTraceCtx<'_>>,
     ) -> Option<Explored> {
         let Limits {
             max_depth,
@@ -515,15 +561,31 @@ impl Mc<'_> {
         let mut visited: HashMap<StateMap, usize> = HashMap::new();
         visited.insert(init.clone(), 0);
         let mut queue = VecDeque::from([0usize]);
-        let safety = safety_props(mac);
 
         while let Some(sid) = queue.pop_front() {
             let cur = ex.states[sid].clone();
             let depth = ex.depths[sid];
             ex.max_depth_reached = ex.max_depth_reached.max(depth);
-            let is_terminal = match &mac.terminal {
-                Some(t) => eval_pred(t, &cur, self.model).unwrap_or(false),
-                None => false,
+            let is_terminal = match safety::eval_terminal(self, &cur) {
+                Ok(b) => b,
+                Err(sf) => {
+                    diags.push(safety_failure_to_diag(
+                        &sf,
+                        Some(self.trace_note(&ex, sid, None)),
+                    ));
+                    if let Some(ctx) = trace_ctx.as_mut() {
+                        *ctx.slot = Some(record::build_bfs_trace_record(
+                            self,
+                            &ex,
+                            sid,
+                            None,
+                            ctx.req_id.map(str::to_string),
+                            ctx.base_opts.clone(),
+                            record::safety_failure_to_outcome(&sf),
+                        ));
+                    }
+                    return None;
+                }
             };
             if is_terminal {
                 ex.terminal.insert(sid);
@@ -534,12 +596,31 @@ impl Mc<'_> {
                 Err((e, act, args, kind)) => {
                     let label = self.edge_label(act, &args, &[], kind);
                     diags.push(
-                        Diagnostic::error(e.code, e.msg, e.span).note(self.trace_note(
+                        Diagnostic::error(e.code, e.msg.clone(), e.span).note(self.trace_note(
                             &ex,
                             sid,
                             Some((&label, None)),
                         )),
                     );
+                    if let Some(ctx) = trace_ctx.as_mut() {
+                        let span = (e.span.start != 0 || e.span.end != 0)
+                            .then_some((e.span.start, e.span.end));
+                        let outcome = record::TraceOutcome::EvalError {
+                            code: e.code.to_string(),
+                            message: e.msg,
+                            target: Some(mac.actions[act].name.name.clone()),
+                            span,
+                        };
+                        *ctx.slot = Some(record::build_bfs_trace_record(
+                            self,
+                            &ex,
+                            sid,
+                            Some((act, &args, &Vec::new(), kind, None)),
+                            ctx.req_id.map(str::to_string),
+                            ctx.base_opts.clone(),
+                            outcome,
+                        ));
+                    }
                     return None;
                 }
             };
@@ -550,15 +631,15 @@ impl Mc<'_> {
             }
 
             let mut progress = false;
-            for Succ {
-                act,
-                args,
-                choices,
-                kind,
-                next,
-            } in succs
-            {
-                let decl = &mac.actions[act];
+            for succ in succs {
+                let Succ {
+                    act,
+                    args,
+                    choices,
+                    kind,
+                    next,
+                } = &succ;
+                let (act, kind) = (*act, *kind);
                 if !kind.is_crash() {
                     progress = true;
                 }
@@ -566,148 +647,32 @@ impl Mc<'_> {
                     ex.action_hits[act] += 1;
                 }
                 ex.transitions += 1;
-                let label = || self.edge_label(act, &args, &choices, kind);
 
-                // Field types.
-                for (fname, fty) in &self.fields {
-                    let Some(fv) = next.get(fname) else { continue };
-                    if !satisfies_type(fv, fty, self.model).unwrap_or(false) {
-                        diags.push(
-                            Diagnostic::error(
-                                "E0532",
-                                format!(
-                                    "action `{}` produced `{fname} = {}`, violating refinement type `{}`",
-                                    decl.name.name,
-                                    fv.display(),
-                                    fty.display()
-                                ),
-                                step_span(decl, kind, fname),
-                            )
-                            .label(format!("can leave `{fname}` outside `{}`", fty.display()))
-                            .note(self.trace_note(&ex, sid, Some((&label(), Some(&next))))),
-                        );
-                        return None;
+                if let Err(sf) = safety::check_step_safety(self, &cur, &succ, depth + 1) {
+                    let label = self.edge_label(act, args, choices, kind);
+                    let note = Some(self.trace_note(&ex, sid, Some((&label, Some(next)))));
+                    diags.push(safety_failure_to_diag(&sf, note));
+                    if let Some(ctx) = trace_ctx.as_mut() {
+                        *ctx.slot = Some(record::build_bfs_trace_record(
+                            self,
+                            &ex,
+                            sid,
+                            Some((act, args, choices, kind, Some(next))),
+                            ctx.req_id.map(str::to_string),
+                            ctx.base_opts.clone(),
+                            record::safety_failure_to_outcome(&sf),
+                        ));
                     }
+                    return None;
                 }
 
-                // `ensure`, for atomic actions.
-                if kind == EdgeKind::Atomic && !decl.is_multi_step() {
-                    if let Some(ens) = &decl.ensure {
-                        match eval_action_expr(ens, &cur, &args, Some(&next), self.model) {
-                            Ok(Val::Bool(false)) => {
-                                diags.push(
-                                    Diagnostic::error(
-                                        "E0533",
-                                        format!(
-                                            "action `{}` violated its `ensure` postcondition",
-                                            decl.name.name
-                                        ),
-                                        ens.span(),
-                                    )
-                                    .label("postcondition falsified")
-                                    .note(self.trace_note(
-                                        &ex,
-                                        sid,
-                                        Some((&label(), Some(&next))),
-                                    )),
-                                );
-                                return None;
-                            }
-                            Ok(_) => {}
-                            Err(msg) => {
-                                diags.push(Diagnostic::error("E0533", msg, ens.span()));
-                                return None;
-                            }
-                        }
-                    }
-                }
-
-                // Invariants and `always` properties, all evaluated in one context.
-                let next_ctx = self.pred_ctx(&next);
-                for (name, expr, what) in &safety {
-                    let verdict = match eval_expr(expr, &next_ctx) {
-                        Ok(Val::Bool(b)) => Ok(b),
-                        Ok(other) => Err(format!("expected `Bool`, got `{}`", other.display())),
-                        Err(e) => Err(e.message),
-                    };
-                    match verdict {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            let steps_taken = depth + 1;
-                            diags.push(
-                                Diagnostic::error(
-                                    "E0534",
-                                    format!(
-                                        "{what} `{name}` violated in machine `{}` after {steps_taken} step(s)",
-                                        mac.name.name
-                                    ),
-                                    expr.span(),
-                                )
-                                .label("false in the last state below")
-                                .note(self.trace_note(&ex, sid, Some((&label(), Some(&next)))))
-                                .help(match kind {
-                                    EdgeKind::Atomic => format!(
-                                        "strengthen `{}`'s `require` guard or fix its `step` transition",
-                                        decl.name.name
-                                    ),
-                                    EdgeKind::Crash(_) | EdgeKind::NodeCrash => format!(
-                                        "`{}` crashed part-way; make the steps before the crash leave a consistent state (or persist ephemeral state), or merge them into one step",
-                                        decl.name.name
-                                    ),
-                                    _ => format!(
-                                        "other actions interleave between the steps of `{}`; guard the critical steps with `await`, or merge them into one atomic step",
-                                        decl.name.name
-                                    ),
-                                }),
-                            );
-                            return None;
-                        }
-                        Err(msg) => {
-                            diags.push(Diagnostic::error("E0534", msg, expr.span()));
-                            return None;
-                        }
-                    }
-                }
-
-                // `transition` rules: skipped when no state field changed (stuttering).
-                let pre = if mac.transitions.is_empty() {
-                    StateMap::new()
-                } else {
-                    globals_of(&cur)
-                };
-                if !mac.transitions.is_empty() && pre != globals_of(&next) {
-                    for rule in &mac.transitions {
-                        let mut vars = next.clone();
-                        vars.insert("old".into(), Val::Record(pre.clone()));
-                        let ctx = EvalCtx::with_vars(self.model, vars);
-                        match eval_expr(&rule.expr, &ctx) {
-                            Ok(Val::Bool(true)) => {}
-                            Ok(_) => {
-                                diags.push(
-                                    Diagnostic::error(
-                                        "E0538",
-                                        format!(
-                                            "transition rule `{}` broken by `{}` in machine `{}`",
-                                            rule.name.name, decl.name.name, mac.name.name
-                                        ),
-                                        rule.expr.span(),
-                                    )
-                                    .label("false for the last step below")
-                                    .note(self.trace_note(
-                                        &ex,
-                                        sid,
-                                        Some((&label(), Some(&next))),
-                                    )),
-                                );
-                                return None;
-                            }
-                            Err(e) => {
-                                diags.push(Diagnostic::error("E0538", e.message, rule.expr.span()));
-                                return None;
-                            }
-                        }
-                    }
-                }
+                let Succ {
+                    act,
+                    args,
+                    choices,
+                    kind,
+                    next,
+                } = succ;
 
                 // Canonicalize successor state under nominal symmetry when active.
                 let canonical_next = if self.symmetry.is_active() && mode == Mode::Interleaved {
@@ -752,6 +717,59 @@ impl Mc<'_> {
             if progress {
                 continue;
             }
+            // Before claiming deadlock or blocked threads, probe any actions
+            // whose inputs were sampled so we never report a false deadlock.
+            if !self.all_inputs_complete() {
+                let mut found_unsampled = false;
+                let mut any_unknown = false;
+                for ai in 0..mac.actions.len() {
+                    if self.input_plans[ai].complete {
+                        continue;
+                    }
+                    match inputs::probe_action_enabled(self, &cur, ai, mode) {
+                        Ok(inputs::EnabledProbe::Enabled) => {
+                            found_unsampled = true;
+                            break;
+                        }
+                        Ok(inputs::EnabledProbe::Disabled) => {}
+                        Ok(inputs::EnabledProbe::Unknown) => {
+                            any_unknown = true;
+                        }
+                        Err(e) => {
+                            diags.push(
+                                Diagnostic::error(e.code, e.msg, e.span)
+                                    .note(self.trace_note(&ex, sid, None)),
+                            );
+                            return None;
+                        }
+                    }
+                }
+                if found_unsampled {
+                    ex.truncated = true;
+                    ex.complete[sid] = false;
+                    continue;
+                }
+                if any_unknown
+                    && (check_deadlocks && !is_terminal
+                        || !threads_of(&cur).is_empty() && check_blocked)
+                {
+                    let reasons = self.sampled_action_reasons().join("; ");
+                    diags.push(
+                        Diagnostic::error(
+                            "E0539",
+                            format!(
+                                "deadlock check in machine `{}` after {depth} step(s) is unknown: inputs were sampled ({reasons})",
+                                mac.name.name
+                            ),
+                            mac.name.span,
+                        )
+                        .label("no sampled action enabled, but unsampled inputs remain")
+                        .note(self.trace_note(&ex, sid, None))
+                        .help("narrow action parameter domains for complete enumeration, or mark terminal states with `terminal { ... }`"),
+                    );
+                    return None;
+                }
+            }
             let threads = threads_of(&cur);
             if !threads.is_empty() && check_blocked {
                 let blocked: Vec<String> = threads
@@ -789,6 +807,27 @@ impl Mc<'_> {
                 diags.push(d.help(
                     "threads that wait for each other deadlock; acquire shared resources in one global order, or release before waiting",
                 ));
+                if let Some(ctx) = trace_ctx.as_mut() {
+                    let outcome = record::TraceOutcome::Violation {
+                        code: "E0535".to_string(),
+                        message: format!(
+                            "deadlock in machine `{}` after {depth} step(s): {} running thread(s) can never continue",
+                            mac.name.name,
+                            threads.len()
+                        ),
+                        target: Some(mac.name.name.clone()),
+                        span: Some((mac.name.span.start, mac.name.span.end)),
+                    };
+                    *ctx.slot = Some(record::build_bfs_trace_record(
+                        self,
+                        &ex,
+                        sid,
+                        None,
+                        ctx.req_id.map(str::to_string),
+                        ctx.base_opts.clone(),
+                        outcome,
+                    ));
+                }
                 return None;
             }
             if check_deadlocks && !is_terminal {
@@ -805,6 +844,26 @@ impl Mc<'_> {
                     .note(self.trace_note(&ex, sid, None))
                     .help("mark legitimate end states with `terminal { ... }` or relax an action's `require` guard"),
                 );
+                if let Some(ctx) = trace_ctx.as_mut() {
+                    let outcome = record::TraceOutcome::Violation {
+                        code: "E0535".to_string(),
+                        message: format!(
+                            "deadlock in non-terminal state of machine `{}` after {depth} step(s)",
+                            mac.name.name
+                        ),
+                        target: Some(mac.name.name.clone()),
+                        span: Some((mac.name.span.start, mac.name.span.end)),
+                    };
+                    *ctx.slot = Some(record::build_bfs_trace_record(
+                        self,
+                        &ex,
+                        sid,
+                        None,
+                        ctx.req_id.map(str::to_string),
+                        ctx.base_opts.clone(),
+                        outcome,
+                    ));
+                }
                 return None;
             }
         }

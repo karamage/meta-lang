@@ -153,6 +153,21 @@ struct VerifyArgs {
     /// Override `verify { crashes true|false }` for every machine in this run.
     #[arg(long)]
     crashes: Option<bool>,
+    /// Target machine when saving a trace with `--trace-out`.
+    #[arg(long, short)]
+    machine: Option<String>,
+    /// Named `reachable` goal to extract a shortest witness trace for (`--trace-out`).
+    #[arg(long)]
+    goal: Option<String>,
+    /// Write the extracted witness or counterexample trace to FILE.
+    #[arg(long)]
+    trace_out: Option<PathBuf>,
+    /// Format for `--trace-out`: `meta` (`meta-trace/v1`, default) or `itf` (experimental ADR-015).
+    #[arg(long, default_value = "meta", value_parser = ["meta", "itf"])]
+    trace_format: String,
+    /// Allow overwriting an existing `--trace-out` file.
+    #[arg(long)]
+    force: bool,
 }
 
 #[derive(Args)]
@@ -171,6 +186,21 @@ struct SimArgs {
     /// Deterministic PRNG seed.
     #[arg(long, default_value_t = 2026)]
     seed: u64,
+    /// Observe a named `reachable` goal across runs without altering the PRNG stream.
+    #[arg(long)]
+    observe: Option<String>,
+    /// Stop on the first run that satisfies `--observe` (exit 1 if never reached).
+    #[arg(long)]
+    stop_on_hit: bool,
+    /// Save the first observed witness or violation trace to FILE.
+    #[arg(long)]
+    trace_out: Option<PathBuf>,
+    /// Format for `--trace-out`: `meta` (`meta-trace/v1`, default) or `itf` (experimental ADR-015).
+    #[arg(long, default_value = "meta", value_parser = ["meta", "itf"])]
+    trace_format: String,
+    /// Allow overwriting an existing `--trace-out` file.
+    #[arg(long)]
+    force: bool,
     /// Output format: human or json.
     #[arg(long, short, default_value = "human", value_parser = ["human", "json"])]
     format: String,
@@ -184,14 +214,26 @@ struct TraceArgs {
     #[arg(long, short)]
     machine: Option<String>,
     /// Comma- or newline-separated action labels to replay (e.g. "deposit(amount: 100), release()").
-    #[arg(long, short)]
+    #[arg(long, short, conflicts_with = "replay")]
     steps: Option<String>,
     /// Read trace steps from a file (one per line; `#` lines are comments).
-    #[arg(long, short = 'F')]
+    #[arg(long, short = 'F', conflicts_with = "replay")]
     file: Option<PathBuf>,
     /// Explore N additional steps after the trace finishes and list enabled continuations.
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, default_value_t = 0, conflicts_with = "replay")]
     extend: usize,
+    /// Strictly replay a saved `meta-trace/v1` file and verify every step, state, and outcome.
+    #[arg(long)]
+    replay: Option<PathBuf>,
+    /// Convert a saved `meta-trace/v1` file into a `scenario` block draft on stdout.
+    #[arg(long)]
+    emit_scenario: Option<PathBuf>,
+    /// Offline-validate a recorded `meta-machine/v1` JSON log against the model without running any external process.
+    #[arg(long, conflicts_with_all = ["steps", "file", "extend", "replay", "scenario"])]
+    validate_log: Option<PathBuf>,
+    /// Execute a named `scenario` declared inside the machine.
+    #[arg(long, conflicts_with_all = ["steps", "file", "extend", "replay"])]
+    scenario: Option<String>,
     /// Output format: human or json.
     #[arg(long, short, default_value = "human", value_parser = ["human", "json"])]
     format: String,
@@ -228,6 +270,9 @@ struct CheckArgs {
     /// Skip slow exec checks (`run`, `cases`, `forall`, conformance) for instant static feedback.
     #[arg(long)]
     static_only: bool,
+    /// Save the shrunk `bind json` conformance failure log (`meta-conformance-log/v1`) to FILE.
+    #[arg(long)]
+    save_failure: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -454,6 +499,23 @@ pub(crate) fn fail(msg: &str, color: bool) -> u8 {
 }
 
 fn cmd_verify(a: VerifyArgs, color_out: bool, color_err: bool) -> u8 {
+    if let Some(path) = &a.trace_out {
+        if path.exists() && !a.force {
+            return fail(
+                &format!(
+                    "refusing to overwrite existing trace file `{}` (pass `--force` to overwrite)",
+                    path.display()
+                ),
+                color_err,
+            );
+        }
+    }
+    if (a.goal.is_some() || a.machine.is_some()) && a.trace_out.is_none() {
+        return fail(
+            "`--goal` and `--machine` on `meta verify` require `--trace-out FILE`",
+            color_err,
+        );
+    }
     let loaded = match driver::load(&a.spec.spec, a.spec.root.as_deref()) {
         Ok(l) => l,
         Err(e) => return fail(&e, color_err),
@@ -464,7 +526,48 @@ fn cmd_verify(a: VerifyArgs, color_out: bool, color_err: bool) -> u8 {
         threads: a.threads,
         crashes: a.crashes,
     };
-    let compiled = loaded.compile_with_overrides(&overrides);
+    let trace_req = a
+        .trace_out
+        .as_ref()
+        .map(|_| meta_lang::verify::TraceRequest {
+            machine: a.machine.clone(),
+            goal: a.goal.clone(),
+        });
+    let res = loaded.compile_with_trace(&overrides, trace_req.as_ref());
+    let compiled = res.compiled;
+    let spec_digest = loaded.spec_digest_from_includes(&res.included_files);
+
+    // Save captured trace even when verification fails (e.g. safety counterexamples).
+    let mut trace_write_err: Option<u8> = None;
+    if let Some(out_path) = &a.trace_out {
+        match res.trace {
+            Some(meta_lang::verify::TraceCapture::Captured(rec)) => {
+                let stamped = rec.with_spec_digest(spec_digest);
+                if let Err(code) = cli_ext::write_trace_file(
+                    out_path,
+                    &stamped,
+                    &a.trace_format,
+                    a.force,
+                    color_err,
+                ) {
+                    trace_write_err = Some(code);
+                }
+            }
+            Some(meta_lang::verify::TraceCapture::Unavailable(reason)) => {
+                if !compiled.has_errors() {
+                    trace_write_err = Some(fail(&reason, color_err));
+                } else {
+                    eprintln!("{} {reason}", paint("note:", Tone::Warn, color_err));
+                }
+            }
+            None => {
+                if !compiled.has_errors() {
+                    trace_write_err = Some(fail("no trace available to write", color_err));
+                }
+            }
+        }
+    }
+
     if compiled.has_errors() {
         let text =
             report::render_diagnostics(&compiled.diagnostics, &loaded.src, a.format, color_out);
@@ -487,10 +590,27 @@ fn cmd_verify(a: VerifyArgs, color_out: bool, color_err: bool) -> u8 {
         "{}",
         report::render_verify(&gate, &loaded.spec_rel, a.format, color_out)
     );
+    if let Some(code) = trace_write_err {
+        return code;
+    }
     EXIT_PASS
 }
 
 fn cmd_sim(a: SimArgs, color_out: bool, color_err: bool) -> u8 {
+    if let Some(path) = &a.trace_out {
+        if path.exists() && !a.force {
+            return fail(
+                &format!(
+                    "refusing to overwrite existing trace file `{}` (pass `--force` to overwrite)",
+                    path.display()
+                ),
+                color_err,
+            );
+        }
+    }
+    if a.stop_on_hit && a.observe.is_none() {
+        return fail("`--stop-on-hit` requires `--observe NAME`", color_err);
+    }
     let loaded = match driver::load(&a.spec.spec, a.spec.root.as_deref()) {
         Ok(l) => l,
         Err(e) => return fail(&e, color_err),
@@ -508,30 +628,74 @@ fn cmd_sim(a: SimArgs, color_out: bool, color_err: bool) -> u8 {
     let machines: Vec<_> = model
         .machines
         .iter()
-        .map(|(_, m)| m)
-        .filter(|m| a.machine.as_deref().is_none_or(|n| m.name.name == n))
+        .filter(|(_, m)| a.machine.as_deref().is_none_or(|n| m.name.name == n))
         .collect();
     if machines.is_empty() {
         return fail("no matching `machine` found in spec", color_err);
     }
-    let opts = meta_lang::verify::machine::sim::SimOptions {
-        runs: a.runs.max(1),
-        steps: a.steps.max(1),
-        seed: a.seed,
-    };
+    if a.observe.is_some() && machines.len() > 1 {
+        return fail(
+            "`--observe` applies to one machine; pass `--machine NAME` to select it",
+            color_err,
+        );
+    }
     let mut reports = Vec::new();
     let mut failed = false;
-    for mac in machines {
+    let mut eval_errored = false;
+    let mut saved_trace: Option<meta_lang::verify::TraceRecord> = None;
+
+    for (req_id, mac) in machines {
+        let opts = meta_lang::verify::machine::sim::SimOptions {
+            runs: a.runs.max(1),
+            steps: a.steps.max(1),
+            seed: a.seed,
+            observe: a.observe.clone(),
+            stop_on_hit: a.stop_on_hit,
+            capture_trace: a.trace_out.is_some(),
+            req_id: req_id.clone(),
+        };
         match meta_lang::verify::machine::sim::simulate_machine(mac, &model, &opts) {
-            Ok(rep) => {
-                if rep.violation.is_some() {
+            Ok(mut rep) => {
+                if rep.has_eval_error() {
+                    eval_errored = true;
+                } else if rep.violation.is_some() || rep.missed_stop_on_hit() {
                     failed = true;
+                }
+                if saved_trace.is_none() {
+                    if let Some(tr) = rep.captured_trace.take() {
+                        saved_trace = Some(*tr);
+                    }
                 }
                 reports.push(rep);
             }
             Err(e) => return fail(&e, color_err),
         }
     }
+
+    if let Some(out_path) = &a.trace_out {
+        match saved_trace {
+            Some(rec) => {
+                let stamped = rec.with_spec_digest(loaded.spec_digest(&model));
+                if let Err(code) = cli_ext::write_trace_file(
+                    out_path,
+                    &stamped,
+                    &a.trace_format,
+                    a.force,
+                    color_err,
+                ) {
+                    return code;
+                }
+            }
+            None => {
+                eprintln!(
+                    "{} no observation hit or violation occurred; `{}` was not written",
+                    paint("note:", Tone::Warn, color_err),
+                    out_path.display()
+                );
+            }
+        }
+    }
+
     if a.format == "json" {
         println!(
             "{}",
@@ -540,9 +704,10 @@ fn cmd_sim(a: SimArgs, color_out: bool, color_err: bool) -> u8 {
     } else {
         for r in &reports {
             if let Some(v) = &r.violation {
+                let tag = if v.eval_error { "ERROR" } else { "FAIL" };
                 println!(
                     "{} machine `{}` failed during simulation (run {}, step {}, seed {})",
-                    paint("FAIL", Tone::Error, color_out),
+                    paint(tag, Tone::Error, color_out),
                     r.machine,
                     v.run,
                     v.step,
@@ -555,9 +720,13 @@ fn cmd_sim(a: SimArgs, color_out: bool, color_err: bool) -> u8 {
                     println!("  state {}:        {}", i + 1, st.state);
                 }
             } else {
+                let status = if r.missed_stop_on_hit() {
+                    paint("MISS", Tone::Error, color_out)
+                } else {
+                    paint("PASS", Tone::Ok, color_out)
+                };
                 println!(
-                    "{} machine `{}`: {} runs, {} steps, {} unique states, {} terminal (seed {})",
-                    paint("PASS", Tone::Ok, color_out),
+                    "{status} machine `{}`: {} runs, {} steps, {} unique states, {} terminal (seed {})",
                     r.machine,
                     r.runs,
                     r.total_steps,
@@ -565,6 +734,18 @@ fn cmd_sim(a: SimArgs, color_out: bool, color_err: bool) -> u8 {
                     r.terminals_reached,
                     r.seed
                 );
+                if let Some(obs) = &r.observation {
+                    let hit_detail = match (obs.first_hit_run, obs.first_hit_step) {
+                        (Some(run), Some(step)) => {
+                            format!(" (first hit: run {run}, step {step})")
+                        }
+                        _ => String::new(),
+                    };
+                    println!(
+                        "  observe `{}`: {}/{} runs reached{hit_detail}",
+                        obs.goal, obs.observed_runs, obs.runs_executed
+                    );
+                }
                 let hits: Vec<String> = r
                     .action_hits
                     .iter()
@@ -584,6 +765,13 @@ fn cmd_sim(a: SimArgs, color_out: bool, color_err: bool) -> u8 {
                         unhit.join(", ")
                     );
                 }
+                if r.inputs_sampled {
+                    println!(
+                        "  {} action inputs are fixed samples ({})",
+                        paint("note:", Tone::Warn, color_out),
+                        r.sampled_actions.join(", ")
+                    );
+                }
                 if !r.cost_means.is_empty() {
                     let cs: Vec<String> = r
                         .cost_means
@@ -595,7 +783,9 @@ fn cmd_sim(a: SimArgs, color_out: bool, color_err: bool) -> u8 {
             }
         }
     }
-    if failed {
+    if eval_errored {
+        EXIT_ERROR
+    } else if failed {
         EXIT_FAIL
     } else {
         EXIT_PASS
@@ -641,6 +831,9 @@ fn parse_trace_steps(raw: &str) -> Vec<String> {
 }
 
 fn cmd_trace(a: TraceArgs, color_out: bool, color_err: bool) -> u8 {
+    if let Some(draft_path) = &a.emit_scenario {
+        return cli_ext::run_emit_scenario_cli(draft_path, color_err);
+    }
     let loaded = match driver::load(&a.spec.spec, a.spec.root.as_deref()) {
         Ok(l) => l,
         Err(e) => return fail(&e, color_err),
@@ -655,6 +848,37 @@ fn cmd_trace(a: TraceArgs, color_out: bool, color_err: bool) -> u8 {
             return EXIT_ERROR;
         }
     };
+    if let Some(replay_path) = &a.replay {
+        return cli_ext::run_replay_cli(
+            &loaded,
+            &model,
+            a.machine.as_deref(),
+            replay_path,
+            &a.format,
+            color_out,
+            color_err,
+        );
+    }
+    if let Some(scenario_name) = &a.scenario {
+        return cli_ext::run_scenario_cli(
+            &model,
+            a.machine.as_deref(),
+            scenario_name,
+            &a.format,
+            color_out,
+            color_err,
+        );
+    }
+    if let Some(log_path) = &a.validate_log {
+        return cli_ext::run_validate_log_cli(
+            &model,
+            a.machine.as_deref(),
+            log_path,
+            &a.format,
+            color_out,
+            color_err,
+        );
+    }
     let mac = model
         .machines
         .iter()
@@ -725,10 +949,12 @@ fn cmd_trace(a: TraceArgs, color_out: bool, color_err: bool) -> u8 {
             }
         }
         if let Some(v) = &rep.violation {
+            let tag = if v.eval_error { "ERROR" } else { "VIOLATION" };
             println!(
-                "{} [{}] {}",
-                paint("VIOLATION", Tone::Error, color_out),
+                "{} [{}] (step {}) {}",
+                paint(tag, Tone::Error, color_out),
                 v.code,
+                v.step,
                 v.message
             );
         }
@@ -745,7 +971,9 @@ fn cmd_trace(a: TraceArgs, color_out: bool, color_err: bool) -> u8 {
             }
         }
     }
-    if rep.violation.is_some() || rep.blocked_at.is_some() {
+    if rep.has_eval_error() {
+        EXIT_ERROR
+    } else if rep.violation.is_some() || rep.blocked_at.is_some() {
         EXIT_FAIL
     } else {
         EXIT_PASS
@@ -803,6 +1031,7 @@ fn cmd_check(a: CheckArgs, color_out: bool, color_err: bool) -> u8 {
         strict: a.strict,
         only_new: a.only_new,
         skip_exec: a.static_only,
+        save_failure: a.save_failure,
     };
     let rep = engine::run(&gate, &opts);
     let text = report::render(
@@ -1152,6 +1381,7 @@ fn cmd_claude_stop(spec: &Path, max_blocks: u32) -> u8 {
             strict: false,
             only_new: false,
             skip_exec: false,
+            save_failure: None,
         },
     );
     if rep.passed {

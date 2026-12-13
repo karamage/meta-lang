@@ -22,6 +22,9 @@ pub struct SemanticModel {
     pub decisions: Vec<(Option<String>, DecisionDecl)>,
     pub machines: Vec<(Option<String>, MachineDecl)>,
     pub merged_items: Vec<Item>,
+    /// Exact included file texts loaded during semantic analysis, keyed by
+    /// normalized relative path (sorted for deterministic spec digest hashing).
+    pub included_files: BTreeMap<String, String>,
 }
 
 impl SemanticModel {
@@ -97,7 +100,7 @@ pub fn analyze(file: &File, base_dir: Option<&Path>) -> Analyzed {
 
     // 1. Expand `include` directives depth-first with cycle detection.
     let mut visited = BTreeSet::new();
-    let expanded = checker.expand_includes(&file.items, base_dir, &mut visited);
+    let expanded = checker.expand_includes(&file.items, base_dir, base_dir, &mut visited);
     checker.model.merged_items = expanded.clone();
 
     // 2. Collect all `type`, `fn`, `law`, `decision`, and `machine` declarations.
@@ -276,6 +279,7 @@ impl Checker {
         &mut self,
         items: &[Item],
         base_dir: Option<&Path>,
+        root_dir: Option<&Path>,
         visited: &mut BTreeSet<PathBuf>,
     ) -> Vec<Item> {
         let mut out = Vec::new();
@@ -338,8 +342,17 @@ impl Checker {
                     visited.remove(&canon);
                     continue;
                 }
+                let rel_key = root_dir
+                    .and_then(|r| {
+                        let r_canon = std::fs::canonicalize(r).unwrap_or_else(|_| r.to_path_buf());
+                        canon.strip_prefix(&r_canon).ok()
+                    })
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|| path_lit.value.replace('\\', "/"));
+                self.model.included_files.insert(rel_key, text);
                 let child_dir = target.parent();
-                let child_items = self.expand_includes(&parsed.file.items, child_dir, visited);
+                let child_items =
+                    self.expand_includes(&parsed.file.items, child_dir, root_dir, visited);
                 for ci in child_items {
                     if matches!(ci, Item::Spec(_)) {
                         self.diags.push(
@@ -986,6 +999,7 @@ impl Checker {
                 .collect(),
         );
         self.check_machine_body(mac, &state_fields, &state_env, &state_record_ty);
+        self.check_machine_scenarios(mac, &state_env);
         self.machine_actions = None;
     }
 

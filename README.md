@@ -299,7 +299,27 @@ machine Escrow {
 ```sh
 meta verify examples/escrow/escrow.meta
 meta check  examples/escrow/escrow.meta
-ESCROW_BUG=1 meta check examples/escrow/escrow.meta    # plants bug 2
+ESCROW_BUG=1 meta check examples/escrow/escrow.meta --save-failure fail.log.json
+meta trace  examples/escrow/escrow.meta --validate-log fail.log.json   # offline replay, no Python needed
+```
+
+### Reproducible Traces, Goal Observation & Named Scenarios
+
+Extract shortest BFS witnesses or counterexamples into lossless typed `meta-trace/v1` files (or experimental ADR-015 ITF JSON), hunt for `reachable` goals during simulation without altering the PRNG stream, replay traces strictly in CI, and lock regressions directly into the spec with `scenario` blocks:
+
+```sh
+# Extract the 4-step shortest BFS witness for Worker::RetriedTwice and strictly replay it
+meta verify examples/concurrency/retries.meta --machine Worker --goal RetriedTwice --trace-out worker.trace.json
+meta trace  examples/concurrency/retries.meta --replay worker.trace.json
+
+# Observe the same goal in Monte Carlo simulation and stop on first hit
+meta sim    examples/concurrency/retries.meta --machine Worker --runs 100 --steps 8 --seed 7 \
+  --observe RetriedTwice --stop-on-hit --trace-out worker-sim.trace.json
+meta trace  examples/concurrency/retries.meta --replay worker-sim.trace.json
+
+# Export experimental ADR-015 ITF JSON, or run a named `scenario` regression test
+meta verify examples/concurrency/retries.meta --machine Worker --goal RetriedTwice --trace-out worker.itf.json --trace-format itf
+meta trace  examples/scenarios/escrow_scenarios.meta --scenario DisputeFreezesFunds
 ```
 
 ---
@@ -337,7 +357,7 @@ Coding agents work best when orientation is fast, boundaries are machine-checked
 meta hook install claude-code     # SessionStart (injects `meta map`), PreToolUse (ruler guard), PostToolUse (`--only-new`), Stop (quality gate)
 meta hook install git-pre-commit  # Staged-index snapshot Git pre-commit gate (unstaged edits cannot mask staged violations)
 meta hook status                  # Inspect installed Claude Code & Git hooks
-meta mcp install claude-code      # Register the 15-tool MCP server (.mcp.json; also cursor, vscode, codex, all)
+meta mcp install claude-code      # Register the 17-tool MCP server (.mcp.json; also cursor, vscode, codex, all)
 meta doctor                       # Read-only check of Git, spec, meta.lock, waivers, hooks, skills, index, MCP & PATH
 meta doc                          # Built-in offline reference guides for humans and agents
 ```
@@ -378,12 +398,13 @@ Every save goes through a reviewable multi-file diff and an automatic snapshot. 
 
 ## How it compares
 
-| | TLA+ / Alloy | FizzBee | AEL | Linters & scripts | **meta-lang** |
+| | TLA+ / Quint / Alloy | FizzBee | AEL | Linters & scripts | **meta-lang** |
 |---|:-:|:-:|:-:|:-:|:-:|
 | Single static binary, zero runtime (no JVM / Python / Node) | | | partly (Node for UI) | ✓ | ✓ |
 | Decision tables proved complete & conflict-free | | | | | ✓ |
 | Races, deadlocks, crashes, full LTL + `possibly` + `assume` | ✓ | ✓ | | | ✓ |
 | Symmetry reduction & exact Markov probability / latency SLAs | partly | ✓ | | | ✓ |
+| Typed trace replay (`meta-trace/v1`), ITF export, `sim --observe`, `scenario` tests & offline log validation | partly (Quint) | partly | | | ✓ |
 | Source-bound `component`s, `adr`s + `rejected_alternatives`, `waive` | | | ✓ | | ✓ |
 | Per-file `contract`, `scan`, `reconcile`, Git co-change, `diff --pr-comment` | | | ✓ | | ✓ |
 | Formatter-invariant `lock symbol` & `@meta-label` pins + tamper-proof `meta.lock` | | | ✓ | | ✓ |

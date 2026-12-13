@@ -18,6 +18,7 @@ use crate::syntax::ast::{Expr, QuantDomain};
 use crate::syntax::pretty;
 
 mod html;
+pub mod itf;
 mod scaffold;
 mod smt;
 mod tla;

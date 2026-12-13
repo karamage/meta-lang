@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+Quint-inspired verification semantics hardening, reproducible typed traces, simulation goal observation, ADR-015 ITF export, named `scenario` regression tests, offline conformance log validation, and LSP navigation upgrades.
+
+### Verification Semantics & Input Completeness
+- **Unified safety engine (`verify`, `sim`, `trace`)**: Extracted shared initial-state and single-step safety checks (`safety.rs`) distinguishing pass, violation, and evaluation errors across all three commands. `meta trace` now checks initial-state invariants and types at step 0, and `sim`/`trace` propagate evaluation errors (such as division by zero in invariants, `ensure`, `transition`, or `terminal`) with exit code 2 instead of silently passing.
+- **Complete small finite input enumeration & explicit call evaluation (`inputs.rs`)**: Small finite cartesian products (`<= 64` combinations) are enumerated in full without per-parameter capping at 8. Explicit calls in `meta trace` (`action(k: val)`) are parsed and evaluated directly against parameter types and refinements independent of exploration sampling.
+- **Honest indeterminate diagnostics (`E0539`)**: When action inputs are sampled and bounded probing cannot establish enabledness, `meta verify` reports `E0539` (unknown) instead of emitting false deadlocks (`E0535`), false dead actions (`E0536`), or unsound `enabled(...)`/fairness verdicts. `meta sim` explicitly notes when inputs are sampled.
+
+### Reproducible Traces, Goal Observation & ITF Export
+- **Lossless typed trace records (`meta-trace/v1`) & strict replay**: Added `meta verify --trace-out FILE [--machine M] [--goal G]` to extract shortest BFS `reachable` witnesses and safety counterexamples (including step-0 failures and machines exceeding 400 states), stamped with a length-prefixed SHA-256 `spec_digest` covering the spec and every recursively loaded `include`. Added `meta trace --replay FILE` to strictly re-evaluate from `init`, checking digest, duplicate keys, types, branch uniqueness, states, and outcome (reproduced violations exit 1 so CI never treats bugs as green).
+- **Simulation goal observation**: Added `meta sim --observe NAME [--stop-on-hit] [--trace-out FILE]` to observe declared `reachable` goals at `init` and after every step without perturbing the PRNG stream; safety violations always take priority over observation hits.
+- **Experimental ADR-015 ITF export**: Added `--trace-format itf` (`src/emit/itf.rs`) producing Apalache/Quint-compatible Informal Trace Format JSON (`#bigint`, `#set`, `#map`, unit/option variants, and `mbt::actionTaken`/`mbt::nondetPicks`).
+
+### Regression Scenarios, Conformance Logs, LSP & MCP
+- **Named `scenario` blocks**: Added `scenario Name { call ...; reject ...; expect ... }` inside `machine` blocks (parser, typechecker, verifier `E0543`, canonical `meta fmt`, VS Code grammar, `meta trace --scenario NAME`, and `meta trace --emit-scenario FILE`). Added [`examples/scenarios/escrow_scenarios.meta`](examples/scenarios/escrow_scenarios.meta).
+- **Shrunk conformance failure logs & offline validation**: Refactored conformance checking (`log_validate.rs`) so shrinking only accepts candidates reproducing the same failure kind, added `meta check --save-failure FILE` (`meta-conformance-log/v1`), and added `meta trace --validate-log FILE` to validate recorded `meta-machine/v1` JSON logs offline with zero external processes.
+- **LSP, MCP & Agent Skills**: Upgraded `meta lsp` with document version tracking (stale edit rejection), `textDocument/definition` (local & `include`d files), `textDocument/references`, and UTF-16 position handling for Unicode/Japanese specs. Added `meta_sim` and `meta_trace` to `meta mcp` (17 tools total, sharing the CLI kernel per `MCP_PARITY`) and updated built-in Agent Skills.
+
 ## [0.2.1] - 2026-12-12
 
 - Added typed JSON contracts. Bind a single value with `as` or every item in a non-empty array with `each`, then evaluate `ensure` using the same types, functions and decisions as the model. See the [release example](examples/release/gate.meta).

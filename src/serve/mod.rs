@@ -161,6 +161,7 @@ pub fn build_snapshot(
                 strict: false,
                 only_new: false,
                 skip_exec: false,
+                save_failure: None,
             },
         )
     } else {
@@ -252,6 +253,7 @@ fn run_fast_check_ws(
             strict: false,
             only_new: false,
             skip_exec: true,
+            save_failure: None,
         },
     )
 }
@@ -486,6 +488,7 @@ fn dispatch_api(path: &str, params: &[(String, String)], cfg: &ServeConfig) -> (
                         strict: false,
                         only_new: false,
                         skip_exec: false,
+                        save_failure: None,
                     },
                 )
             } else {

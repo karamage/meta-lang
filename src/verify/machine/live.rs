@@ -31,6 +31,27 @@ impl Mc<'_> {
         }
         let n = ex.states.len();
         let fairness = self.effective_fairness(prop);
+        for (ai, f) in fairness.iter().enumerate() {
+            if matches!(f, Fairness::Weak | Fairness::Strong) && !self.input_plans[ai].complete {
+                let reason = self.input_plans[ai]
+                    .truncation_reason
+                    .as_deref()
+                    .unwrap_or("action inputs were sampled");
+                diags.push(
+                    Diagnostic::error(
+                        "E0539",
+                        format!(
+                            "liveness property `{}` of machine `{}` is unknown: fair action `{}` has sampled inputs ({reason})",
+                            prop.name.name, self.mac.name.name, self.mac.actions[ai].name.name
+                        ),
+                        prop.span,
+                    )
+                    .label("fairness depends on complete action enabledness")
+                    .help("narrow the fair action's parameter domain so all inputs can be enumerated"),
+                );
+                return false;
+            }
+        }
         let graph = liveness::Graph {
             adj: &ex.adj,
             complete: &ex.complete,

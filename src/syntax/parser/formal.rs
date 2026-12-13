@@ -555,6 +555,7 @@ impl Parser<'_> {
         let mut transitions = Vec::new();
         let mut expects = Vec::new();
         let mut actions = Vec::new();
+        let mut scenarios = Vec::new();
         let mut verify_cfg = None;
         let mut bind = None;
 
@@ -601,6 +602,8 @@ impl Parser<'_> {
                 || (self.at_kw("strong") && self.nth(1).kind == TokenKind::Ident("fair".into()))
             {
                 actions.push(self.parse_action_decl()?);
+            } else if self.at_kw("scenario") {
+                scenarios.push(self.parse_scenario_decl()?);
             } else if self.at_kw("verify") {
                 verify_cfg = Some(Box::new(self.parse_verify_cfg()?));
             } else if self.at_kw("bind") {
@@ -641,10 +644,69 @@ impl Parser<'_> {
             transitions,
             expects,
             actions,
+            scenarios,
             verify_cfg,
             bind,
             mods,
             span: start.to(final_end),
+        })
+    }
+
+    fn parse_scenario_decl(&mut self) -> Option<ScenarioDecl> {
+        let start = self.expect_kw("scenario")?;
+        let name = self.parse_ident("a scenario name")?;
+        self.expect_punct(TokenKind::LBrace)?;
+        let mut steps = Vec::new();
+        while !self.at_eof() && self.cur().kind != TokenKind::RBrace {
+            if self.at_kw("call") || self.at_kw("reject") {
+                let is_reject = self.at_kw("reject");
+                let kw = self.bump().span;
+                let action = self.parse_ident("an action name")?;
+                self.expect_punct(TokenKind::LParen)?;
+                let mut args = Vec::new();
+                while !self.at_eof() && self.cur().kind != TokenKind::RParen {
+                    let arg_name = self.parse_ident("an argument name")?;
+                    self.expect_punct(TokenKind::Colon)?;
+                    let val = self.parse_expr()?;
+                    args.push((arg_name, val));
+                    if self.cur().kind == TokenKind::Comma {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                let end = self.expect_punct(TokenKind::RParen)?;
+                let span = kw.to(end);
+                steps.push(if is_reject {
+                    ScenarioStep::Reject { action, args, span }
+                } else {
+                    ScenarioStep::Call { action, args, span }
+                });
+            } else if self.at_kw("expect") {
+                let kw = self.bump().span;
+                let expr = self.parse_expr()?;
+                let span = kw.to(expr.span());
+                steps.push(ScenarioStep::Expect { expr, span });
+            } else {
+                let tok = self.bump();
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0035",
+                        format!("unexpected {} in `scenario` block", tok.kind.describe()),
+                        tok.span,
+                    )
+                    .help("valid scenario steps are `call action(...)`, `reject action(...)`, and `expect <expr>`"),
+                );
+            }
+            if self.cur().kind == TokenKind::Comma {
+                self.bump();
+            }
+        }
+        let end = self.expect_punct(TokenKind::RBrace)?;
+        Some(ScenarioDecl {
+            name,
+            steps,
+            span: start.to(end),
         })
     }
 

@@ -49,32 +49,57 @@ pub fn compile_with_overrides(
     base_dir: Option<&Path>,
     overrides: &verify::VerifyOverrides,
 ) -> Compiled {
+    compile_with_trace(src, base_dir, overrides, None).compiled
+}
+
+/// Compilation output bundled with an optional captured verification trace and
+/// the map of recursively included files (available even if verification failed,
+/// so counterexample traces can be stamped with the exact spec digest).
+pub struct CompiledWithTrace {
+    pub compiled: Compiled,
+    pub trace: Option<verify::TraceCapture>,
+    pub included_files: std::collections::BTreeMap<String, String>,
+}
+
+/// Compile and verify while optionally extracting a concrete typed trace.
+pub fn compile_with_trace(
+    src: &Source,
+    base_dir: Option<&Path>,
+    overrides: &verify::VerifyOverrides,
+    trace_req: Option<&verify::TraceRequest>,
+) -> CompiledWithTrace {
     let parsed = parse(&src.text);
     if parsed.diagnostics.iter().any(Diagnostic::is_error) {
-        return Compiled {
-            gate: None,
-            diagnostics: parsed.diagnostics,
+        return CompiledWithTrace {
+            compiled: Compiled {
+                gate: None,
+                diagnostics: parsed.diagnostics,
+            },
+            trace: None,
+            included_files: std::collections::BTreeMap::new(),
         };
     }
 
     let mut diags = parsed.diagnostics;
     let analyzed = sema::analyze(&parsed.file, base_dir);
     diags.extend(analyzed.diagnostics);
+    let included_files = analyzed.model.included_files.clone();
 
     // Determine tier early so the verifier knows whether unreachable actions are errors or warnings.
     let early_tier = detect_tier(&parsed.file).unwrap_or(Tier::Standard);
     let sema_failed = diags.iter().any(Diagnostic::is_error);
 
-    let proof = if !sema_failed {
-        let verified = verify::verify_model_with_overrides(
+    let (proof, captured_trace) = if !sema_failed {
+        let (verified, cap) = verify::verify_model_with_trace(
             &analyzed.model,
             early_tier != Tier::Prototype,
             overrides,
+            trace_req,
         );
         diags.extend(verified.diagnostics);
-        verified.proof
+        (verified.proof, cap)
     } else {
-        ProofCertificate::default()
+        (ProofCertificate::default(), None)
     };
 
     let mut cx = Cx {
@@ -90,9 +115,13 @@ pub fn compile_with_overrides(
     let failed = cx.diags.iter().any(Diagnostic::is_error);
     let mut diagnostics = cx.diags;
     diagnostics.sort_by_key(|d| (d.span.start, !d.is_error()));
-    Compiled {
-        gate: if failed { None } else { gate },
-        diagnostics,
+    CompiledWithTrace {
+        compiled: Compiled {
+            gate: if failed { None } else { gate },
+            diagnostics,
+        },
+        trace: captured_trace,
+        included_files,
     }
 }
 

@@ -196,10 +196,12 @@ These come from `meta verify`, which `meta check` and `meta compile` also run be
 | W0536 | The same, reported as a warning in `tier prototype` |
 | E0537 | A relational action needs an explicit step because its successor domain cannot be fully enumerated |
 | E0538 | A `transition` rule is false for some step; the note gives the trace ending in that step |
+| E0539 | Indeterminate (`unknown`) deadlock, action reachability, `enabled(...)`, or fairness check because action inputs were sampled (incomplete input enumeration) |
 | E0540 | A liveness `property` fails: the note gives an infinite fair behaviour as a lasso (a trace, then a loop that repeats forever, or a state the behaviour never leaves) and the help says which action's fairness would rule it out |
 | E0541 | A `reachable` goal is impossible: no state in the full state space satisfies it |
 | W0541 | A `reachable` goal was not reached within the search bound (or in `tier prototype`) |
 | E0542 | A quantitative Markov expectation (`expect prob(...)` or `expect cost(...)`) failed |
+| E0543 | A named `scenario` regression test on a state machine failed (`call`, `reject`, or `expect` did not hold) |
 | W0545 | Symmetry of a `symmetric` enum is broken by a literal variant reference in a machine; symmetry reduction is disabled for that enum |
 
 ## Architecture, Decisions & Waivers (E004x, E06xx)

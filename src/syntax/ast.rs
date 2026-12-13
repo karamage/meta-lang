@@ -729,6 +729,33 @@ pub struct QuantExpectDecl {
     pub span: Span,
 }
 
+/// A single step inside a named `scenario` regression test on a `machine`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ScenarioStep {
+    Call {
+        action: Ident,
+        args: Vec<(Ident, Expr)>,
+        span: Span,
+    },
+    Reject {
+        action: Ident,
+        args: Vec<(Ident, Expr)>,
+        span: Span,
+    },
+    Expect {
+        expr: Expr,
+        span: Span,
+    },
+}
+
+/// Named executable regression scenario declared inside a `machine`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScenarioDecl {
+    pub name: Ident,
+    pub steps: Vec<ScenarioStep>,
+    pub span: Span,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct MachineDecl {
     pub name: Ident,
@@ -747,6 +774,8 @@ pub struct MachineDecl {
     /// `expect prob(...) >= 0.99` / `expect cost(latency) <= 50`
     pub expects: Vec<QuantExpectDecl>,
     pub actions: Vec<ActionDecl>,
+    /// Named regression scenarios (`scenario Name { call ...; reject ...; expect ... }`).
+    pub scenarios: Vec<ScenarioDecl>,
     pub verify_cfg: Option<Box<VerifyCfg>>,
     pub bind: Option<BindDecl>,
     pub mods: Vec<Modifier>,
