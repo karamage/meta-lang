@@ -931,4 +931,123 @@ impl Checker {
             }
         }
     }
+
+    pub(super) fn check_machine_scenarios(
+        &mut self,
+        mac: &MachineDecl,
+        state_env: &BTreeMap<String, Ty>,
+    ) {
+        if mac.scenarios.is_empty() {
+            return;
+        }
+        let mut seen_names: BTreeSet<String> = mac
+            .invariants
+            .iter()
+            .map(|i| i.name.name.clone())
+            .chain(mac.properties.iter().map(|p| p.name.name.clone()))
+            .chain(mac.reachables.iter().map(|r| r.name.name.clone()))
+            .chain(mac.transitions.iter().map(|t| t.name.name.clone()))
+            .collect();
+
+        let action_sigs: BTreeMap<String, Vec<(String, Ty)>> = mac
+            .actions
+            .iter()
+            .map(|a| {
+                let params = a
+                    .params
+                    .iter()
+                    .map(|p| (p.name.name.clone(), self.resolve_type_expr(&p.ty)))
+                    .collect();
+                (a.name.name.clone(), params)
+            })
+            .collect();
+        let empty_env: BTreeMap<String, Ty> = BTreeMap::new();
+
+        for sc in &mac.scenarios {
+            if !seen_names.insert(sc.name.name.clone()) {
+                self.diags.push(Diagnostic::error(
+                    "E0525",
+                    format!(
+                        "duplicate scenario or property name `{}` in machine `{}`",
+                        sc.name.name, mac.name.name
+                    ),
+                    sc.name.span,
+                ));
+            }
+            for step in &sc.steps {
+                match step {
+                    ScenarioStep::Call { action, args, span }
+                    | ScenarioStep::Reject { action, args, span } => {
+                        let Some(params) = action_sigs.get(&action.name) else {
+                            let mut d = Diagnostic::error(
+                                "E0526",
+                                format!(
+                                    "scenario `{}` references unknown action `{}` in machine `{}`",
+                                    sc.name.name, action.name, mac.name.name
+                                ),
+                                action.span,
+                            );
+                            if let Some(s) =
+                                suggest(&action.name, action_sigs.keys().map(String::as_str))
+                            {
+                                d = d.help(format!("did you mean `{s}`?"));
+                            }
+                            self.diags.push(d);
+                            continue;
+                        };
+                        let param_map: BTreeMap<&str, &Ty> =
+                            params.iter().map(|(n, t)| (n.as_str(), t)).collect();
+                        let mut seen_args = BTreeSet::new();
+                        for (aname, aexpr) in args {
+                            if !seen_args.insert(aname.name.clone()) {
+                                self.diags.push(Diagnostic::error(
+                                    "E0221",
+                                    format!(
+                                        "duplicate argument `{}` in call to `{}`",
+                                        aname.name, action.name
+                                    ),
+                                    aname.span,
+                                ));
+                                continue;
+                            }
+                            let actual = self.infer_expr(aexpr, &empty_env);
+                            if let Some(expected) = param_map.get(aname.name.as_str()) {
+                                self.expect_ty(
+                                    expected,
+                                    &actual,
+                                    aexpr.span(),
+                                    &format!("argument `{}` of `{}`", aname.name, action.name),
+                                );
+                            } else {
+                                self.diags.push(Diagnostic::error(
+                                    "E0222",
+                                    format!(
+                                        "unknown argument `{}` for action `{}`",
+                                        aname.name, action.name
+                                    ),
+                                    aname.span,
+                                ));
+                            }
+                        }
+                        for (pname, _) in params {
+                            if !seen_args.contains(pname) {
+                                self.diags.push(Diagnostic::error(
+                                    "E0223",
+                                    format!(
+                                        "missing argument `{pname}` in call to `{}`",
+                                        action.name
+                                    ),
+                                    *span,
+                                ));
+                            }
+                        }
+                    }
+                    ScenarioStep::Expect { expr, .. } => {
+                        let ty = self.infer_expr(expr, state_env);
+                        self.expect_ty(&Ty::Bool, &ty, expr.span(), "`scenario` expect predicate");
+                    }
+                }
+            }
+        }
+    }
 }

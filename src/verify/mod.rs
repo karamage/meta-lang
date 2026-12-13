@@ -19,6 +19,11 @@ use crate::sema::check::SemanticModel;
 
 pub use decision::{DecisionVector, VerifiedDecision};
 pub use law::VerifiedLaw;
+pub use machine::record::{
+    compute_spec_digest, parse_trace_record, render_scenario_draft, replay_trace_record,
+    NamedTypedVal, RecordedStep, RecordedStepKind, ReplayError, ReplayReport, TraceOptions,
+    TraceOutcome, TraceRecord, TypedVal, TRACE_SCHEMA_V1,
+};
 pub use machine::{
     ConformanceTrace, DiagramEdge, ReachWitness, StateGraph, TraceStep, VerifiedMachine,
 };
@@ -103,6 +108,20 @@ pub struct VerifyOverrides {
     pub crashes: Option<bool>,
 }
 
+/// Optional request to extract a concrete typed trace during `meta verify`.
+#[derive(Clone, Debug, Default)]
+pub struct TraceRequest {
+    pub machine: Option<String>,
+    pub goal: Option<String>,
+}
+
+/// Result of attempting to extract a trace during verification.
+#[derive(Clone, Debug)]
+pub enum TraceCapture {
+    Captured(Box<TraceRecord>),
+    Unavailable(String),
+}
+
 pub struct Verified {
     pub proof: ProofCertificate,
     pub diagnostics: Vec<Diagnostic>,
@@ -117,6 +136,15 @@ pub fn verify_model_with_overrides(
     strict_reachability: bool,
     overrides: &VerifyOverrides,
 ) -> Verified {
+    verify_model_with_trace(model, strict_reachability, overrides, None).0
+}
+
+pub fn verify_model_with_trace(
+    model: &SemanticModel,
+    strict_reachability: bool,
+    overrides: &VerifyOverrides,
+    trace_req: Option<&TraceRequest>,
+) -> (Verified, Option<TraceCapture>) {
     let start = Instant::now();
     let mut diags = Vec::new();
 
@@ -137,16 +165,51 @@ pub fn verify_model_with_overrides(
     }
 
     let mut verified_machines = Vec::new();
+    let mut captured: Option<TraceCapture> = None;
+    let mut matched_target_machine = false;
+
     for (req_id, m) in &model.machines {
-        if let Some(vm) = machine::verify_machine_with_overrides(
+        let want_this = trace_req.is_some_and(|req| {
+            req.machine
+                .as_deref()
+                .is_none_or(|target| target == m.name.name)
+        });
+        if want_this {
+            matched_target_machine = true;
+        }
+        let goal_arg = if want_this && !matches!(captured, Some(TraceCapture::Captured(_))) {
+            Some(trace_req.and_then(|r| r.goal.as_deref()))
+        } else {
+            None
+        };
+        let (vm_opt, cap_opt) = machine::verify_machine_with_trace(
             req_id.clone(),
             m,
             model,
             strict_reachability,
             overrides,
+            goal_arg,
             &mut diags,
-        ) {
+        );
+        if let Some(vm) = vm_opt {
             verified_machines.push(vm);
+        }
+        if let Some(cap) = cap_opt {
+            match (&captured, &cap) {
+                (Some(TraceCapture::Captured(_)), _) => {}
+                (_, TraceCapture::Captured(_)) => captured = Some(cap),
+                (None, TraceCapture::Unavailable(_)) => captured = Some(cap),
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(req) = trace_req {
+        if !matched_target_machine {
+            captured = Some(TraceCapture::Unavailable(match &req.machine {
+                Some(name) => format!("no `machine` named `{name}` found in spec"),
+                None => "no `machine` found in spec".to_string(),
+            }));
         }
     }
 
@@ -220,10 +283,13 @@ pub fn verify_model_with_overrides(
         duration_us: start.elapsed().as_micros() as u64,
     };
 
-    Verified {
-        proof,
-        diagnostics: diags,
-    }
+    (
+        Verified {
+            proof,
+            diagnostics: diags,
+        },
+        captured,
+    )
 }
 
 #[cfg(test)]

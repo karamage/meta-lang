@@ -672,6 +672,7 @@ pub fn cmd_claude_post_tool_use(spec: &Path, base: Option<String>) -> u8 {
             strict: false,
             only_new: true,
             skip_exec: true,
+            save_failure: None,
         },
     );
 
@@ -837,4 +838,365 @@ fn load_and_compile(
     }
     let gate = compiled.gate.ok_or(EXIT_ERROR)?;
     Ok((loaded, gate))
+}
+
+/// Write a [`meta_lang::verify::TraceRecord`] to disk in either `meta` (`meta-trace/v1`)
+/// or experimental `itf` (ADR-015) format, refusing to overwrite existing files unless `force`.
+pub fn write_trace_file(
+    path: &Path,
+    record: &meta_lang::verify::TraceRecord,
+    trace_format: &str,
+    force: bool,
+    color_err: bool,
+) -> Result<(), u8> {
+    if path.exists() && !force {
+        return Err(fail(
+            &format!(
+                "refusing to overwrite existing trace file `{}` (pass `--force` to overwrite)",
+                path.display()
+            ),
+            color_err,
+        ));
+    }
+    let payload = match trace_format {
+        "meta" => record.to_json_pretty(),
+        "itf" => match meta_lang::emit::itf::trace_to_itf_json(record) {
+            Ok(s) => s,
+            Err(e) => return Err(fail(&e, color_err)),
+        },
+        other => {
+            return Err(fail(
+                &format!("unknown trace format `{other}` (expected `meta` or `itf`)"),
+                color_err,
+            ));
+        }
+    };
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                return Err(fail(
+                    &format!("cannot create directory `{}`: {e}", parent.display()),
+                    color_err,
+                ));
+            }
+        }
+    }
+    if let Err(e) = std::fs::write(path, payload) {
+        return Err(fail(
+            &format!("cannot write trace file `{}`: {e}", path.display()),
+            color_err,
+        ));
+    }
+    let kind_note = if trace_format == "itf" {
+        " (experimental ITF)"
+    } else {
+        ""
+    };
+    eprintln!(
+        "{} trace{} ({} step(s)) -> {}",
+        paint("wrote", Tone::Ok, color_err),
+        kind_note,
+        record.steps.len(),
+        path.display()
+    );
+    Ok(())
+}
+
+/// Strictly replay a `meta-trace/v1` file against a spec (`meta trace --replay FILE`).
+pub fn run_replay_cli(
+    loaded: &driver::Loaded,
+    model: &meta_lang::sema::SemanticModel,
+    machine_filter: Option<&str>,
+    replay_path: &Path,
+    format: &str,
+    color_out: bool,
+    color_err: bool,
+) -> u8 {
+    let raw = match std::fs::read_to_string(replay_path) {
+        Ok(t) => t,
+        Err(e) => {
+            return fail(
+                &format!("cannot read trace file `{}`: {e}", replay_path.display()),
+                color_err,
+            )
+        }
+    };
+    let record = match meta_lang::verify::parse_trace_record(&raw) {
+        Ok(r) => r,
+        Err(e) => return fail(&e, color_err),
+    };
+    if let Some(wanted_machine) = machine_filter {
+        if record.machine != wanted_machine {
+            return fail(
+                &format!(
+                    "trace file targets machine `{}`, which does not match `--machine {wanted_machine}`",
+                    record.machine
+                ),
+                color_err,
+            );
+        }
+    }
+    let target = model
+        .machines
+        .iter()
+        .find(|(_, m)| m.name.name == record.machine);
+    let Some((req_id, mac)) = target else {
+        return fail(
+            &format!(
+                "no `machine` named `{}` found in spec `{}`",
+                record.machine, loaded.spec_rel
+            ),
+            color_err,
+        );
+    };
+    let digest = loaded.spec_digest(model);
+    let rep = match meta_lang::verify::replay_trace_record(
+        &record,
+        mac,
+        req_id.as_deref(),
+        model,
+        &digest,
+    ) {
+        Ok(r) => r,
+        Err(e) => return fail(&e.0, color_err),
+    };
+
+    if format == "json" {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).expect("serializes")
+        );
+    } else {
+        let header_tone = if rep.exit_code() == 0 {
+            Tone::Ok
+        } else {
+            Tone::Error
+        };
+        let status_label = match (rep.matched, &rep.outcome) {
+            (true, meta_lang::verify::TraceOutcome::GoalReached { goal }) => {
+                format!("REPLAY MATCHED (goal `{goal}` reached)")
+            }
+            (true, meta_lang::verify::TraceOutcome::Completed) => "REPLAY MATCHED".to_string(),
+            (true, meta_lang::verify::TraceOutcome::Violation { code, .. }) => {
+                format!("REPLAY REPRODUCED VIOLATION [{code}]")
+            }
+            (true, meta_lang::verify::TraceOutcome::EvalError { code, .. }) => {
+                format!("REPLAY REPRODUCED EVAL ERROR [{code}]")
+            }
+            (false, _) => "REPLAY MISMATCH".to_string(),
+        };
+        println!(
+            "{} machine `{}` ({} step(s))",
+            paint(&status_label, header_tone, color_out),
+            rep.machine,
+            rep.steps_replayed
+        );
+        println!("  state 0 (init): {}", rep.init);
+        for (i, st) in rep.steps.iter().enumerate() {
+            println!(
+                "  step  {}:        {}",
+                i + 1,
+                paint(&st.action, Tone::Accent, color_out)
+            );
+            println!("  state {}:        {}", i + 1, st.state);
+            if !st.diff.is_empty() {
+                println!(
+                    "                  {}",
+                    paint(&format!("Δ {}", st.diff.join(", ")), Tone::Dim, color_out)
+                );
+            }
+        }
+        if let Some(m) = &rep.mismatch {
+            println!("  {} {m}", paint("mismatch:", Tone::Error, color_out));
+        }
+        match &rep.outcome {
+            meta_lang::verify::TraceOutcome::Violation { code, message, .. } => {
+                println!(
+                    "  {} [{code}] {message}",
+                    paint("outcome:", Tone::Error, color_out)
+                );
+            }
+            meta_lang::verify::TraceOutcome::EvalError { code, message, .. } => {
+                println!(
+                    "  {} [{code}] {message}",
+                    paint("error:", Tone::Error, color_out)
+                );
+            }
+            _ => {}
+        }
+    }
+    rep.exit_code()
+}
+
+/// Emit a `scenario` block draft to stdout from a saved `meta-trace/v1` trace file.
+pub fn run_emit_scenario_cli(path: &Path, color_err: bool) -> u8 {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => return fail(&format!("cannot read `{}`: {e}", path.display()), color_err),
+    };
+    let record = match meta_lang::verify::parse_trace_record(&raw) {
+        Ok(r) => r,
+        Err(e) => return fail(&e, color_err),
+    };
+    let name = match &record.outcome {
+        meta_lang::verify::TraceOutcome::GoalReached { goal } => format!("Reaches{goal}"),
+        _ => format!("Replay{}", record.machine),
+    };
+    match meta_lang::verify::render_scenario_draft(&record, &name) {
+        Ok(s) => {
+            print!("{s}");
+            EXIT_PASS
+        }
+        Err(e) => fail(&e, color_err),
+    }
+}
+
+/// Offline-validate a recorded `meta-machine/v1` request/response log without
+/// spawning any external process (`meta trace --validate-log FILE`).
+pub fn run_validate_log_cli(
+    model: &meta_lang::sema::SemanticModel,
+    machine_filter: Option<&str>,
+    log_path: &Path,
+    format: &str,
+    color_out: bool,
+    color_err: bool,
+) -> u8 {
+    let raw = match std::fs::read_to_string(log_path) {
+        Ok(t) => t,
+        Err(e) => {
+            return fail(
+                &format!("cannot read log file `{}`: {e}", log_path.display()),
+                color_err,
+            )
+        }
+    };
+    let hinted_machine = serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| {
+            v.get("machine")
+                .or_else(|| v.pointer("/request/machine"))
+                .and_then(|s| s.as_str())
+                .map(str::to_string)
+        });
+    let target_name = machine_filter.or(hinted_machine.as_deref());
+    let mac = model
+        .machines
+        .iter()
+        .map(|(_, m)| m)
+        .find(|m| target_name.is_none_or(|n| m.name.name == n));
+    let Some(mac) = mac else {
+        return fail("no matching `machine` found in spec", color_err);
+    };
+    let rep = match meta_lang::engine::log_validate::validate_offline_log(&raw, mac, model) {
+        Ok(r) => r,
+        Err(e) => return fail(&e, color_err),
+    };
+    if format == "json" {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).expect("serializes")
+        );
+    } else if rep.conformed {
+        println!(
+            "{} machine `{}` conformed on {} logged step(s)",
+            paint("PASS", Tone::Ok, color_out),
+            rep.machine,
+            rep.steps_checked
+        );
+        for line in &rep.steps {
+            println!("  {line}");
+        }
+    } else {
+        println!(
+            "{} machine `{}` diverged from the spec at step {}",
+            paint("FAIL", Tone::Error, color_out),
+            rep.machine,
+            rep.failed_step.unwrap_or(0)
+        );
+        if let Some(reason) = &rep.reason {
+            println!("  {reason}");
+        }
+        for line in &rep.steps {
+            println!("  {line}");
+        }
+    }
+    if rep.conformed {
+        EXIT_PASS
+    } else {
+        EXIT_FAIL
+    }
+}
+
+/// Execute a named `scenario` declared on a machine (`meta trace --scenario NAME`).
+pub fn run_scenario_cli(
+    model: &meta_lang::sema::SemanticModel,
+    machine_filter: Option<&str>,
+    scenario_name: &str,
+    format: &str,
+    color_out: bool,
+    color_err: bool,
+) -> u8 {
+    let candidates: Vec<_> = model
+        .machines
+        .iter()
+        .map(|(_, m)| m)
+        .filter(|m| machine_filter.is_none_or(|n| m.name.name == n))
+        .collect();
+    if candidates.is_empty() {
+        return fail("no matching `machine` found in spec", color_err);
+    }
+    let mac = candidates
+        .iter()
+        .copied()
+        .find(|m| m.scenarios.iter().any(|s| s.name.name == scenario_name))
+        .unwrap_or(candidates[0]);
+    let rep =
+        match meta_lang::verify::machine::scenario::run_named_scenario(mac, model, scenario_name) {
+            Ok(r) => r,
+            Err(e) => return fail(&e, color_err),
+        };
+    if format == "json" {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).expect("serializes")
+        );
+    } else if rep.passed {
+        println!(
+            "{} scenario `{}` on machine `{}` ({} step(s))",
+            paint("PASS", Tone::Ok, color_out),
+            rep.scenario,
+            rep.machine,
+            rep.steps_executed
+        );
+        println!("  state 0 (init): {}", rep.init);
+        for (i, st) in rep.trace.iter().enumerate() {
+            println!(
+                "  step  {}:        {}",
+                i + 1,
+                paint(&st.action, Tone::Accent, color_out)
+            );
+            println!("  state {}:        {}", i + 1, st.state);
+        }
+    } else {
+        println!(
+            "{} scenario `{}` on machine `{}`",
+            paint("FAIL", Tone::Error, color_out),
+            rep.scenario,
+            rep.machine
+        );
+        if let Some(f) = &rep.failure {
+            println!("  {f}");
+        }
+        if let Some(exp) = &rep.expected {
+            println!("  expected:     {exp}");
+        }
+        if let Some(act) = &rep.actual_state {
+            println!("  actual state: {act}");
+        }
+    }
+    if rep.passed {
+        EXIT_PASS
+    } else {
+        EXIT_FAIL
+    }
 }

@@ -231,7 +231,27 @@ spec redis-reactor {
 ```sh
 meta verify examples/escrow/escrow.meta
 meta check  examples/escrow/escrow.meta
-ESCROW_BUG=1 meta check examples/escrow/escrow.meta
+ESCROW_BUG=1 meta check examples/escrow/escrow.meta --save-failure fail.log.json
+meta trace  examples/escrow/escrow.meta --validate-log fail.log.json   # 外部プロセスなしでオフライン検査
+```
+
+### 再現可能な型付きトレース・到達目標の観測・名前付きシナリオ
+
+最短 BFS 到達経路や安全性反例を型付き記録（`meta-trace/v1`）や実験的 ITF（ADR-015）として保存し、CI で厳密再生したり、シミュレーション中に乱数列を変えず到達目標を観測したり、仕様内の `scenario` ブロックとして回帰テストに残せます。
+
+```sh
+# Worker::RetriedTwice の最短 4 手を自動抽出し、仕様ハッシュ込みで厳密再生
+meta verify examples/concurrency/retries.meta --machine Worker --goal RetriedTwice --trace-out worker.trace.json
+meta trace  examples/concurrency/retries.meta --replay worker.trace.json
+
+# 同じ到達目標をシミュレーションで観測し、初到達で停止・保存して再生
+meta sim    examples/concurrency/retries.meta --machine Worker --runs 100 --steps 8 --seed 7 \
+  --observe RetriedTwice --stop-on-hit --trace-out worker-sim.trace.json
+meta trace  examples/concurrency/retries.meta --replay worker-sim.trace.json
+
+# 実験的 ITF 出力、および仕様内 `scenario` 回帰テストの実行
+meta verify examples/concurrency/retries.meta --machine Worker --goal RetriedTwice --trace-out worker.itf.json --trace-format itf
+meta trace  examples/scenarios/escrow_scenarios.meta --scenario DisputeFreezesFunds
 ```
 
 並行競合（[`inventory.meta`](examples/concurrency/inventory.meta)）、ロック順序デッドロック（[`transfers.meta`](examples/concurrency/transfers.meta)）、分散クラッシュ復旧と `N!` 対称性削減（[`cache_recovery.meta`](examples/distributed/cache_recovery.meta)）、時間論理の抜け穴検出（[`ticket_loophole.meta`](examples/distributed/ticket_loophole.meta)）、Markov 連鎖のレイテンシ SLA 検証（[`payment_sla.meta`](examples/performance/payment_sla.meta)）もすべて単一バイナリで動作します。
@@ -256,7 +276,7 @@ ESCROW_BUG=1 meta check examples/escrow/escrow.meta
 meta hook install claude-code     # SessionStart / PreToolUse (改ざん防止) / PostToolUse (`--only-new`) / Stop (ゲート強制)
 meta hook install git-pre-commit  # ステージ済みスナップショットで検証する Git pre-commit フックを導入
 meta hook status                  # Claude Code / Git フックの導入状態を確認
-meta mcp install claude-code      # 15 ツールの MCP サーバーを登録（.mcp.json。cursor / vscode / codex / all）
+meta mcp install claude-code      # 17 ツールの MCP サーバーを登録（.mcp.json。cursor / vscode / codex / all）
 meta doctor                       # Git・仕様・meta.lock・waiver 期限・フック・Skills・インデックス・MCP・PATH の健全性診断
 meta doc                          # オフライン内蔵リファレンス
 ```
@@ -283,12 +303,13 @@ meta doc                          # オフライン内蔵リファレンス
 
 ## 他ツールとの比較
 
-| | TLA+ / Alloy | FizzBee | AEL | リンタ＆スクリプト | **meta-lang** |
+| | TLA+ / Quint / Alloy | FizzBee | AEL | リンタ＆スクリプト | **meta-lang** |
 |---|:-:|:-:|:-:|:-:|:-:|
 | 単一静的バイナリ・外部ランタイム不要（JVM / Python / Node なし） | | | 一部（UIにNode） | ✓ | ✓ |
 | 決定表の完全性・無矛盾性を証明 | | | | | ✓ |
 | 競合・デッドロック・クラッシュ・完全 LTL + `possibly` + `assume` | ✓ | ✓ | | | ✓ |
 | 対称性削減 & 正確な Markov 確率・p95/p99 レイテンシ SLA | 一部 | ✓ | | | ✓ |
+| 型付きトレース厳密再生（`meta-trace/v1`）・ITF 出力・`sim --observe`・`scenario` テスト・オフラインログ検査 | 一部（Quint） | 一部 | | | ✓ |
 | コード紐付け `component`・`adr`（却下済み代替案）・`waive` | | | ✓ | | ✓ |
 | `contract`・`scan`・`reconcile`・Git 共変更・`diff --pr-comment` | | | ✓ | | ✓ |
 | シグネチャロック・`@meta-label`・改ざん防止 `meta.lock` | | | ✓ | | ✓ |

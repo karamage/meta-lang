@@ -17,16 +17,19 @@ use super::markov::{self, MarkovSummary};
 use super::symmetry::SymmetrySpec;
 
 mod explore;
+mod inputs;
 mod live;
+pub mod record;
+mod safety;
+pub mod scenario;
 pub mod sim;
+#[cfg(test)]
+mod tests;
 mod traces;
 
 use crate::diag::{Diagnostic, Span};
 use crate::sema::check::SemanticModel;
-use crate::sema::eval::{
-    collect_expr_ints, eval_expr, sample_type_domain, satisfies_type, EvalCtx, Val, ENABLED_KEY,
-    THREADS_KEY,
-};
+use crate::sema::eval::{collect_expr_ints, eval_expr, EvalCtx, Val, ENABLED_KEY, THREADS_KEY};
 use crate::sema::types::Ty;
 use crate::syntax::ast::*;
 use traces::synthesize_traces;
@@ -92,6 +95,10 @@ pub struct VerifiedMachine {
     /// Liveness `property`s with no fair counterexample in the explored graph.
     pub liveness_proved: Vec<String>,
     pub reachable_witnesses: Vec<ReachWitness>,
+    /// Named `scenario` regression tests that passed on this machine (reported
+    /// separately from proof exhaustiveness).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scenarios_passed: Vec<String>,
     pub actions_reachable: Vec<String>,
     pub deadlocks_checked: bool,
     /// Running threads that can never continue were looked for.
@@ -184,6 +191,10 @@ impl VerifiedMachine {
                 plural(goals)
             ));
         }
+        let scs = self.scenarios_passed.len();
+        if scs > 0 {
+            out.push_str(&format!("; {scs} scenario{} passed", plural(scs)));
+        }
         if let Some(m) = &self.markov {
             let note = m.short_note();
             if !note.is_empty() {
@@ -273,13 +284,26 @@ struct Mc<'a> {
     model: &'a SemanticModel,
     fields: Vec<(String, Ty)>,
     ephemeral_init: BTreeMap<String, Val>,
-    arg_tuples: Vec<Vec<ArgList>>,
+    input_plans: Vec<inputs::ActionInputPlan>,
     thresholds: BTreeSet<i64>,
     max_threads: usize,
     crashes: bool,
     uses_enabled: bool,
     symmetry: SymmetrySpec,
     act_index: HashMap<String, usize>,
+}
+
+impl Mc<'_> {
+    pub(super) fn all_inputs_complete(&self) -> bool {
+        self.input_plans.iter().all(|p| p.complete)
+    }
+
+    pub(super) fn sampled_action_reasons(&self) -> Vec<String> {
+        self.input_plans
+            .iter()
+            .filter_map(|p| (!p.complete).then(|| p.truncation_reason.clone()).flatten())
+            .collect()
+    }
 }
 
 /// The result of one breadth-first exploration.
@@ -324,48 +348,83 @@ pub fn verify_machine_with_overrides(
     overrides: &crate::verify::VerifyOverrides,
     diags: &mut Vec<Diagnostic>,
 ) -> Option<VerifiedMachine> {
+    verify_machine_with_trace(
+        req_id,
+        mac,
+        model,
+        strict_reachability,
+        overrides,
+        None,
+        diags,
+    )
+    .0
+}
+
+pub(crate) fn verify_machine_with_trace(
+    req_id: Option<String>,
+    mac: &MachineDecl,
+    model: &SemanticModel,
+    strict_reachability: bool,
+    overrides: &crate::verify::VerifyOverrides,
+    trace_goal: Option<Option<&str>>,
+    diags: &mut Vec<Diagnostic>,
+) -> (Option<VerifiedMachine>, Option<crate::verify::TraceCapture>) {
+    let capture_requested = trace_goal.is_some();
+    let requested_goal = trace_goal.flatten();
     let mut fields: Vec<(String, Ty)> = Vec::new();
     for f in &mac.state {
-        let ty = model.resolve_type_expr_pure(&f.ty)?;
+        let Some(ty) = model.resolve_type_expr_pure(&f.ty) else {
+            return (None, None);
+        };
         fields.push((f.name.name.clone(), ty));
     }
-    let field_map: BTreeMap<String, Ty> = fields.iter().cloned().collect();
     let concurrent = mac.actions.iter().any(ActionDecl::is_multi_step);
     let cfg = mac.verify_cfg.as_ref();
 
-    // 1. Evaluate `init` and check field types and invariants in state 0.
-    let empty_ctx = EvalCtx::new(model);
-    let mut init_state = BTreeMap::new();
-    for (fname, fexpr) in &mac.init {
-        match eval_expr(fexpr, &empty_ctx) {
-            Ok(v) => {
-                if let Some(fty) = field_map.get(&fname.name) {
-                    if !satisfies_type(&v, fty, model).unwrap_or(false) {
-                        diags.push(Diagnostic::error(
-                            "E0530",
-                            format!(
-                                "`init` value `{}` for `{}` violates refinement type `{}`",
-                                v.display(),
-                                fname.name,
-                                fty.display()
-                            ),
-                            fexpr.span(),
-                        ));
-                        return None;
-                    }
-                }
-                init_state.insert(fname.name.clone(), v);
-            }
-            Err(e) => {
-                diags.push(Diagnostic::error("E0530", e.message, e.span));
-                return None;
-            }
+    let max_depth = overrides
+        .depth
+        .or_else(|| cfg.and_then(|c| c.depth.map(|(d, _)| d)))
+        .unwrap_or(10);
+    let max_states = overrides
+        .max_states
+        .or_else(|| cfg.and_then(|c| c.max_states.map(|(m, _)| m)))
+        .unwrap_or(5_000);
+    let max_threads = overrides
+        .threads
+        .or_else(|| cfg.and_then(|c| c.threads.map(|(n, _)| n)))
+        .unwrap_or(2);
+    let crashes = overrides
+        .crashes
+        .or_else(|| cfg.and_then(|c| c.crashes.map(|(b, _)| b)))
+        .unwrap_or(false);
+
+    let base_trace_opts = record::TraceOptions {
+        depth: Some(max_depth),
+        max_states: Some(max_states),
+        threads: concurrent.then_some(max_threads),
+        crashes: crashes.then_some(true),
+        goal: requested_goal.map(str::to_string),
+        ..Default::default()
+    };
+
+    // 1. Evaluate `init` and check field types in state 0 via shared safety logic.
+    let (mut init_state, globals_init) = match safety::eval_init_state(mac, model, &fields) {
+        Ok(pair) => pair,
+        Err(sf) => {
+            diags.push(safety_failure_to_diag(&sf, None));
+            let cap = (capture_requested && requested_goal.is_none()).then(|| {
+                crate::verify::TraceCapture::Captured(Box::new(record::build_init_failure_record(
+                    mac,
+                    &BTreeMap::new(),
+                    req_id.clone(),
+                    "verify",
+                    base_trace_opts.clone(),
+                    record::safety_failure_to_outcome(&sf),
+                )))
+            });
+            return (None, cap);
         }
-    }
-    let globals_init = init_state.clone();
-    if concurrent {
-        init_state.insert(THREADS_KEY.into(), Val::List(Vec::new()));
-    }
+    };
 
     // 2. Integer thresholds across the machine partition the action input domains.
     let mut thresholds = BTreeSet::new();
@@ -386,60 +445,24 @@ pub fn verify_machine_with_overrides(
         })
         .collect();
 
-    let mut inputs_complete = true;
-    let mut arg_tuples: Vec<Vec<ArgList>> = Vec::with_capacity(mac.actions.len());
-    for act in &mac.actions {
-        let mut param_domains = Vec::new();
-        for p in &act.params {
-            let pty = model.resolve_type_expr_pure(&p.ty)?;
-            let mut vals = match crate::sema::eval::checked_type_domain(&pty, model, &thresholds) {
-                Ok(values) => values,
-                Err(e) => {
-                    diags.push(Diagnostic::error("E0530", e.message, e.span));
-                    return None;
-                }
-            };
-            inputs_complete &= crate::sema::eval::domain_is_complete(&pty, &vals, model);
-            // Keep per-parameter branching tractable while preserving boundary extremes & midpoints.
-            if vals.len() > 8 {
-                inputs_complete = false;
-                vals = subsample_keeping_edges(&vals, 8);
-            }
-            if vals.is_empty() {
-                diags.push(Diagnostic::error(
-                    "E0505",
-                    format!(
-                        "parameter `{}` of action `{}` has an empty domain",
-                        p.name.name, act.name.name
-                    ),
-                    p.span,
-                ));
-                return None;
-            }
-            param_domains.push((p.name.name.clone(), vals));
+    let input_plans = match inputs::build_action_inputs(mac, model, &thresholds) {
+        Ok(plans) => plans,
+        Err(d) => {
+            diags.push(*d);
+            return (None, None);
         }
-        let product = param_domains
-            .iter()
-            .fold(1usize, |acc, (_, v)| acc.saturating_mul(v.len()));
-        inputs_complete &= product <= 64;
-        arg_tuples.push(cartesian_args(&param_domains, 64));
-    }
+    };
+    let inputs_complete = input_plans.iter().all(|p| p.complete);
 
     let mc = Mc {
         mac,
         model,
         fields: fields.clone(),
         ephemeral_init,
-        arg_tuples,
+        input_plans,
         thresholds,
-        max_threads: overrides
-            .threads
-            .or_else(|| cfg.and_then(|c| c.threads.map(|(n, _)| n)))
-            .unwrap_or(2),
-        crashes: overrides
-            .crashes
-            .or_else(|| cfg.and_then(|c| c.crashes.map(|(b, _)| b)))
-            .unwrap_or(false),
+        max_threads,
+        crashes,
         uses_enabled,
         symmetry,
         act_index: mac
@@ -453,38 +476,49 @@ pub fn verify_machine_with_overrides(
         init_state = mc.symmetry.canonicalize(&init_state);
     }
 
-    for (name, expr, kind) in safety_props(mac) {
-        match mc.eval_pred_in(expr, &init_state) {
-            Ok(true) => {}
-            Ok(false) => {
-                diags.push(
-                    Diagnostic::error(
-                        "E0531",
-                        format!(
-                            "{kind} `{name}` is violated in `init` state of machine `{}`",
-                            mac.name.name
-                        ),
-                        expr.span(),
-                    )
-                    .label("false in the initial state")
-                    .note(format!("state 0 (init): {}", fmt_state(&init_state))),
-                );
-                return None;
+    if let Err(sf) = safety::check_init_safety(&mc, &init_state) {
+        let diag = match *sf.clone() {
+            safety::SafetyFailure::Violated {
+                code,
+                message,
+                span,
+                label,
+                help,
+                ..
+            } => {
+                let mut d = Diagnostic::error(code, message, span).label(label);
+                if let Some(note) = help {
+                    d = d.note(note);
+                }
+                d
             }
-            Err(e) => {
-                diags.push(Diagnostic::error("E0531", e, expr.span()));
-                return None;
+            safety::SafetyFailure::EvalError {
+                code,
+                message,
+                span,
+                ..
+            } => Diagnostic::error(code, message, span),
+        };
+        diags.push(diag);
+        let cap = (capture_requested && requested_goal.is_none()).then(|| {
+            if mc.symmetry.is_active() {
+                crate::verify::TraceCapture::Unavailable(format!(
+                    "machine `{}` uses symmetry reduction; concrete trace extraction is not supported yet",
+                    mac.name.name
+                ))
+            } else {
+                crate::verify::TraceCapture::Captured(Box::new(record::build_init_failure_record(
+                    mac,
+                    &init_state,
+                    req_id.clone(),
+                    "verify",
+                    base_trace_opts.clone(),
+                    record::safety_failure_to_outcome(&sf),
+                )))
             }
-        }
+        });
+        return (None, cap);
     }
-    let max_depth = overrides
-        .depth
-        .or_else(|| cfg.and_then(|c| c.depth.map(|(d, _)| d)))
-        .unwrap_or(10);
-    let max_states = overrides
-        .max_states
-        .or_else(|| cfg.and_then(|c| c.max_states.map(|(m, _)| m)))
-        .unwrap_or(5_000);
     let check_deadlocks = cfg
         .and_then(|c| c.deadlocks.map(|(b, _)| b))
         .unwrap_or(mac.terminal.is_some());
@@ -502,7 +536,20 @@ pub fn verify_machine_with_overrides(
         deadlocks: check_deadlocks,
         blocked: check_blocked,
     };
-    let ex = mc.explore(&init_state, Mode::Interleaved, limits, diags)?;
+    let mut fail_trace_slot: Option<Result<record::TraceRecord, String>> = None;
+    let trace_ctx =
+        (capture_requested && requested_goal.is_none()).then_some(explore::ExploreTraceCtx {
+            slot: &mut fail_trace_slot,
+            req_id: req_id.as_deref(),
+            base_opts: &base_trace_opts,
+        });
+    let Some(ex) = mc.explore(&init_state, Mode::Interleaved, limits, diags, trace_ctx) else {
+        let cap = fail_trace_slot.map(|res| match res {
+            Ok(rec) => crate::verify::TraceCapture::Captured(Box::new(rec)),
+            Err(why) => crate::verify::TraceCapture::Unavailable(why),
+        });
+        return (None, cap);
+    };
 
     // 4. Action reachability (vacuity).
     if check_reachability {
@@ -512,6 +559,60 @@ pub fn verify_machine_with_overrides(
                 continue;
             }
             let act = &mac.actions[idx];
+            if !mc.input_plans[idx].complete {
+                let mut found_outside_sample = false;
+                let mut any_unknown = false;
+                for st in &ex.states {
+                    match inputs::probe_action_enabled(&mc, st, idx, Mode::Interleaved) {
+                        Ok(inputs::EnabledProbe::Enabled) => {
+                            found_outside_sample = true;
+                            break;
+                        }
+                        Ok(inputs::EnabledProbe::Disabled) => {}
+                        Ok(inputs::EnabledProbe::Unknown) => {
+                            any_unknown = true;
+                        }
+                        Err(e) => {
+                            diags.push(Diagnostic::error(e.code, e.msg, e.span));
+                            return (None, None);
+                        }
+                    }
+                }
+                if found_outside_sample {
+                    continue;
+                }
+                if any_unknown {
+                    let reason = mc.input_plans[idx]
+                        .truncation_reason
+                        .as_deref()
+                        .unwrap_or("action inputs were sampled");
+                    if strict_reachability {
+                        diags.push(
+                            Diagnostic::error(
+                                "E0539",
+                                format!(
+                                    "reachability of action `{}` in machine `{}` is unknown: {reason}",
+                                    act.name.name, mac.name.name
+                                ),
+                                act.name.span,
+                            )
+                            .label("indeterminate under sampled inputs")
+                            .help("narrow the action's parameter domain so all inputs can be enumerated, or disable `verify { reachability false }`"),
+                        );
+                        failed = true;
+                    } else {
+                        diags.push(Diagnostic::warning(
+                            "W0536",
+                            format!(
+                                "action `{}` in machine `{}` was never enabled in sampled inputs ({reason})",
+                                act.name.name, mac.name.name
+                            ),
+                            act.name.span,
+                        ));
+                    }
+                    continue;
+                }
+            }
             if strict_reachability {
                 diags.push(
                     Diagnostic::error(
@@ -538,14 +639,29 @@ pub fn verify_machine_with_overrides(
             }
         }
         if failed {
-            return None;
+            return (None, None);
         }
     }
 
     let exhaustive = inputs_complete && !ex.truncated;
+    let bounds = {
+        let mut b = Vec::new();
+        if ex.truncated {
+            b.push(if ex.states.len() >= max_states {
+                format!("{max_states} states")
+            } else {
+                format!("depth {max_depth}")
+            });
+        }
+        if !inputs_complete {
+            b.push("sampled action inputs".into());
+        }
+        b
+    };
 
     // 5. `reachable` goals: some explored state satisfies each one.
     let mut reachable_witnesses = Vec::new();
+    let mut goal_capture: Option<crate::verify::TraceCapture> = None;
     for goal in &mac.reachables {
         let mut hit = None;
         for (sid, st) in ex.states.iter().enumerate() {
@@ -557,7 +673,7 @@ pub fn verify_machine_with_overrides(
                 Ok(false) => {}
                 Err(e) => {
                     diags.push(Diagnostic::error("E0541", e, goal.expr.span()));
-                    return None;
+                    return (None, None);
                 }
             }
         }
@@ -567,8 +683,35 @@ pub fn verify_machine_with_overrides(
                     name: goal.name.name.clone(),
                     steps: ex.depths[sid],
                 });
+                if requested_goal == Some(goal.name.name.as_str()) {
+                    let mut opts = base_trace_opts.clone();
+                    opts.shortest = Some(exhaustive);
+                    opts.bounds = bounds.clone();
+                    goal_capture = Some(
+                        match record::build_bfs_trace_record(
+                            &mc,
+                            &ex,
+                            sid,
+                            None,
+                            req_id.clone(),
+                            opts,
+                            record::TraceOutcome::GoalReached {
+                                goal: goal.name.name.clone(),
+                            },
+                        ) {
+                            Ok(rec) => crate::verify::TraceCapture::Captured(Box::new(rec)),
+                            Err(why) => crate::verify::TraceCapture::Unavailable(why),
+                        },
+                    );
+                }
             }
             None if exhaustive && strict_reachability => {
+                if requested_goal == Some(goal.name.name.as_str()) {
+                    goal_capture = Some(crate::verify::TraceCapture::Unavailable(format!(
+                        "reachability goal `{}` of machine `{}` is unreachable in the full state space",
+                        goal.name.name, mac.name.name
+                    )));
+                }
                 diags.push(
                     Diagnostic::error(
                         "E0541",
@@ -584,9 +727,26 @@ pub fn verify_machine_with_overrides(
                         ex.states.len()
                     )),
                 );
-                return None;
+                return (None, goal_capture);
             }
             None => {
+                if requested_goal == Some(goal.name.name.as_str()) {
+                    let status = if exhaustive {
+                        "unreachable"
+                    } else {
+                        "not_found_within_bounds"
+                    };
+                    goal_capture = Some(crate::verify::TraceCapture::Unavailable(format!(
+                        "reachability goal `{}` of machine `{}` was not reached ({status}: {})",
+                        goal.name.name,
+                        mac.name.name,
+                        if bounds.is_empty() {
+                            "full state space".to_string()
+                        } else {
+                            bounds.join(", ")
+                        }
+                    )));
+                }
                 diags.push(Diagnostic::warning(
                     "W0541",
                     format!(
@@ -599,27 +759,44 @@ pub fn verify_machine_with_overrides(
         }
     }
 
+    if let Some(wanted_goal) = requested_goal {
+        if goal_capture.is_none() {
+            goal_capture = Some(crate::verify::TraceCapture::Unavailable(format!(
+                "machine `{}` has no `reachable` goal named `{wanted_goal}`",
+                mac.name.name
+            )));
+        }
+    }
+
     // 6. Liveness properties on the explored graph.
     let mut liveness_proved = Vec::new();
     for prop in mac.properties.iter().filter(|p| p.formula.is_liveness()) {
         if !mc.check_liveness(prop, &ex, diags) {
-            return None;
+            return (None, goal_capture);
         }
         liveness_proved.push(prop.name.name.clone());
     }
 
     // 6b. Exact Discrete-Time Markov Chain analysis & quantitative `expect` checks.
     let markov = if markov::has_markov_model(mac) {
-        Some(Box::new(markov::analyze_markov(
+        let Some(m) = markov::analyze_markov(
             mac,
             &ex.states,
             &ex.adj,
             &ex.terminal,
             |e, st| mc.eval_pred_in(e, st),
             diags,
-        )?))
+        ) else {
+            return (None, goal_capture);
+        };
+        Some(Box::new(m))
     } else {
         None
+    };
+
+    // 6c. Named `scenario` regression tests (never affect exploration inputs or exhaustiveness).
+    let Some(scenarios_passed) = scenario::verify_machine_scenarios(&mc, &init_state, diags) else {
+        return (None, goal_capture);
     };
 
     // 7. Mermaid projection and (small) full state graph.
@@ -676,7 +853,7 @@ pub fn verify_machine_with_overrides(
             blocked: false,
             ..limits
         };
-        match mc.explore(&globals_init, Mode::Atomic, sequential, &mut ignored) {
+        match mc.explore(&globals_init, Mode::Atomic, sequential, &mut ignored, None) {
             Some(seq) => synthesize_traces(mac, &seq),
             None => Vec::new(),
         }
@@ -684,68 +861,109 @@ pub fn verify_machine_with_overrides(
         synthesize_traces(mac, &ex)
     };
 
-    Some(VerifiedMachine {
-        name: mac.name.name.clone(),
-        doc: mac.doc.as_ref().map(|d| d.value.clone()),
-        req_id,
-        state_fields: fields,
-        init_state: globals_init,
-        reachable_states: ex.states.len(),
-        transitions_explored: ex.transitions,
-        max_depth_reached: ex.max_depth_reached,
-        invariants_proved: mac
-            .invariants
-            .iter()
-            .map(|i| i.name.name.clone())
-            .chain(
-                mac.properties
-                    .iter()
-                    .filter(|p| !p.formula.is_liveness())
-                    .map(|p| p.name.name.clone()),
-            )
-            .collect(),
-        transitions_proved: mac
-            .transitions
-            .iter()
-            .map(|t| t.name.name.clone())
-            .collect(),
-        liveness_proved,
-        reachable_witnesses,
-        actions_reachable: mac
-            .actions
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| ex.action_hits[*i] > 0)
-            .map(|(_, a)| a.name.name.clone())
-            .collect(),
-        exhaustive,
-        bounds: {
-            let mut b = Vec::new();
-            if ex.truncated {
-                b.push(if ex.states.len() >= max_states {
-                    format!("{max_states} states")
-                } else {
-                    format!("depth {max_depth}")
-                });
+    let final_capture = if goal_capture.is_some() {
+        goal_capture
+    } else if capture_requested {
+        Some(crate::verify::TraceCapture::Unavailable(format!(
+            "machine `{}` passed verification with no safety counterexample; pass `--goal NAME` to extract a `reachable` witness",
+            mac.name.name
+        )))
+    } else {
+        None
+    };
+
+    (
+        Some(VerifiedMachine {
+            name: mac.name.name.clone(),
+            doc: mac.doc.as_ref().map(|d| d.value.clone()),
+            req_id,
+            state_fields: fields,
+            init_state: globals_init,
+            reachable_states: ex.states.len(),
+            transitions_explored: ex.transitions,
+            max_depth_reached: ex.max_depth_reached,
+            invariants_proved: mac
+                .invariants
+                .iter()
+                .map(|i| i.name.name.clone())
+                .chain(
+                    mac.properties
+                        .iter()
+                        .filter(|p| !p.formula.is_liveness())
+                        .map(|p| p.name.name.clone()),
+                )
+                .collect(),
+            transitions_proved: mac
+                .transitions
+                .iter()
+                .map(|t| t.name.name.clone())
+                .collect(),
+            liveness_proved,
+            reachable_witnesses,
+            scenarios_passed,
+            actions_reachable: mac
+                .actions
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| ex.action_hits[*i] > 0)
+                .map(|(_, a)| a.name.name.clone())
+                .collect(),
+            exhaustive,
+            bounds,
+            deadlocks_checked: check_deadlocks,
+            threads_checked: check_blocked,
+            threads: concurrent.then_some(mc.max_threads),
+            crashes: mc.crashes && (concurrent || !mc.ephemeral_init.is_empty()),
+            symmetry_reduced: mc.symmetry.is_active(),
+            diagram_initial,
+            diagram_terminals,
+            diagram_edges,
+            traces,
+            markov,
+            graph,
+            decl: Box::new(mac.clone()),
+        }),
+        final_capture,
+    )
+}
+
+/// Convert a [`safety::SafetyFailure`] into a [`Diagnostic`], optionally attaching
+/// a counterexample trace note.
+pub(super) fn safety_failure_to_diag(
+    sf: &safety::SafetyFailure,
+    trace_note: Option<String>,
+) -> Diagnostic {
+    match sf {
+        safety::SafetyFailure::Violated {
+            code,
+            message,
+            span,
+            label,
+            help,
+            ..
+        } => {
+            let mut d = Diagnostic::error(code, message.clone(), *span).label(label.clone());
+            if let Some(note) = trace_note {
+                d = d.note(note);
             }
-            if !inputs_complete {
-                b.push("sampled action inputs".into());
+            if let Some(h) = help {
+                d = d.help(h.clone());
             }
-            b
-        },
-        deadlocks_checked: check_deadlocks,
-        threads_checked: check_blocked,
-        threads: concurrent.then_some(mc.max_threads),
-        crashes: mc.crashes && (concurrent || !mc.ephemeral_init.is_empty()),
-        symmetry_reduced: mc.symmetry.is_active(),
-        diagram_initial,
-        diagram_terminals,
-        diagram_edges,
-        traces,
-        markov,
-        graph,
-        decl: Box::new(mac.clone()),
-    })
+            d
+        }
+        safety::SafetyFailure::EvalError {
+            code,
+            message,
+            span,
+            ..
+        } => {
+            let mut d = Diagnostic::error(code, message.clone(), *span);
+            if let Some(note) = trace_note {
+                d = d.note(note);
+            }
+            d
+        }
+    }
 }
 
 /// Invariants and plain `always <atom>` properties: predicates checked in every state.
@@ -842,15 +1060,6 @@ fn machine_exprs(mac: &MachineDecl) -> Vec<&Expr> {
         }
     }
     out
-}
-
-fn eval_pred(expr: &Expr, state: &StateMap, model: &SemanticModel) -> Result<bool, String> {
-    let ctx = EvalCtx::with_vars(model, state.clone());
-    match eval_expr(expr, &ctx) {
-        Ok(Val::Bool(b)) => Ok(b),
-        Ok(other) => Err(format!("expected `Bool`, got `{}`", other.display())),
-        Err(e) => Err(e.message),
-    }
 }
 
 /// Evaluate an action-level expression.

@@ -165,29 +165,49 @@ description: >
 
 # Verifying, Simulating, and Exploring `.meta` Models
 
-## 1. Exhaustive Model Checking (`meta verify`)
+## 1. Exhaustive Model Checking & Witness Extraction (`meta verify`)
 ```sh
 meta verify path/to/spec.meta
 # Override search bounds without editing the spec:
 meta verify path/to/spec.meta --depth 20 --max-states 20000 --threads 2 --crashes true
+# Save a shortest `reachable` witness (or first safety counterexample) as a typed `meta-trace/v1` file:
+meta verify path/to/spec.meta --machine Worker --goal RetriedTwice --trace-out worker.trace.json
+# Export experimental ADR-015 ITF JSON for external trace viewers:
+meta verify path/to/spec.meta --machine Worker --goal RetriedTwice --trace-out worker.itf.json --trace-format itf
 ```
 Check the verdict line carefully:
 - `proved over the full state space` → exact proof.
 - `checked (bounded: ...)` → hit a depth, state, or input-sampling bound; tighten domains or raise limits.
 - `[symmetry reduced]` → exact `N!` canonicalization was active.
 
-## 2. Monte Carlo Simulation (`meta sim`)
-Use `meta sim` when the state space is too large for exhaustive BFS or to check action coverage & empirical costs at scale:
+## 2. Monte Carlo Simulation & Goal Observation (`meta sim`)
+Use `meta sim` when the state space is too large for exhaustive BFS, to check action coverage & empirical costs, or to hunt for a `reachable` goal without altering the PRNG stream:
 ```sh
 meta sim path/to/spec.meta --runs 500 --steps 80 --seed 42
+meta sim path/to/spec.meta --machine Worker --runs 100 --steps 8 --seed 7 \
+  --observe RetriedTwice --stop-on-hit --trace-out worker-sim.trace.json
 ```
 Look for actions with `0` hits in the `coverage:` line — they often indicate overly tight `require` guards.
 
-## 3. Guided Trace Execution (`meta trace`)
-Replay a specific scenario step by step with live field diffs (`Δ`) and fan out `N` steps ahead (`--extend N`) to inspect every enabled continuation:
+## 3. Guided Trace, Strict Replay, Named Scenarios & Offline Log Validation (`meta trace`)
+- Guided step-by-step trace with live field diffs (`Δ`) and continuation fan-out (`--extend N`):
 ```sh
 meta trace path/to/spec.meta --steps "deposit(amount: 100), dispute()" --extend 1
 meta trace path/to/spec.meta --file scenario.txt --extend 2
+```
+- Strictly replay a saved `meta-trace/v1` trace in CI (checks spec SHA-256 digest, types, exact states, and outcome):
+```sh
+meta trace path/to/spec.meta --replay worker.trace.json
+```
+- Convert a passing trace into a permanent `scenario` block draft, or run a named `scenario`:
+```sh
+meta trace path/to/spec.meta --emit-scenario worker.trace.json
+meta trace path/to/spec.meta --scenario DisputeFreezesFunds
+```
+- Validate a recorded `meta-machine/v1` JSON conformance log offline without launching the SUT:
+```sh
+meta check path/to/spec.meta --save-failure failure.log.json
+meta trace path/to/spec.meta --validate-log failure.log.json
 ```
 
 ## 4. Interactive Visual Exploration (`--emit html`)
@@ -223,8 +243,10 @@ description: >
   - Missing fairness → mark the action `fair action` (weak) or `strong fair action` (if repeatedly disabled and re-enabled).
   - Infinite fault loop → mark the fault `fault action` or scope it per property via `property P assume { fault drop } { ... }`.
 
-## Quantitative & Symmetry Diagnostics
+## Quantitative, Indeterminate, Scenario & Symmetry Diagnostics
+- **E0539 (Indeterminate under sampled inputs)**: Action parameter domains exceeded the enumeration budget (64 combinations), so deadlock freedom, action reachability, `enabled(...)`, or fairness cannot be decided honestly. Narrow the parameter domain so all inputs can be enumerated.
 - **E0542 (Markov expectation failed)**: Inspect the exact computed probability or cost percentile; adjust retry budget, weights, or SLA target.
+- **E0543 (Scenario failed)**: A named `scenario` block's `call`, `reject`, or `expect` step failed. Run `meta trace <spec> --scenario <Name>` to inspect the exact step and state.
 - **W0545 (Symmetry broken)**: A literal variant of a `symmetric type` appeared inside the machine or a helper `fn`. Replace it with a parameter or `forall` quantifier to restore `N!` reduction.
 "#;
 

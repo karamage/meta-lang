@@ -68,6 +68,25 @@ impl Loaded {
         crate::compile::compile_with_overrides(&self.src, Some(&self.spec_dir), overrides)
     }
 
+    pub fn compile_with_trace(
+        &self,
+        overrides: &crate::verify::VerifyOverrides,
+        trace_req: Option<&crate::verify::TraceRequest>,
+    ) -> crate::compile::CompiledWithTrace {
+        crate::compile::compile_with_trace(&self.src, Some(&self.spec_dir), overrides, trace_req)
+    }
+
+    pub fn spec_digest_from_includes(
+        &self,
+        included_files: &std::collections::BTreeMap<String, String>,
+    ) -> String {
+        crate::verify::compute_spec_digest(&self.spec_rel, &self.src.text, included_files)
+    }
+
+    pub fn spec_digest(&self, model: &crate::sema::SemanticModel) -> String {
+        crate::verify::compute_spec_digest(&self.spec_rel, &self.src.text, &model.included_files)
+    }
+
     /// Parse and type-check without running exhaustive verification (used by `meta sim` and `meta trace`).
     pub fn analyze(&self) -> Result<crate::sema::SemanticModel, Vec<crate::diag::Diagnostic>> {
         let parsed = crate::syntax::parse(&self.src.text);

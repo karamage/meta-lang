@@ -1,0 +1,88 @@
+// Executable regression scenarios, reachability witnesses, and reproducible traces:
+//
+//   meta verify examples/scenarios/escrow_scenarios.meta
+//   meta trace  examples/scenarios/escrow_scenarios.meta --scenario DisputeFreezesFunds
+//   meta verify examples/scenarios/escrow_scenarios.meta --machine Escrow --goal SettledAfterDispute --trace-out dispute.trace.json
+//   meta trace  examples/scenarios/escrow_scenarios.meta --replay dispute.trace.json
+
+type Status = Open | Funded | Disputed | Released | Refunded
+type Cents = Int where self >= 0 and self <= 10_000
+
+spec escrow_scenarios {
+  tier standard
+
+  req ESC-SCENARIO "Disputes freeze payouts and settle via refund" {
+    machine Escrow {
+      state {
+        status: Status,
+        held: Cents,
+      }
+
+      init {
+        status: Open,
+        held: 0,
+      }
+
+      terminal {
+        status in [Released, Refunded]
+      }
+
+      invariant Conservation {
+        status in [Funded, Disputed] iff held > 0
+      }
+
+      reachable SettledAfterDispute {
+        status == Refunded and held == 0
+      }
+
+      action deposit(amount: Int where self in [100, 2_500]) {
+        require status == Open
+        step {
+          status = Funded
+          held = amount
+        }
+      }
+
+      action dispute() {
+        require status == Funded
+        step {
+          status = Disputed
+        }
+      }
+
+      action release() {
+        require status == Funded
+        step {
+          status = Released
+          held = 0
+        }
+        ensure status == Released
+      }
+
+      fair action refund() {
+        require status in [Funded, Disputed]
+        step {
+          status = Refunded
+          held = 0
+        }
+      }
+
+      scenario DisputeFreezesFunds {
+        call deposit(amount: 100)
+        expect status == Funded and held == 100
+        call dispute()
+        reject release()
+        expect status == Disputed and held == 100
+        call refund()
+        expect status == Refunded and held == 0
+      }
+
+      scenario LargeDepositReleases {
+        call deposit(amount: 2_500)
+        expect status == Funded and held == 2_500
+        call release()
+        expect status == Released and held == 0
+      }
+    }
+  }
+}

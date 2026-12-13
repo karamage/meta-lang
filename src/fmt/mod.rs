@@ -7,6 +7,7 @@
 //! preserved.
 
 mod arch;
+mod formal;
 mod json;
 
 use crate::diag::{Diagnostic, Source, Span};
@@ -871,6 +872,10 @@ impl<'a> Printer<'a> {
                 "expect {}\n",
                 crate::syntax::pretty::quant_expect(ex)
             ));
+        }
+
+        for sc in &m.scenarios {
+            self.scenario_decl(sc);
         }
 
         if let Some(v) = &m.verify_cfg {

@@ -416,3 +416,157 @@ impl Parser<'_> {
     // Static, Architecture, JSON & Command Gate Checks
     // ========================================================================
 }
+
+/// Parsed explicit action invocation: `action(k1: expr1, ...)` with optional
+/// `[c1=expr1, ...]` choice bindings.
+#[derive(Clone, Debug)]
+pub struct ParsedActionCall {
+    pub action: String,
+    pub args: Vec<(String, Expr)>,
+    pub choices: Vec<(String, Expr)>,
+}
+
+/// Parse a standalone expression string using the full expression parser.
+pub fn parse_expr_str(src: &str) -> Result<Expr, Vec<Diagnostic>> {
+    let lexed = lex(src);
+    let mut p = Parser {
+        src,
+        tokens: lexed.tokens,
+        pos: 0,
+        diags: lexed.diagnostics,
+        no_in: false,
+        no_fat_arrow: false,
+    };
+    let expr = p.parse_expr();
+    if !p.at_eof() {
+        let tok = p.cur().clone();
+        p.diags.push(Diagnostic::error(
+            "E0039",
+            format!("unexpected trailing token {}", tok.kind.describe()),
+            tok.span,
+        ));
+    }
+    if p.diags.iter().any(Diagnostic::is_error) {
+        return Err(p.diags);
+    }
+    expr.ok_or(p.diags)
+}
+
+/// Parse an explicit action call such as `pick(x: 8)` or `step_act(a: 1) [k=2]`.
+/// Returns `Ok(None)` for bare names/prefixes without `(...)` (e.g. `deposit`)
+/// or multi-step labels containing `.` or `crashes` so guided prefix matching
+/// continues to work.
+pub fn parse_action_call_str(src: &str) -> Result<Option<ParsedActionCall>, String> {
+    let trimmed = src.trim();
+    if !trimmed.contains('(') {
+        return Ok(None);
+    }
+    let lexed = lex(trimmed);
+    if let Some(err) = lexed.diagnostics.iter().find(|d| d.is_error()) {
+        return Err(err.message.clone());
+    }
+    let mut p = Parser {
+        src: trimmed,
+        tokens: lexed.tokens,
+        pos: 0,
+        diags: lexed.diagnostics,
+        no_in: false,
+        no_fat_arrow: false,
+    };
+    let TokenKind::Ident(action) = p.cur().kind.clone() else {
+        return Ok(None);
+    };
+    p.bump();
+    if p.cur().kind != TokenKind::LParen {
+        return Ok(None);
+    }
+    p.bump(); // `(`
+    let mut args = Vec::new();
+    while !p.at_eof() && p.cur().kind != TokenKind::RParen {
+        let Some(k) = p.parse_ident("an argument name") else {
+            let msg = p
+                .diags
+                .first()
+                .map(|d| d.message.clone())
+                .unwrap_or_else(|| "expected named argument `name: value`".into());
+            return Err(msg);
+        };
+        if p.cur().kind != TokenKind::Colon {
+            return Err(format!(
+                "expected `:` after argument name `{}` in `{trimmed}`",
+                k.name
+            ));
+        }
+        p.bump();
+        let Some(val_expr) = p.parse_expr() else {
+            let msg = p
+                .diags
+                .first()
+                .map(|d| d.message.clone())
+                .unwrap_or_else(|| format!("expected expression for argument `{}`", k.name));
+            return Err(msg);
+        };
+        args.push((k.name, val_expr));
+        if p.cur().kind == TokenKind::Comma {
+            p.bump();
+        } else {
+            break;
+        }
+    }
+    if p.cur().kind != TokenKind::RParen {
+        return Err(format!("expected `)` in action call `{trimmed}`"));
+    }
+    p.bump(); // `)`
+
+    // Multi-step suffix like `.step_label` or `crashes before ...` falls back to label matching.
+    if matches!(p.cur().kind, TokenKind::Dot)
+        || matches!(&p.cur().kind, TokenKind::Ident(w) if w == "crashes")
+    {
+        return Ok(None);
+    }
+
+    let mut choices = Vec::new();
+    if p.cur().kind == TokenKind::LBracket {
+        p.bump(); // `[`
+        while !p.at_eof() && p.cur().kind != TokenKind::RBracket {
+            let Some(k) = p.parse_ident("a choice variable name") else {
+                return Err(format!("expected choice binding in `{trimmed}`"));
+            };
+            if p.cur().kind != TokenKind::Eq {
+                return Err(format!(
+                    "expected `=` after choice variable `{}` in `{trimmed}`",
+                    k.name
+                ));
+            }
+            p.bump();
+            let Some(val_expr) = p.parse_expr() else {
+                return Err(format!("expected expression for choice `{}`", k.name));
+            };
+            choices.push((k.name, val_expr));
+            if p.cur().kind == TokenKind::Comma {
+                p.bump();
+            } else {
+                break;
+            }
+        }
+        if p.cur().kind != TokenKind::RBracket {
+            return Err(format!("expected `]` in action call `{trimmed}`"));
+        }
+        p.bump();
+    }
+
+    if !p.at_eof() {
+        return Err(format!(
+            "unexpected trailing token `{}` in action call `{trimmed}`",
+            p.cur().kind.describe()
+        ));
+    }
+    if let Some(err) = p.diags.iter().find(|d| d.is_error()) {
+        return Err(err.message.clone());
+    }
+    Ok(Some(ParsedActionCall {
+        action,
+        args,
+        choices,
+    }))
+}

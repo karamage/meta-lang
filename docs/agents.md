@@ -71,7 +71,7 @@ meta doctor                       # Read-only health check of Git, spec, lock, w
 
 ### MCP
 
-`meta mcp` is a stdio MCP server with 15 tools: `meta_map`, `meta_contract`, `meta_check` (supports `strict`, `only_new`, `static_only`), `meta_verify`, `meta_inspect` (supports `snippets`), `meta_reconcile`, `meta_scan` (supports `anchors`), `meta_diff`, `meta_history`, `meta_index_overview` (chunked whole-index delivery: follow `next_cursor` with the same `index_sha`; a change mid-delivery restarts at chunk 0), `meta_index_plan`, `meta_index_update` (all-or-nothing batch), `meta_index_search`, `meta_index_impact` and `meta_index_status`. Each tool runs the `meta` binary itself, so results match the CLI, CI and the Stop hook exactly. The SessionStart hook also injects the whole index when it fits in 8,000 tokens.
+`meta mcp` is a stdio MCP server with 17 tools: `meta_map`, `meta_contract`, `meta_check` (supports `strict`, `only_new`, `static_only`), `meta_verify`, `meta_sim` (supports `observe`, `stop_on_hit`, `runs`, `steps`, `seed`), `meta_trace` (supports `steps`, `replay`, `scenario`, `validate_log`, `extend`), `meta_inspect` (supports `snippets`), `meta_reconcile`, `meta_scan` (supports `anchors`), `meta_diff`, `meta_history`, `meta_index_overview` (chunked whole-index delivery: follow `next_cursor` with the same `index_sha`; a change mid-delivery restarts at chunk 0), `meta_index_plan`, `meta_index_update` (all-or-nothing batch), `meta_index_search`, `meta_index_impact` and `meta_index_status`. Each tool runs the `meta` binary itself, so results match the CLI, CI and the Stop hook exactly. The SessionStart hook also injects the whole index when it fits in 8,000 tokens.
 
 ## Claude Code
 

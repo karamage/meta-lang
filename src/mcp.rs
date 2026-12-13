@@ -232,6 +232,61 @@ impl Server {
                 &self.spec_positional("verify", &["--format".into(), "agent".into()]),
                 None,
             ),
+            "meta_sim" => {
+                let mut extra = vec!["--format".to_string(), "json".into()];
+                if let Some(m) = s("machine") {
+                    extra.push("--machine".into());
+                    extra.push(m);
+                }
+                if let Some(r) = n("runs") {
+                    extra.push("--runs".into());
+                    extra.push(r.to_string());
+                }
+                if let Some(st) = n("steps") {
+                    extra.push("--steps".into());
+                    extra.push(st.to_string());
+                }
+                if let Some(sd) = n("seed") {
+                    extra.push("--seed".into());
+                    extra.push(sd.to_string());
+                }
+                if let Some(obs) = s("observe") {
+                    extra.push("--observe".into());
+                    extra.push(obs);
+                }
+                if args.get("stop_on_hit").and_then(Value::as_bool) == Some(true) {
+                    extra.push("--stop-on-hit".into());
+                }
+                self.run(&self.spec_positional("sim", &extra), None)
+            }
+            "meta_trace" => {
+                let mut extra = vec!["--format".to_string(), "json".into()];
+                if let Some(m) = s("machine") {
+                    extra.push("--machine".into());
+                    extra.push(m);
+                }
+                if let Some(steps) = s("steps") {
+                    extra.push("--steps".into());
+                    extra.push(steps);
+                }
+                if let Some(replay) = s("replay") {
+                    extra.push("--replay".into());
+                    extra.push(replay);
+                }
+                if let Some(sc) = s("scenario") {
+                    extra.push("--scenario".into());
+                    extra.push(sc);
+                }
+                if let Some(log) = s("validate_log") {
+                    extra.push("--validate-log".into());
+                    extra.push(log);
+                }
+                if let Some(ext) = n("extend") {
+                    extra.push("--extend".into());
+                    extra.push(ext.to_string());
+                }
+                self.run(&self.spec_positional("trace", &extra), None)
+            }
             "meta_inspect" => {
                 let mut a = vec!["--no-color".to_string(), "inspect".into(), need("id")?];
                 if let Some(t) = n("max_tokens") {
@@ -499,6 +554,32 @@ pub fn tools() -> Vec<Value> {
             "annotations": { "readOnlyHint": true },
         }),
         json!({
+            "name": "meta_sim",
+            "description": "Run deterministic Monte Carlo simulations of a state machine with optional `reachable` goal observation (`--observe`, `--stop-on-hit`).",
+            "inputSchema": obj(json!({
+                "machine": { "type": "string", "description": "Machine name to simulate." },
+                "runs": { "type": "integer", "minimum": 1, "description": "Number of independent random runs." },
+                "steps": { "type": "integer", "minimum": 1, "description": "Maximum steps per run." },
+                "seed": { "type": "integer", "minimum": 0, "description": "Deterministic PRNG seed." },
+                "observe": { "type": "string", "description": "Named `reachable` goal to observe across runs." },
+                "stop_on_hit": { "type": "boolean", "description": "Stop on the first run satisfying `observe` (exit 1 if never reached)." }
+            }), &[]),
+            "annotations": { "readOnlyHint": true },
+        }),
+        json!({
+            "name": "meta_trace",
+            "description": "Run a guided trace, strictly replay a `meta-trace/v1` file (`replay`), run a named `scenario`, or offline-validate a recorded `meta-machine/v1` log (`validate_log`).",
+            "inputSchema": obj(json!({
+                "machine": { "type": "string", "description": "Machine name to trace." },
+                "steps": { "type": "string", "description": "Comma-separated action steps to execute." },
+                "replay": { "type": "string", "description": "Path to a saved `meta-trace/v1` trace file to strictly replay." },
+                "scenario": { "type": "string", "description": "Named `scenario` block inside the machine to run." },
+                "validate_log": { "type": "string", "description": "Path to a recorded `meta-machine/v1` conformance log to validate offline." },
+                "extend": { "type": "integer", "minimum": 0, "description": "Explore N additional steps beyond the trace." }
+            }), &[]),
+            "annotations": { "readOnlyHint": true },
+        }),
+        json!({
             "name": "meta_inspect",
             "description": "Inspect a component, ADR, requirement, or formal model within a token budget.",
             "inputSchema": obj(json!({
@@ -741,7 +822,9 @@ mod tests {
         assert!(names.contains(&"meta_scan"));
         assert!(names.contains(&"meta_diff"));
         assert!(names.contains(&"meta_history"));
-        assert_eq!(names.len(), 15);
+        assert!(names.contains(&"meta_sim"));
+        assert!(names.contains(&"meta_trace"));
+        assert_eq!(names.len(), 17);
     }
 
     #[test]

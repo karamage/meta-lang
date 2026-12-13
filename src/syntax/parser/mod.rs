@@ -6,7 +6,7 @@ use crate::syntax::ast::*;
 use crate::syntax::lexer::{lex, Token, TokenKind};
 
 mod arch;
-mod expr;
+pub(crate) mod expr;
 mod formal;
 mod gate;
 
@@ -91,6 +91,7 @@ const MACHINE_ITEMS: &[&str] = &[
     "fair",
     "strong",
     "fault",
+    "scenario",
     "verify",
     "bind",
 ];

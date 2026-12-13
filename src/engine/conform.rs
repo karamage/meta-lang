@@ -2,10 +2,13 @@
 //! `decision` tables and `machine` state machines, featuring dynamic
 //! model-guided stateful trace shrinking.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
+use crate::engine::log_validate::{
+    fmt_args, validate_response_against_machine, ConformanceLog, FailureKind, CONFORM_LOG_SCHEMA_V1,
+};
 use crate::engine::process::{self, strip_ansi, Invocation};
 use crate::engine::{CommandOutput, Finding, Outcome};
 use rayon::prelude::*;
@@ -14,8 +17,6 @@ use crate::ir::{fill_placeholders, DecisionConformPlan, MachineConformPlan, Prot
 use crate::sema::eval::sample_type_domain;
 use crate::sema::{satisfies_type, SemanticModel, Ty, Val};
 use crate::style::plural;
-use crate::syntax::pretty;
-use crate::verify::machine::{atomic_successors, eval_action_expr};
 use crate::verify::{DecisionVector, TraceStep, VerifiedMachine};
 
 pub(super) fn check_decision_conform(
@@ -162,10 +163,13 @@ struct RawCall {
 }
 
 struct TraceFailure {
+    kind: FailureKind,
     failed_step_idx: usize,
     reason: String,
     rendered_steps: Vec<String>,
     cmd_output: Box<CommandOutput>,
+    request_json: serde_json::Value,
+    response_json: Option<serde_json::Value>,
 }
 
 struct TraceEnv<'a> {
@@ -183,6 +187,7 @@ pub(super) fn check_machine_conform(
     check_line: usize,
     plan: &MachineConformPlan,
     model: &SemanticModel,
+    save_failure: Option<&Path>,
 ) -> Outcome {
     let cwd = match &plan.run.cwd {
         Some(d) => root.join(d),
@@ -237,7 +242,7 @@ pub(super) fn check_machine_conform(
         ));
     };
 
-    let (calls, fail) = shrink(original, initial_fail, &env);
+    let (calls, fail) = shrink(original, *initial_fail, &env);
     let from = original.len();
     let shrunk = if calls.len() < from {
         format!(
@@ -248,7 +253,47 @@ pub(super) fn check_machine_conform(
     } else {
         format!("{from} step{}", plural(from))
     };
-    let finding = Finding::at(spec_rel, Some(check_line), None, fail.reason)
+
+    let mut reason = fail.reason;
+    if let Some(save_path) = save_failure {
+        if plan.protocol == Protocol::Json {
+            if let Some(resp_json) = &fail.response_json {
+                let log = ConformanceLog {
+                    schema: CONFORM_LOG_SCHEMA_V1.to_string(),
+                    machine: plan.machine.name.clone(),
+                    req_id: plan.machine.req_id.clone(),
+                    trace_label: Some(label.to_string()),
+                    failure_kind: Some(fail.kind),
+                    failed_step: Some(fail.failed_step_idx + 1),
+                    request: fail.request_json.clone(),
+                    response: resp_json.clone(),
+                };
+                if let Some(parent) = save_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                let json =
+                    serde_json::to_string_pretty(&log).expect("ConformanceLog serializes") + "\n";
+                match std::fs::write(save_path, json) {
+                    Ok(()) => {
+                        reason.push_str(&format!(
+                            " (saved conformance log to {})",
+                            save_path.display()
+                        ));
+                    }
+                    Err(e) => {
+                        reason.push_str(&format!(
+                            " (failed to save conformance log to {}: {e})",
+                            save_path.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let finding = Finding::at(spec_rel, Some(check_line), None, reason)
         .snippet(fail.rendered_steps.join("\n"));
     Outcome::fail(
         format!(
@@ -262,19 +307,22 @@ pub(super) fn check_machine_conform(
 
 /// Model-guided delta debugging: cut the trace at the failing step, delete
 /// steps that are not needed to reproduce, then shrink integer arguments.
-/// Every candidate is replayed against the implementation, and the model
-/// re-derives which steps should be accepted, so the result stays a genuine
-/// counterexample.
+/// Only candidates that reproduce the same [`FailureKind`] are accepted, so
+/// timeouts or broken responses never masquerade as the original model bug.
 fn shrink(
     original: &[RawCall],
     initial: TraceFailure,
     env: &TraceEnv<'_>,
 ) -> (Vec<RawCall>, TraceFailure) {
     const MAX_PROBES: usize = 64;
+    let target_kind = initial.kind;
     let probes = std::cell::Cell::new(0usize);
     let try_calls = |c: &[RawCall]| -> Option<TraceFailure> {
         probes.set(probes.get() + 1);
-        execute_and_verify_trace(c, env).err()
+        match execute_and_verify_trace(c, env).err() {
+            Some(f) if f.kind == target_kind => Some(*f),
+            _ => None,
+        }
     };
     let cut = |c: &[RawCall], f: &TraceFailure| c[..=f.failed_step_idx.min(c.len() - 1)].to_vec();
 
@@ -351,15 +399,7 @@ fn shrink(
     (best, best_fail)
 }
 
-fn execute_and_verify_trace(calls: &[RawCall], env: &TraceEnv<'_>) -> Result<(), TraceFailure> {
-    let TraceEnv {
-        machine,
-        protocol,
-        run,
-        cwd,
-        timeout,
-        model,
-    } = *env;
+fn build_request_payload(machine_name: &str, calls: &[RawCall]) -> serde_json::Value {
     let steps_json: Vec<serde_json::Value> = calls
         .iter()
         .map(|c| {
@@ -373,36 +413,49 @@ fn execute_and_verify_trace(calls: &[RawCall], env: &TraceEnv<'_>) -> Result<(),
             })
         })
         .collect();
-
-    let payload = serde_json::json!({
+    serde_json::json!({
         "protocol": "meta-machine/v1",
-        "machine": machine.name,
+        "machine": machine_name,
         "steps": steps_json,
-    });
-    let payload_str = serde_json::to_string(&payload).expect("json");
+    })
+}
 
-    let (actual_cmd, stdin_opt) = match protocol {
-        Protocol::Json => (run.cmd.clone(), Some(payload_str)),
+fn invoke_machine_driver(
+    payload: &serde_json::Value,
+    env: &TraceEnv<'_>,
+) -> (String, process::Output) {
+    let payload_str = serde_json::to_string(payload).expect("json");
+    let (actual_cmd, stdin_opt) = match env.protocol {
+        Protocol::Json => (env.run.cmd.clone(), Some(payload_str)),
         Protocol::Cli => {
-            if run.cmd.contains("{trace}") {
+            if env.run.cmd.contains("{trace}") {
                 let vars = vec![("trace".to_string(), payload_str)];
-                (fill_placeholders(&run.cmd, &vars, true), None)
+                (fill_placeholders(&env.run.cmd, &vars, true), None)
             } else {
-                (run.cmd.clone(), Some(payload_str))
+                (env.run.cmd.clone(), Some(payload_str))
             }
         }
     };
-
     let out = process::run(&Invocation {
         cmd: &actual_cmd,
-        cwd,
-        env: &run.env,
+        cwd: env.cwd,
+        env: &env.run.env,
         stdin: stdin_opt.as_deref(),
-        timeout,
+        timeout: env.timeout,
     });
+    (actual_cmd, out)
+}
+
+fn execute_and_verify_trace(
+    calls: &[RawCall],
+    env: &TraceEnv<'_>,
+) -> Result<(), Box<TraceFailure>> {
+    let payload = build_request_payload(&env.machine.name, calls);
+    let (actual_cmd, out) = invoke_machine_driver(&payload, env);
 
     if out.code != Some(0) || out.timed_out || out.spawn_error.is_some() {
-        return Err(TraceFailure {
+        return Err(Box::new(TraceFailure {
+            kind: FailureKind::DriverError,
             failed_step_idx: calls.len().saturating_sub(1),
             reason: format!(
                 "conformance driver `{actual_cmd}` failed ({})",
@@ -410,298 +463,49 @@ fn execute_and_verify_trace(calls: &[RawCall], env: &TraceEnv<'_>) -> Result<(),
             ),
             rendered_steps: vec![format!("driver exited abnormally: {}", out.describe_exit())],
             cmd_output: Box::new(super::command_output(&actual_cmd, &out)),
-        });
+            request_json: payload,
+            response_json: None,
+        }));
     }
 
     let resp: serde_json::Value =
-        super::json_check::parse_document(out.stdout.trim()).map_err(|e| TraceFailure {
-            failed_step_idx: calls.len().saturating_sub(1),
-            reason: format!("conformance driver returned invalid JSON: {e}"),
-            rendered_steps: vec![format!("stdout: {}", out.stdout.trim())],
-            cmd_output: Box::new(super::command_output(&actual_cmd, &out)),
+        super::json_check::parse_document(out.stdout.trim()).map_err(|e| {
+            Box::new(TraceFailure {
+                kind: FailureKind::InvalidResponse,
+                failed_step_idx: calls.len().saturating_sub(1),
+                reason: format!("conformance driver returned invalid JSON: {e}"),
+                rendered_steps: vec![format!("stdout: {}", out.stdout.trim())],
+                cmd_output: Box::new(super::command_output(&actual_cmd, &out)),
+                request_json: payload.clone(),
+                response_json: None,
+            })
         })?;
 
-    let state_ty = Ty::AnonRecord(machine.state_fields.iter().cloned().collect());
+    let call_pairs: Vec<(String, Vec<(String, Val)>)> = calls
+        .iter()
+        .map(|c| (c.action.clone(), c.args.clone()))
+        .collect();
 
-    // Optional `init` check if driver reports initial state
-    if let Some(init_json) = resp.get("init") {
-        let Val::Record(sut_init) =
-            Val::from_json(init_json, &state_ty, model).map_err(|e| TraceFailure {
-                failed_step_idx: 0,
-                reason: format!("ill-typed `init` state from driver: {e}"),
-                rendered_steps: vec![format!("init JSON: {init_json}")],
-                cmd_output: Box::new(super::command_output(&actual_cmd, &out)),
-            })?
-        else {
-            unreachable!()
-        };
-        if sut_init != machine.init_state {
-            return Err(TraceFailure {
-                failed_step_idx: 0,
-                reason: format!(
-                    "SUT `init` state does not match spec: expected {}, got {}",
-                    fmt_state(&machine.init_state),
-                    fmt_state(&sut_init)
-                ),
-                rendered_steps: vec![format!(
-                    "init -> EXPECTED {}, ACTUAL {}",
-                    fmt_state(&machine.init_state),
-                    fmt_state(&sut_init)
-                )],
-                cmd_output: Box::new(super::command_output(&actual_cmd, &out)),
-            });
-        }
-    }
-
-    let Some(resp_steps) = resp.get("steps").and_then(|s| s.as_array()) else {
-        return Err(TraceFailure {
-            failed_step_idx: calls.len().saturating_sub(1),
-            reason: "driver JSON response is missing `\"steps\": [...]` array".into(),
-            rendered_steps: vec![format!("response: {resp}")],
+    validate_response_against_machine(
+        &env.machine.decl,
+        &env.machine.state_fields,
+        &env.machine.init_state,
+        &call_pairs,
+        &resp,
+        env.model,
+    )
+    .map(|_| ())
+    .map_err(|vf| {
+        Box::new(TraceFailure {
+            kind: vf.kind,
+            failed_step_idx: vf.failed_step_idx,
+            reason: vf.reason,
+            rendered_steps: vf.rendered_steps,
             cmd_output: Box::new(super::command_output(&actual_cmd, &out)),
-        });
-    };
-
-    if resp_steps.len() != calls.len() {
-        return Err(TraceFailure {
-            failed_step_idx: resp_steps.len().min(calls.len().saturating_sub(1)),
-            reason: format!(
-                "driver returned {} step result(s) for {} sent step(s)",
-                resp_steps.len(),
-                calls.len()
-            ),
-            rendered_steps: Vec::new(),
-            cmd_output: Box::new(super::command_output(&actual_cmd, &out)),
-        });
-    }
-
-    let mut cur_state = machine.init_state.clone();
-    let mut rendered = vec![format!("0. init -> {}", fmt_state(&cur_state))];
-
-    for (idx, (call, step_json)) in calls.iter().zip(resp_steps.iter()).enumerate() {
-        let step_no = idx + 1;
-        let call_str = format!("{}({})", call.action, fmt_args(&call.args));
-        let Some(act_decl) = machine
-            .decl
-            .actions
-            .iter()
-            .find(|a| a.name.name == call.action)
-        else {
-            continue;
-        };
-
-        let failure = |why: String| TraceFailure {
-            failed_step_idx: idx,
-            reason: format!("step {step_no} ({call_str}): {why}"),
-            rendered_steps: rendered.clone(),
-            cmd_output: Box::new(super::command_output(&actual_cmd, &out)),
-        };
-        let sut_ok = step_json
-            .get("ok")
-            .and_then(|v| v.as_bool())
-            .ok_or_else(|| failure("expected a Boolean 'ok' field".into()))?;
-
-        // Diagnose an illegal acceptance or rejection before inspecting its state.
-        let atomic = (!act_decl.steps.is_empty())
-            .then(|| atomic_successors(act_decl, &cur_state, &call.args, model))
-            .transpose()
-            .map_err(&failure)?;
-        let guard_holds = match &atomic {
-            Some(nexts) => !nexts.is_empty(),
-            None => match &act_decl.require {
-                Some(req) => {
-                    eval_action_expr(req, &cur_state, &call.args, None, model).map_err(failure)?
-                        == Val::Bool(true)
-                }
-                None => true,
-            },
-        };
-        if !guard_holds && sut_ok {
-            let guard = act_decl
-                .require
-                .as_ref()
-                .map(pretty::expr_top)
-                .unwrap_or_default();
-
-            rendered.push(format!(
-                    "{step_no}. {call_str} -> accepted, but `require {guard}` is false here; expected a rejection"
-                ));
-            return Err(TraceFailure {
-                    failed_step_idx: idx,
-                    reason: format!(
-                        "step {step_no}: the implementation accepted `{call_str}` although `require {guard}` is false in {}",
-                        fmt_state(&cur_state)
-                    ),
-                    rendered_steps: rendered,
-                    cmd_output: Box::new(super::command_output(&actual_cmd, &out)),
-                });
-        }
-        // `require` holds: SUT must accept (`ok: true`) and return a valid post-state!
-        if guard_holds && !sut_ok {
-            let err_detail = step_json
-                .get("error")
-                .and_then(|e| e.as_str())
-                .unwrap_or("ok: false");
-            rendered.push(format!(
-                "{step_no}. {call_str} -> rejected ({err_detail}), but its `require` holds; expected ok"
-            ));
-            return Err(TraceFailure {
-                failed_step_idx: idx,
-                reason: format!(
-                    "step {step_no}: the implementation rejected `{call_str}` ({err_detail}) although its `require` holds in {}",
-                    fmt_state(&cur_state)
-                ),
-                rendered_steps: rendered,
-                cmd_output: Box::new(super::command_output(&actual_cmd, &out)),
-            });
-        }
-
-        let sut_state_opt = step_json
-            .get("state")
-            .map(|sj| Val::from_json(sj, &state_ty, model))
-            .transpose()
-            .map_err(|e| {
-                let mut r = rendered.clone();
-                r.push(format!("{step_no}. {call_str} -> ill-typed state ({e})"));
-                TraceFailure {
-                    failed_step_idx: idx,
-                    reason: format!("step {step_no} (`{call_str}`): ill-typed `state` JSON: {e}"),
-                    rendered_steps: r,
-                    cmd_output: Box::new(super::command_output(&actual_cmd, &out)),
-                }
-            })?
-            .and_then(|v| match v {
-                Val::Record(m) => Some(m),
-                _ => None,
-            });
-
-        if !guard_holds {
-            if let Some(ref s_after) = sut_state_opt {
-                if s_after != &cur_state {
-                    rendered.push(format!(
-                        "{step_no}. {call_str} -> rejected (`ok: false`) BUT mutated state to {} (expected unchanged {})",
-                        fmt_state(s_after),
-                        fmt_state(&cur_state)
-                    ));
-                    return Err(TraceFailure {
-                        failed_step_idx: idx,
-                        reason: format!(
-                            "state mutated on rejected action at step {step_no}: `{call_str}` changed state despite `ok: false`"
-                        ),
-                        rendered_steps: rendered,
-                        cmd_output: Box::new(super::command_output(&actual_cmd, &out)),
-                    });
-                }
-            }
-            rendered.push(format!(
-                "{step_no}. {call_str} -> rejected (guard false, state unchanged)"
-            ));
-            continue;
-        }
-
-        let Some(next_sut) = sut_state_opt else {
-            rendered.push(format!(
-                "{step_no}. {call_str} -> missing `state` object on `ok: true` response"
-            ));
-            return Err(TraceFailure {
-                failed_step_idx: idx,
-                reason: format!("step {step_no} (`{call_str}`) omitted `state` in response"),
-                rendered_steps: rendered,
-                cmd_output: Box::new(super::command_output(&actual_cmd, &out)),
-            });
-        };
-
-        // Field refinements were validated during decoding. Check invariants next.
-        for inv in &machine.decl.invariants {
-            let holds = eval_action_expr(&inv.expr, &next_sut, &[], None, model)
-                .map(|v| v == Val::Bool(true))
-                .unwrap_or(false);
-            if !holds {
-                rendered.push(format!(
-                    "{step_no}. {call_str} -> {} (VIOLATES invariant `{}`)",
-                    fmt_state(&next_sut),
-                    inv.name.name
-                ));
-                return Err(TraceFailure {
-                    failed_step_idx: idx,
-                    reason: format!(
-                        "invariant `{}` violated at step {step_no} after `{call_str}`",
-                        inv.name.name
-                    ),
-                    rendered_steps: rendered,
-                    cmd_output: Box::new(super::command_output(&actual_cmd, &out)),
-                });
-            }
-        }
-
-        // Check `ensure` postcondition
-        if let Some(ens) = &act_decl.ensure {
-            let holds = eval_action_expr(ens, &cur_state, &call.args, Some(&next_sut), model)
-                .map(|v| v == Val::Bool(true))
-                .unwrap_or(false);
-            if !holds {
-                rendered.push(format!(
-                    "{step_no}. {call_str} -> {} (VIOLATES `ensure` postcondition)",
-                    fmt_state(&next_sut)
-                ));
-                return Err(TraceFailure {
-                    failed_step_idx: idx,
-                    reason: format!(
-                        "`ensure` postcondition of `{}` violated at step {step_no}",
-                        act_decl.name.name
-                    ),
-                    rendered_steps: rendered,
-                    cmd_output: Box::new(super::command_output(&actual_cmd, &out)),
-                });
-            }
-        }
-
-        // Check `step { ... }` transition equality (allowing any valid `choose` branch)
-        if let Some(expected_nexts) = &atomic {
-            if !expected_nexts.is_empty() && !expected_nexts.iter().any(|e| e == &next_sut) {
-                let expected_next = &expected_nexts[0];
-                let diffs: Vec<String> = expected_next
-                    .iter()
-                    .filter_map(|(k, want)| {
-                        let got = next_sut.get(k)?;
-                        (got != want).then(|| {
-                            format!("`{k}` expected {}, got {}", want.display(), got.display())
-                        })
-                    })
-                    .collect();
-                let exp_desc = if expected_nexts.len() == 1 {
-                    fmt_state(expected_next)
-                } else {
-                    format!(
-                        "one of {} valid states (e.g. {})",
-                        expected_nexts.len(),
-                        fmt_state(expected_next)
-                    )
-                };
-                rendered.push(format!(
-                    "{step_no}. {call_str} -> EXPECTED {exp_desc}, ACTUAL {}",
-                    fmt_state(&next_sut)
-                ));
-                return Err(TraceFailure {
-                    failed_step_idx: idx,
-                    reason: format!(
-                        "state mismatch at step {step_no} (`{call_str}`): {}",
-                        diffs.join("; ")
-                    ),
-                    rendered_steps: rendered,
-                    cmd_output: Box::new(super::command_output(&actual_cmd, &out)),
-                });
-            }
-        }
-
-        rendered.push(format!(
-            "{step_no}. {call_str} -> ok {}",
-            fmt_state(&next_sut)
-        ));
-        cur_state = next_sut;
-    }
-
-    Ok(())
+            request_json: payload,
+            response_json: Some(resp),
+        })
+    })
 }
 
 fn shrink_int_candidates(n: i64) -> Vec<i64> {
@@ -717,20 +521,4 @@ fn shrink_int_candidates(n: i64) -> Vec<i64> {
         out.push(n + 1);
     }
     out
-}
-
-fn fmt_args(args: &[(String, Val)]) -> String {
-    args.iter()
-        .map(|(k, v)| format!("{k}: {}", v.display()))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn fmt_state(state: &BTreeMap<String, Val>) -> String {
-    let inner = state
-        .iter()
-        .map(|(k, v)| format!("{k}: {}", v.display()))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("{{ {inner} }}")
 }

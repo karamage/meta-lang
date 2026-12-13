@@ -933,6 +933,7 @@ pub(super) fn compute_base_finding_keys(
             strict: false,
             only_new: false,
             skip_exec: true,
+            save_failure: None,
         },
     );
     let _ = std::fs::remove_dir_all(&tmp);
