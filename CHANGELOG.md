@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.2] - 2026-12-13
 
 Quint-inspired verification semantics hardening, reproducible typed traces, simulation goal observation, ADR-015 ITF export, named `scenario` regression tests, offline conformance log validation, and LSP navigation upgrades.
 
@@ -150,6 +150,7 @@ Initial release.
 - Claude Code integration: `meta hook claude-guard` (PreToolUse) and `meta hook claude-stop` (Stop).
 - A reusable GitHub Action and an install script for prebuilt binaries.
 
+[0.2.2]: https://github.com/karamage/meta-lang/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/karamage/meta-lang/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/karamage/meta-lang/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/karamage/meta-lang/compare/v0.1.1...v0.1.2
