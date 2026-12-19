@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+Verification results that say what was checked, how, and under which assumptions; ideas from Anthropic's Rattle research preview, implemented independently in Rust (see [`docs/rattle-integration-plan.md`](docs/rattle-integration-plan.md)).
+
+### Changed (behaviour)
+- **Markov `expect` on an incomplete graph is now indeterminate (`E0544`, exit 2)** instead of passing. A search cut by `depth`/`max_states` or with sampled inputs previously let a missing transition's probability land on the remaining states (a 2-step job reported mean cost 10 against a bound of 15 at `--depth 1`). Machines with weights or costs but no `expect` get `W0544`, no numbers, and `markov_withheld` in the JSON.
+- **Exact cost tails**: the percentile solver no longer stops after 512 steps and renormalises the absorbed mass. `cost(c, pN) <= b` is decided as `P(cost <= b) >= N%` with certified lower and upper bounds; a geometric retry loop with success 1/200 now reports p99 = 919 (it was 490 and passed a bound of 512).
+- **Chain classification by closed classes**: terminating, recurrent and mixed chains are told apart structurally. Mixed chains decide `prob(...)` but report cost metrics as indeterminate; recurrent chains report cost per step (`/step`).
+- Every probability and mean is an interval from a residual-certified first-passage solve; an `expect` passes only when the whole interval satisfies it. All failed `expect`s are reported, not just the first.
+- **TLA+ export is all or nothing per machine**: an untranslatable action (`choose` or `await` in a step, `var` locals) leaves the machine out instead of exporting a different `Next`, and the `\* TLC:` comment lists only emitted invariants and properties. `choose` no longer produces an unbound variable in TLA+ or SMT-LIB. SMT-LIB never encodes division by a value that may be zero.
+- Evaluation errors from function contracts blame the right party: an argument outside a parameter's type points at the call and names the definition; a result outside the return type points at the definition and marks the call.
+
+### Added
+- `meta compile --emit tla|smt2 --coverage-out FILE` (JSON list of emitted, skipped and out-of-scope conditions with reasons) and `--require-complete` (exit 2 on any missing required condition, or when there is nothing to translate).
+- `evidence` object in `meta verify --format json`: CLI version, input digest including recursive `include`s, overrides, and one result per condition (status, method, limits, reasons, effective fairness, threads, crashes, symmetry, quantitative bounds), plus warnings with target ids and positions. The agent format (and MCP `meta_verify`) lists every result not proved outright and every warning.
+- `meta diff` compiles each revision with its own `include`s and reports same-named claims whose meaning changed, changed `assume`s and effective fairness, default fairness, bounds and crash settings (`review_required`), and dropped `proof exhaustive` or proofs that became bounded or sampled (`breaking`). Formatting-only edits produce no items.
+- `scripts/smt-check.py` (z3 answers held to the coverage list) and a second TLC pass in `scripts/tlc-crosscheck.py`: every property `meta verify` proves is checked again as the export states it, with its own `\* TLC:` configuration, and a violated property must make `meta compile` refuse to export. Against TLC 2.x and z3 5.5: 144 cases, 0 mismatches; every SMT obligation of `examples/escrow` is `unsat`.
+- Integration tests that run one spec's vectors and traces against several Escrow implementations, including two that share a bug, and replay saved failures offline.
+
 ## [0.2.2] - 2026-12-13
 
 Quint-inspired verification semantics hardening, reproducible typed traces, simulation goal observation, ADR-015 ITF export, named `scenario` regression tests, offline conformance log validation, and LSP navigation upgrades.

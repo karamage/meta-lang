@@ -254,7 +254,7 @@ meta verify examples/concurrency/retries.meta --machine Worker --goal RetriedTwi
 meta trace  examples/scenarios/escrow_scenarios.meta --scenario DisputeFreezesFunds
 ```
 
-並行競合（[`inventory.meta`](examples/concurrency/inventory.meta)）、ロック順序デッドロック（[`transfers.meta`](examples/concurrency/transfers.meta)）、分散クラッシュ復旧と `N!` 対称性削減（[`cache_recovery.meta`](examples/distributed/cache_recovery.meta)）、時間論理の抜け穴検出（[`ticket_loophole.meta`](examples/distributed/ticket_loophole.meta)）、Markov 連鎖のレイテンシ SLA 検証（[`payment_sla.meta`](examples/performance/payment_sla.meta)）もすべて単一バイナリで動作します。
+並行競合（[`inventory.meta`](examples/concurrency/inventory.meta)）、ロック順序デッドロック（[`transfers.meta`](examples/concurrency/transfers.meta)）、分散クラッシュ復旧と `N!` 対称性削減（[`cache_recovery.meta`](examples/distributed/cache_recovery.meta)）、時間論理の抜け穴検出（[`ticket_loophole.meta`](examples/distributed/ticket_loophole.meta)）、Markov 連鎖のレイテンシ SLA 検証（[`payment_sla.meta`](examples/performance/payment_sla.meta)）もすべて単一バイナリで動作します。Markov の値は根拠付きの区間で判定し、未吸収の確率を捨てて割り直すことはしません。探索が打ち切られたグラフやサンプリングした入力では、`expect` を合格にせず判定不能（`E0544`、終了 2）とします。`meta compile --emit tla|smt2` に `--coverage-out` を付けると変換できた条件・できなかった条件と理由を JSON に書き出し、`--require-complete` で欠落があれば終了 2 にできます。
 
 ---
 
