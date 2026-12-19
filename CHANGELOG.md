@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-19
 
 Verification results that say what was checked, how, and under which assumptions; ideas from Anthropic's Rattle research preview, implemented independently in Rust (see [`docs/rattle-integration-plan.md`](docs/rattle-integration-plan.md)).
 
@@ -169,6 +169,7 @@ Initial release.
 - Claude Code integration: `meta hook claude-guard` (PreToolUse) and `meta hook claude-stop` (Stop).
 - A reusable GitHub Action and an install script for prebuilt binaries.
 
+[0.3.0]: https://github.com/karamage/meta-lang/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/karamage/meta-lang/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/karamage/meta-lang/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/karamage/meta-lang/compare/v0.1.2...v0.2.0
