@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::coverage::{Coverage, Recorder};
 use super::{collect_calls, definition_order, sanitize_ident, REPO_URL};
 use crate::ir::Gate;
 use crate::sema::eval::{explicit_int_bounds, sample_type_domain};
@@ -16,8 +17,9 @@ use crate::verify::VerifiedMachine;
 
 type Tr = Result<String, String>;
 
-pub(super) fn tla(gate: &Gate, spec_rel: &str) -> String {
+pub(super) fn tla(gate: &Gate, spec_rel: &str) -> (String, Coverage) {
     let model = &gate.model;
+    let mut rec = Recorder::default();
     let module = sanitize_ident(&gate.name);
     let mut out = format!(
         "---- MODULE {module} ----\n\\* Generated from {spec_rel} by meta-lang ({REPO_URL})\nEXTENDS Integers, Sequences, FiniteSets, TLC\n\n"
@@ -38,6 +40,11 @@ pub(super) fn tla(gate: &Gate, spec_rel: &str) -> String {
         unavailable: BTreeMap::new(),
     };
     for name in definition_order(model) {
+        let kind = if model.fns.contains_key(&name) {
+            "function"
+        } else {
+            "decision"
+        };
         let def = if let Some(sig) = model.fns.get(&name) {
             let params: Vec<&str> = sig.params.iter().map(|(n, _)| n.as_str()).collect();
             base.expr(&sig.body).map(|body| {
@@ -56,9 +63,13 @@ pub(super) fn tla(gate: &Gate, spec_rel: &str) -> String {
             continue;
         };
         match def {
-            Ok(def) => out.push_str(&def),
+            Ok(def) => {
+                out.push_str(&def);
+                rec.emitted(kind, &name, None, "operator");
+            }
             Err(why) => {
                 out.push_str(&format!("\\* `{name}` not translated: {why}\n"));
+                rec.skipped(kind, &name, None, &why);
                 base.unavailable.insert(name, why);
             }
         }
@@ -71,8 +82,14 @@ pub(super) fn tla(gate: &Gate, spec_rel: &str) -> String {
     for (_, law) in &model.laws {
         let name = &law.name.name;
         match base.expr(&law.body) {
-            Ok(body) => out.push_str(&format!("{name} == {body}\nASSUME {name}\n")),
-            Err(why) => out.push_str(&format!("\\* law {name} not translated: {why}\n")),
+            Ok(body) => {
+                out.push_str(&format!("{name} == {body}\nASSUME {name}\n"));
+                rec.emitted("law", name, None, "assume");
+            }
+            Err(why) => {
+                out.push_str(&format!("\\* law {name} not translated: {why}\n"));
+                rec.skipped("law", name, None, &why);
+            }
         }
     }
     if !model.laws.is_empty() {
@@ -92,14 +109,59 @@ pub(super) fn tla(gate: &Gate, spec_rel: &str) -> String {
             post: false,
             unavailable: base.unavailable.clone(),
         };
-        out.push_str(&cx.machine(vm));
+        out.push_str(&cx.machine(vm, &mut rec));
         out.push('\n');
     }
     if gate.proof.machines.is_empty() {
         out.push_str("\\* No `machine` declarations in this spec.\n");
     }
     out.push_str("====\n");
-    out
+    (out, rec.finish("tla", spec_rel))
+}
+
+/// Record every condition of a machine that is left out as a whole.
+fn skip_machine(rec: &mut Recorder, vm: &VerifiedMachine, why: &str) {
+    let m = Some(vm.name.as_str());
+    let mac = &vm.decl;
+    rec.skipped("machine", &vm.name, None, why);
+    let inherited = format!("machine `{}` not translated", vm.name);
+    for a in &mac.actions {
+        rec.skipped("action", &a.name.name, m, &inherited);
+    }
+    for i in &mac.invariants {
+        rec.skipped("invariant", &i.name.name, m, &inherited);
+    }
+    for p in &mac.properties {
+        rec.skipped("property", &p.name.name, m, &inherited);
+    }
+    for t in &mac.transitions {
+        rec.skipped("transition", &t.name.name, m, &inherited);
+    }
+    for g in &mac.reachables {
+        rec.skipped("reachable", &g.name.name, m, &inherited);
+    }
+    out_of_scope_conditions(rec, vm);
+}
+
+/// Conditions TLA+ does not carry: Markov expectations and scenarios.
+fn out_of_scope_conditions(rec: &mut Recorder, vm: &VerifiedMachine) {
+    let m = Some(vm.name.as_str());
+    for ex in &vm.decl.expects {
+        rec.out_of_scope(
+            "expect",
+            &crate::syntax::pretty::quant_expect(ex),
+            m,
+            "quantitative Markov expectations are decided only by `meta verify`",
+        );
+    }
+    for sc in &vm.decl.scenarios {
+        rec.out_of_scope(
+            "scenario",
+            &sc.name.name,
+            m,
+            "scenarios are regression tests run by `meta verify`",
+        );
+    }
 }
 
 struct Tla<'a> {
@@ -113,106 +175,79 @@ struct Tla<'a> {
 }
 
 impl Tla<'_> {
-    fn machine(&self, vm: &VerifiedMachine) -> String {
+    fn machine(&self, vm: &VerifiedMachine, rec: &mut Recorder) -> String {
         let p = &self.prefix;
         let mac = &vm.decl;
+        let m = Some(vm.name.as_str());
         if let Some(act) = mac.actions.iter().find(|a| a.is_multi_step()) {
-            return format!(
-                "\\* machine {} not translated: action `{}` has several steps (threads), which this exporter does not encode\n",
-                vm.name, act.name.name
+            let why = format!(
+                "action `{}` has several steps (threads), which this exporter does not encode",
+                act.name.name
             );
+            skip_machine(rec, vm, &why);
+            return format!("\\* machine {} not translated: {why}\n", vm.name);
         }
-        let vars: Vec<String> = self.state.iter().map(|f| format!("{p}{f}")).collect();
-        let invariants: Vec<String> = mac
-            .invariants
-            .iter()
-            .map(|i| i.name.name.clone())
-            .chain(
-                mac.properties
-                    .iter()
-                    .filter(|x| !x.formula.is_liveness())
-                    .map(|x| x.name.name.clone()),
-            )
-            .map(|n| format!(" {p}{n}"))
-            .collect();
-        let properties: Vec<String> = mac
-            .properties
-            .iter()
-            .filter(|x| x.formula.is_liveness())
-            .map(|x| x.name.name.clone())
-            .chain(mac.transitions.iter().map(|t| t.name.name.clone()))
-            .map(|n| format!(" {p}{n}"))
-            .collect();
-        let mut out = format!(
-            "\\* machine {}\n\\* TLC: SPECIFICATION {p}Spec  INVARIANTS {p}TypeOK{}{}\nVARIABLES {}\n{p}vars == <<{}>>\n\n",
-            vm.name,
-            invariants.concat(),
-            if properties.is_empty() {
-                String::new()
-            } else {
-                format!("  PROPERTIES{}", properties.concat())
-            },
-            vars.join(", "),
-            vars.join(", ")
-        );
 
-        let types: Vec<String> = vm
-            .state_fields
-            .iter()
-            .map(|(f, ty)| format!("  /\\ {p}{f} \\in {}", self.domain(ty, false)))
-            .collect();
-        out.push_str(&format!("{p}TypeOK ==\n{}\n\n", types.join("\n")));
-
-        out.push_str(&format!("{p}Init ==\n"));
-        for (f, v) in &vm.init_state {
-            out.push_str(&format!("  /\\ {p}{f} = {}\n", val(v)));
+        // Every action is a disjunct of `Next`: leaving one out would make
+        // TLC check a different machine, so the module is all or nothing.
+        let mut actions = Vec::new();
+        for act in &mac.actions {
+            match self.action(act) {
+                Ok(body) => actions.push((act, body)),
+                Err(why) => {
+                    let why = format!("action `{}` not translated: {why}", act.name.name);
+                    skip_machine(rec, vm, &why);
+                    return format!("\\* machine {} not translated: {why}\n", vm.name);
+                }
+            }
         }
-        out.push('\n');
+        let done = match mac.terminal.as_ref().map(|t| self.expr(t)).transpose() {
+            Ok(d) => d,
+            Err(why) => {
+                let why = format!("`terminal` not translated: {why}");
+                skip_machine(rec, vm, &why);
+                return format!("\\* machine {} not translated: {why}\n", vm.name);
+            }
+        };
 
         let mut next = Vec::new();
-        // `(fairness, disjunct)` for every translated action, for `Spec`.
+        let mut body = String::new();
+        // `(fairness, disjunct)` for every action, for `Spec`.
         let mut fair: Vec<(Fairness, String)> = Vec::new();
-        for act in &mac.actions {
+        for (act, text) in &actions {
             let name = format!("{p}{}", act.name.name);
             let params: Vec<&str> = act.params.iter().map(|x| x.name.name.as_str()).collect();
-            match self.action(act) {
-                Ok(body) => {
-                    let head = if params.is_empty() {
-                        name.clone()
-                    } else {
-                        format!("{name}({})", params.join(", "))
-                    };
-                    out.push_str(&format!("{head} ==\n{body}\n"));
-                    if params.is_empty() {
-                        next.push(format!("  \\/ {name}"));
-                        fair.push((act.fairness, name.clone()));
-                    } else {
-                        let binds: Vec<String> = act
-                            .params
-                            .iter()
-                            .map(|x| {
-                                let ty =
-                                    self.model.resolve_type_expr_pure(&x.ty).unwrap_or(Ty::Int);
-                                format!("{} \\in {}", x.name.name, self.domain(&ty, true))
-                            })
-                            .collect();
-                        next.push(format!("  \\/ \\E {} : {head}", binds.join(", ")));
-                        fair.push((act.fairness, format!("\\E {} : {head}", binds.join(", "))));
-                    }
-                }
-                Err(why) => out.push_str(&format!("\\* action {name} not translated: {why}\n\n")),
+            let head = if params.is_empty() {
+                name.clone()
+            } else {
+                format!("{name}({})", params.join(", "))
+            };
+            body.push_str(&format!("{head} ==\n{text}\n"));
+            rec.emitted("action", &act.name.name, m, "operator");
+            if params.is_empty() {
+                next.push(format!("  \\/ {name}"));
+                fair.push((act.fairness, name.clone()));
+            } else {
+                let binds: Vec<String> = act
+                    .params
+                    .iter()
+                    .map(|x| {
+                        let ty = self.model.resolve_type_expr_pure(&x.ty).unwrap_or(Ty::Int);
+                        format!("{} \\in {}", x.name.name, self.domain(&ty, true))
+                    })
+                    .collect();
+                next.push(format!("  \\/ \\E {} : {head}", binds.join(", ")));
+                fair.push((act.fairness, format!("\\E {} : {head}", binds.join(", "))));
             }
         }
-        if let Some(term) = &mac.terminal {
+        if let Some(t) = &done {
             // Terminal states stutter instead of deadlocking under TLC.
-            if let Ok(t) = self.expr(term) {
-                out.push_str(&format!(
-                    "{p}Done ==\n  /\\ {t}\n  /\\ UNCHANGED {p}vars\n\n"
-                ));
-                next.push(format!("  \\/ {p}Done"));
-            }
+            body.push_str(&format!(
+                "{p}Done ==\n  /\\ {t}\n  /\\ UNCHANGED {p}vars\n\n"
+            ));
+            next.push(format!("  \\/ {p}Done"));
         }
-        out.push_str(&format!("{p}Next ==\n{}\n\n", next.join("\n")));
+        body.push_str(&format!("{p}Next ==\n{}\n\n", next.join("\n")));
         let mut spec = format!("{p}Init /\\ [][{p}Next]_{p}vars");
         for (f, a) in &fair {
             match f {
@@ -221,14 +256,23 @@ impl Tla<'_> {
                 _ => {}
             }
         }
-        out.push_str(&format!("{p}Spec == {spec}\n\n"));
+        body.push_str(&format!("{p}Spec == {spec}\n\n"));
+
+        // Only translated conditions go into the TLC configuration comment.
+        let mut invariants: Vec<String> = Vec::new();
+        let mut properties: Vec<String> = Vec::new();
         for inv in &mac.invariants {
+            let n = &inv.name.name;
             match self.expr(&inv.expr) {
-                Ok(e) => out.push_str(&format!("{p}{} == {e}\n", inv.name.name)),
-                Err(why) => out.push_str(&format!(
-                    "\\* invariant {} not translated: {why}\n",
-                    inv.name.name
-                )),
+                Ok(e) => {
+                    body.push_str(&format!("{p}{n} == {e}\n"));
+                    invariants.push(format!(" {p}{n}"));
+                    rec.emitted("invariant", n, m, "invariant");
+                }
+                Err(why) => {
+                    body.push_str(&format!("\\* invariant {n} not translated: {why}\n"));
+                    rec.skipped("invariant", n, m, &why);
+                }
             }
         }
 
@@ -243,47 +287,93 @@ impl Tla<'_> {
             String::new()
         } else {
             let any: Vec<String> = faults.iter().map(|a| format!("({a})")).collect();
-            out.push_str(&format!(
+            body.push_str(&format!(
                 "{p}FaultsStop == <>[][~({})]_{p}vars\n",
                 any.join(" \\/ ")
             ));
             format!("{p}FaultsStop => ")
         };
         for prop in &mac.properties {
-            let body = if !prop.assumes.is_empty() {
+            let n = &prop.name.name;
+            let text = if !prop.assumes.is_empty() {
                 Err("per-property `assume` overrides are not translated to TLA+".into())
             } else {
                 self.temporal(&prop.formula, &guard)
             };
-            match body {
-                Ok(b) => out.push_str(&format!("{p}{} == {b}\n", prop.name.name)),
-                Err(why) => out.push_str(&format!(
-                    "\\* property {} not translated: {why}\n",
-                    prop.name.name
-                )),
+            match text {
+                Ok(b) => {
+                    body.push_str(&format!("{p}{n} == {b}\n"));
+                    if prop.formula.as_safety_invariant().is_none() {
+                        properties.push(format!(" {p}{n}"));
+                        rec.emitted("property", n, m, "property");
+                    } else {
+                        invariants.push(format!(" {p}{n}"));
+                        rec.emitted("property", n, m, "invariant");
+                    }
+                }
+                Err(why) => {
+                    body.push_str(&format!("\\* property {n} not translated: {why}\n"));
+                    rec.skipped("property", n, m, &why);
+                }
             }
         }
         for rule in &mac.transitions {
+            let n = &rule.name.name;
             match self.post().expr(&rule.expr) {
-                Ok(e) => out.push_str(&format!("{p}{} == [][{e}]_{p}vars\n", rule.name.name)),
-                Err(why) => out.push_str(&format!(
-                    "\\* transition {} not translated: {why}\n",
-                    rule.name.name
-                )),
+                Ok(e) => {
+                    body.push_str(&format!("{p}{n} == [][{e}]_{p}vars\n"));
+                    properties.push(format!(" {p}{n}"));
+                    rec.emitted("transition", n, m, "property");
+                }
+                Err(why) => {
+                    body.push_str(&format!("\\* transition {n} not translated: {why}\n"));
+                    rec.skipped("transition", n, m, &why);
+                }
             }
         }
         for goal in &mac.reachables {
+            let n = &goal.name.name;
             match self.expr(&goal.expr) {
-                Ok(e) => out.push_str(&format!(
-                    "\\* reachable {0}: check INVARIANT {p}{0}_Unreached and expect TLC to report a violation (the witness)\n{p}{0}_Unreached == ~({e})\n",
-                    goal.name.name
-                )),
-                Err(why) => out.push_str(&format!(
-                    "\\* reachable {} not translated: {why}\n",
-                    goal.name.name
-                )),
+                Ok(e) => {
+                    body.push_str(&format!(
+                        "\\* reachable {n}: check INVARIANT {p}{n}_Unreached and expect TLC to report a violation (the witness)\n{p}{n}_Unreached == ~({e})\n"
+                    ));
+                    rec.emitted("reachable", n, m, "invariant");
+                }
+                Err(why) => {
+                    body.push_str(&format!("\\* reachable {n} not translated: {why}\n"));
+                    rec.skipped("reachable", n, m, &why);
+                }
             }
         }
+        out_of_scope_conditions(rec, vm);
+        rec.emitted("machine", &vm.name, None, "module");
+
+        let vars: Vec<String> = self.state.iter().map(|f| format!("{p}{f}")).collect();
+        let mut out = format!(
+            "\\* machine {}\n\\* TLC: SPECIFICATION {p}Spec  INVARIANTS {p}TypeOK{}{}\nVARIABLES {}\n{p}vars == <<{}>>\n\n",
+            vm.name,
+            invariants.concat(),
+            if properties.is_empty() {
+                String::new()
+            } else {
+                format!("  PROPERTIES{}", properties.concat())
+            },
+            vars.join(", "),
+            vars.join(", ")
+        );
+        let types: Vec<String> = vm
+            .state_fields
+            .iter()
+            .map(|(f, ty)| format!("  /\\ {p}{f} \\in {}", self.domain(ty, false)))
+            .collect();
+        out.push_str(&format!("{p}TypeOK ==\n{}\n\n", types.join("\n")));
+        out.push_str(&format!("{p}Init ==\n"));
+        for (f, v) in &vm.init_state {
+            out.push_str(&format!("  /\\ {p}{f} = {}\n", val(v)));
+        }
+        out.push('\n');
+        out.push_str(&body);
         out
     }
 
@@ -350,6 +440,7 @@ impl Tla<'_> {
         if act.is_multi_step() {
             return Err("multi-step actions (threads) are not encoded".into());
         }
+        step_is_encodable(act)?;
         match act.step() {
             Some(steps) => {
                 let mut assigned = BTreeSet::new();
@@ -737,6 +828,25 @@ impl Tla<'_> {
 }
 
 /// `(binder, predicate)` for every refinement layer of `ty`.
+/// The parts of a single step that a list of assignments does not show.
+pub(super) fn step_is_encodable(act: &ActionDecl) -> Result<(), String> {
+    if !act.locals.is_empty() {
+        return Err("`var` locals are not encoded".into());
+    }
+    for st in &act.steps {
+        if let Some((v, _)) = st.choices.first() {
+            return Err(format!(
+                "`choose {}` in a step is not encoded (it would leave `{}` unbound)",
+                v.name, v.name
+            ));
+        }
+        if st.await_.is_some() {
+            return Err("`await` in a step is not encoded".into());
+        }
+    }
+    Ok(())
+}
+
 fn refinement_preds(ty: &Ty) -> Vec<(String, Expr)> {
     let mut out = Vec::new();
     let mut cur = ty;

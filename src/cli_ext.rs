@@ -1200,3 +1200,52 @@ pub fn run_scenario_cli(
         EXIT_FAIL
     }
 }
+
+/// Report an exporter's coverage: a summary on stderr when something was left
+/// out, the JSON file when asked, and exit 2 when completeness was required
+/// but not met (including when there was nothing to translate).
+pub fn finish_coverage(
+    cov: &meta_lang::emit::coverage::Coverage,
+    out: Option<&Path>,
+    require_complete: bool,
+    color_err: bool,
+) -> Option<u8> {
+    if let Some(path) = out {
+        let json = serde_json::to_string_pretty(cov).expect("coverage serializes") + "\n";
+        if let Err(e) = std::fs::write(path, json) {
+            return Some(fail(
+                &format!("cannot write {}: {e}", path.display()),
+                color_err,
+            ));
+        }
+    }
+    if cov.skipped > 0 || require_complete {
+        let tone = if cov.complete { Tone::Ok } else { Tone::Warn };
+        eprintln!("{} {}", paint("coverage:", tone, color_err), cov.summary());
+    }
+    if !require_complete || cov.complete {
+        return None;
+    }
+    if cov.required == 0 {
+        eprintln!(
+            "{} `--require-complete`: the spec has no condition that {} expresses",
+            paint("error:", Tone::Error, color_err),
+            cov.target
+        );
+    }
+    for item in cov.missing() {
+        let owner = item
+            .machine
+            .as_deref()
+            .map(|m| format!("{m}."))
+            .unwrap_or_default();
+        eprintln!(
+            "{} {} `{owner}{}` not translated: {}",
+            paint("error:", Tone::Error, color_err),
+            item.kind,
+            item.name,
+            item.reason.as_deref().unwrap_or("unknown")
+        );
+    }
+    Some(EXIT_ERROR)
+}

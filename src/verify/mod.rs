@@ -3,6 +3,8 @@
 //! bounded state-machine properties, producing a [`ProofCertificate`].
 
 pub mod decision;
+pub mod evidence;
+pub mod fingerprint;
 pub mod law;
 pub(crate) mod liveness;
 pub(crate) mod ltl;
@@ -106,6 +108,8 @@ pub struct VerifyOverrides {
     pub max_states: Option<usize>,
     pub threads: Option<usize>,
     pub crashes: Option<bool>,
+    /// Work budget for the Markov analysis (transition relaxations).
+    pub markov_work: Option<u64>,
 }
 
 /// Optional request to extract a concrete typed trace during `meta verify`.

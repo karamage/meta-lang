@@ -288,6 +288,12 @@ struct CompileArgs {
     /// Format for compiler diagnostics: human, json or sarif.
     #[arg(long, default_value = "human", value_parser = parse_format)]
     message_format: Format,
+    /// tla / smt2: write what was translated, skipped and out of scope as JSON to FILE.
+    #[arg(long, value_name = "FILE")]
+    coverage_out: Option<PathBuf>,
+    /// tla / smt2: exit 2 unless every required condition was translated.
+    #[arg(long)]
+    require_complete: bool,
 }
 
 #[derive(Args)]
@@ -525,6 +531,7 @@ fn cmd_verify(a: VerifyArgs, color_out: bool, color_err: bool) -> u8 {
         max_states: a.max_states,
         threads: a.threads,
         crashes: a.crashes,
+        ..Default::default()
     };
     let trace_req = a
         .trace_out
@@ -542,7 +549,7 @@ fn cmd_verify(a: VerifyArgs, color_out: bool, color_err: bool) -> u8 {
     if let Some(out_path) = &a.trace_out {
         match res.trace {
             Some(meta_lang::verify::TraceCapture::Captured(rec)) => {
-                let stamped = rec.with_spec_digest(spec_digest);
+                let stamped = rec.with_spec_digest(spec_digest.clone());
                 if let Err(code) = cli_ext::write_trace_file(
                     out_path,
                     &stamped,
@@ -586,9 +593,16 @@ fn cmd_verify(a: VerifyArgs, color_out: bool, color_err: bool) -> u8 {
         );
     }
     let gate = compiled.gate.expect("verified without errors");
+    let run = report::evidence::VerifyRun {
+        digest: &spec_digest,
+        includes: res.included_files.keys().cloned().collect(),
+        overrides: &overrides,
+        warnings: &compiled.diagnostics,
+        src: &loaded.src,
+    };
     print!(
         "{}",
-        report::render_verify(&gate, &loaded.spec_rel, a.format, color_out)
+        report::render_verify(&gate, &loaded.spec_rel, a.format, color_out, &run)
     );
     if let Some(code) = trace_write_err {
         return code;
@@ -1098,6 +1112,7 @@ fn cmd_compile(a: CompileArgs, color_err: bool) -> u8 {
     let Some(gate) = compiled.gate else {
         return EXIT_ERROR;
     };
+    let mut coverage_exit = None;
     let out = if a.emit == "workbench" {
         meta_lang::serve::export_static_workbench(&loaded, &gate)
     } else {
@@ -1111,7 +1126,25 @@ fn cmd_compile(a: CompileArgs, color_err: bool) -> u8 {
                 color_err,
             );
         };
-        emit::emit(&gate, &loaded.spec_rel, what)
+        let emitted = emit::emit_with_coverage(&gate, &loaded.spec_rel, what);
+        let wants = a.coverage_out.is_some() || a.require_complete;
+        if wants && emitted.coverage.is_none() {
+            return fail(
+                "`--coverage-out` and `--require-complete` apply to `--emit tla` and `--emit smt2`",
+                color_err,
+            );
+        }
+        if let Some(cov) = &emitted.coverage {
+            if let Some(code) = cli_ext::finish_coverage(
+                cov,
+                a.coverage_out.as_deref(),
+                a.require_complete,
+                color_err,
+            ) {
+                coverage_exit = Some(code);
+            }
+        }
+        emitted.text
     };
     match a.output {
         Some(path) => {
@@ -1122,7 +1155,7 @@ fn cmd_compile(a: CompileArgs, color_err: bool) -> u8 {
         }
         None => print!("{out}"),
     }
-    EXIT_PASS
+    coverage_exit.unwrap_or(EXIT_PASS)
 }
 
 fn cmd_lock(a: LockArgs, color: bool) -> u8 {

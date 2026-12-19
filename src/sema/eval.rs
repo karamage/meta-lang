@@ -280,6 +280,21 @@ impl Val {
 pub struct EvalError {
     pub message: String,
     pub span: Span,
+    /// A second place the error involves: the call site of a function that
+    /// broke its return type, or the definition whose parameter type a caller
+    /// broke.
+    pub related: Option<(Span, String)>,
+}
+
+impl EvalError {
+    /// The error as a diagnostic with `code`, pointing at both places when it has two.
+    pub fn to_diagnostic(&self, code: &'static str) -> crate::diag::Diagnostic {
+        let d = crate::diag::Diagnostic::error(code, self.message.clone(), self.span);
+        match &self.related {
+            Some((span, label)) => d.secondary(*span, label.clone()),
+            None => d,
+        }
+    }
 }
 
 pub struct EvalCtx<'a> {
@@ -314,6 +329,7 @@ pub fn eval_expr(expr: &Expr, ctx: &EvalCtx) -> Result<Val, EvalError> {
         return Err(EvalError {
             message: "recursion limit (64) exceeded while evaluating specification function".into(),
             span: expr.span(),
+            related: None,
         });
     }
 
@@ -337,6 +353,7 @@ pub fn eval_expr(expr: &Expr, ctx: &EvalCtx) -> Result<Val, EvalError> {
             Err(EvalError {
                 message: format!("unbound variable `{}`", id.name),
                 span: id.span,
+                related: None,
             })
         }
         Expr::List(items, _) => {
@@ -376,6 +393,7 @@ pub fn eval_expr(expr: &Expr, ctx: &EvalCtx) -> Result<Val, EvalError> {
                 return Err(EvalError {
                     message: "`with { ... }` requires a record value".into(),
                     span: *span,
+                    related: None,
                 });
             };
             for (k, v) in updates {
@@ -389,10 +407,12 @@ pub fn eval_expr(expr: &Expr, ctx: &EvalCtx) -> Result<Val, EvalError> {
                 Val::Record(map) => map.get(&field.name).cloned().ok_or_else(|| EvalError {
                     message: format!("record has no field `{}`", field.name),
                     span: *span,
+                    related: None,
                 }),
                 _ => Err(EvalError {
                     message: format!("cannot access `.{}` on non-record value", field.name),
                     span: *span,
+                    related: None,
                 }),
             }
         }
@@ -405,6 +425,7 @@ pub fn eval_expr(expr: &Expr, ctx: &EvalCtx) -> Result<Val, EvalError> {
                         Err(EvalError {
                             message: format!("list index {i} out of bounds (length {})", xs.len()),
                             span: *span,
+                            related: None,
                         })
                     } else {
                         Ok(xs[i as usize].clone())
@@ -413,10 +434,12 @@ pub fn eval_expr(expr: &Expr, ctx: &EvalCtx) -> Result<Val, EvalError> {
                 (Val::Map(entries), key) => entries.get(&key).cloned().ok_or_else(|| EvalError {
                     message: format!("map does not contain key `{}`", key.display()),
                     span: *span,
+                    related: None,
                 }),
                 _ => Err(EvalError {
                     message: "indexing requires a `List` (with `Int`) or a `Map`".into(),
                     span: *span,
+                    related: None,
                 }),
             }
         }
@@ -430,6 +453,7 @@ pub fn eval_expr(expr: &Expr, ctx: &EvalCtx) -> Result<Val, EvalError> {
                 return Err(EvalError {
                     message: "range endpoints must be integers".into(),
                     span: *span,
+                    related: None,
                 });
             };
             let upper = if *inclusive { b } else { b.saturating_sub(1) };
@@ -442,12 +466,14 @@ pub fn eval_expr(expr: &Expr, ctx: &EvalCtx) -> Result<Val, EvalError> {
                     n.checked_neg().map(Val::Int).ok_or_else(|| EvalError {
                         message: "integer overflow in negation".into(),
                         span: *span,
+                        related: None,
                     })
                 }
                 (UnaryOp::Not, Val::Bool(b)) => Ok(Val::Bool(!b)),
                 _ => Err(EvalError {
                     message: "invalid operand for unary operator".into(),
                     span: *span,
+                    related: None,
                 }),
             }
         }
@@ -463,6 +489,7 @@ pub fn eval_expr(expr: &Expr, ctx: &EvalCtx) -> Result<Val, EvalError> {
             _ => Err(EvalError {
                 message: "`if` condition must evaluate to `Bool`".into(),
                 span: *span,
+                related: None,
             }),
         },
         Expr::LetIn {
@@ -499,6 +526,7 @@ pub fn eval_expr(expr: &Expr, ctx: &EvalCtx) -> Result<Val, EvalError> {
             Err(EvalError {
                 message: format!("non-exhaustive `match` for value {}", v.display()),
                 span: *span,
+                related: None,
             })
         }
     }
@@ -518,6 +546,7 @@ fn eval_binary(
                 return Err(EvalError {
                     message: "`and` expects `Bool`".into(),
                     span,
+                    related: None,
                 });
             };
             if !a {
@@ -527,6 +556,7 @@ fn eval_binary(
                 return Err(EvalError {
                     message: "`and` expects `Bool`".into(),
                     span,
+                    related: None,
                 });
             };
             return Ok(Val::Bool(b));
@@ -536,6 +566,7 @@ fn eval_binary(
                 return Err(EvalError {
                     message: "`or` expects `Bool`".into(),
                     span,
+                    related: None,
                 });
             };
             if a {
@@ -545,6 +576,7 @@ fn eval_binary(
                 return Err(EvalError {
                     message: "`or` expects `Bool`".into(),
                     span,
+                    related: None,
                 });
             };
             return Ok(Val::Bool(b));
@@ -554,6 +586,7 @@ fn eval_binary(
                 return Err(EvalError {
                     message: "`implies` expects `Bool`".into(),
                     span,
+                    related: None,
                 });
             };
             if !a {
@@ -563,6 +596,7 @@ fn eval_binary(
                 return Err(EvalError {
                     message: "`implies` expects `Bool`".into(),
                     span,
+                    related: None,
                 });
             };
             return Ok(Val::Bool(b));
@@ -572,6 +606,7 @@ fn eval_binary(
                 return Err(EvalError {
                     message: "`iff` expects `Bool`".into(),
                     span,
+                    related: None,
                 });
             };
             return Ok(Val::Bool(a == b));
@@ -597,6 +632,7 @@ fn eval_binary(
                         message: "`in` requires a `Range`, `List`, `Set` or `Str` on the right"
                             .into(),
                         span,
+                        related: None,
                     });
                 }
             };
@@ -616,6 +652,7 @@ fn eval_binary(
             _ => Err(EvalError {
                 message: "ordering comparison expects `Int` operands".into(),
                 span,
+                related: None,
             }),
         },
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => match (l, r) {
@@ -630,6 +667,7 @@ fn eval_binary(
                             return Err(EvalError {
                                 message: "division by zero in specification expression".into(),
                                 span,
+                                related: None,
                             });
                         }
                         a.checked_div_euclid(b)
@@ -639,6 +677,7 @@ fn eval_binary(
                             return Err(EvalError {
                                 message: "remainder by zero in specification expression".into(),
                                 span,
+                                related: None,
                             });
                         }
                         a.checked_rem_euclid(b)
@@ -648,11 +687,13 @@ fn eval_binary(
                 res.map(Val::Int).ok_or_else(|| EvalError {
                     message: "integer arithmetic overflow in specification expression".into(),
                     span,
+                    related: None,
                 })
             }
             _ => Err(EvalError {
                 message: format!("invalid operands for `{}`", op.symbol()),
                 span,
+                related: None,
             }),
         },
         _ => unreachable!(),
@@ -732,10 +773,12 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
             Val::Int(n) => n.checked_abs().map(Val::Int).ok_or_else(|| EvalError {
                 message: "integer overflow in abs".into(),
                 span,
+                related: None,
             }),
             _ => Err(EvalError {
                 message: "`abs` expects `Int`".into(),
                 span,
+                related: None,
             }),
         },
         "min" if vals.len() == 2 => match (&vals[0], &vals[1]) {
@@ -743,6 +786,7 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
             _ => Err(EvalError {
                 message: "`min` expects `(Int, Int)`".into(),
                 span,
+                related: None,
             }),
         },
         "max" if vals.len() == 2 => match (&vals[0], &vals[1]) {
@@ -750,6 +794,7 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
             _ => Err(EvalError {
                 message: "`max` expects `(Int, Int)`".into(),
                 span,
+                related: None,
             }),
         },
         "clamp" if vals.len() == 3 => match (&vals[0], &vals[1], &vals[2]) {
@@ -757,6 +802,7 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
             _ => Err(EvalError {
                 message: "`clamp` expects `(Int, Int, Int)`".into(),
                 span,
+                related: None,
             }),
         },
         "len" if vals.len() == 1 => match &vals[0] {
@@ -767,6 +813,7 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
             _ => Err(EvalError {
                 message: "`len` expects `List`, `Set`, `Map` or `Str`".into(),
                 span,
+                related: None,
             }),
         },
         "is_empty" if vals.len() == 1 => match &vals[0] {
@@ -777,6 +824,7 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
             _ => Err(EvalError {
                 message: "`is_empty` expects `List`, `Set`, `Map` or `Str`".into(),
                 span,
+                related: None,
             }),
         },
         "sum" if vals.len() == 1 => match &vals[0] {
@@ -787,11 +835,13 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
                         return Err(EvalError {
                             message: "`sum` expects integer elements".into(),
                             span,
+                            related: None,
                         });
                     };
                     total = total.checked_add(*n).ok_or_else(|| EvalError {
                         message: "integer overflow in sum".into(),
                         span,
+                        related: None,
                     })?;
                 }
                 Ok(Val::Int(total))
@@ -803,11 +853,13 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
                         return Err(EvalError {
                             message: "`sum` expects integer elements".into(),
                             span,
+                            related: None,
                         });
                     };
                     total = total.checked_add(*n).ok_or_else(|| EvalError {
                         message: "integer overflow in sum".into(),
                         span,
+                        related: None,
                     })?;
                 }
                 Ok(Val::Int(total))
@@ -815,6 +867,7 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
             _ => Err(EvalError {
                 message: "`sum` expects `List<Int>` or `Set<Int>`".into(),
                 span,
+                related: None,
             }),
         },
         "contains" if vals.len() == 2 => match (&vals[0], &vals[1]) {
@@ -825,6 +878,7 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
             _ => Err(EvalError {
                 message: "`contains` expects `(Str, Str)` or `(List|Set, T)`".into(),
                 span,
+                related: None,
             }),
         },
         "insert" if vals.len() == 2 => match vals.remove(0) {
@@ -835,6 +889,7 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
             _ => Err(EvalError {
                 message: "`insert` expects `(Set<T>, T)`".into(),
                 span,
+                related: None,
             }),
         },
         "remove" if vals.len() == 2 => match vals.remove(0) {
@@ -856,6 +911,7 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
                 message: "`remove` expects `(Set<T>, T)`, `(List<T>, T)` or `(Map<K, V>, K)`"
                     .into(),
                 span,
+                related: None,
             }),
         },
         "append" if vals.len() == 2 => match vals.remove(0) {
@@ -866,6 +922,7 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
             _ => Err(EvalError {
                 message: "`append` expects `(List<T>, T)`".into(),
                 span,
+                related: None,
             }),
         },
         "set_at" if vals.len() == 3 => match (vals.remove(0), vals.remove(0)) {
@@ -874,6 +931,7 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
                     return Err(EvalError {
                         message: format!("`set_at` index {i} out of bounds (length {})", xs.len()),
                         span,
+                        related: None,
                     });
                 }
                 xs[i as usize] = vals.remove(0);
@@ -882,6 +940,7 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
             _ => Err(EvalError {
                 message: "`set_at` expects `(List<T>, Int, T)`".into(),
                 span,
+                related: None,
             }),
         },
         "map" if vals.is_empty() => Ok(Val::Map(BTreeMap::new())),
@@ -895,6 +954,7 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
             _ => Err(EvalError {
                 message: "`put` expects `(Map<K, V>, K, V)`".into(),
                 span,
+                related: None,
             }),
         },
         "get" if vals.len() == 2 => match &vals[0] {
@@ -902,6 +962,7 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
             _ => Err(EvalError {
                 message: "`get` expects `(Map<K, V>, K)`".into(),
                 span,
+                related: None,
             }),
         },
         "get_or" if vals.len() == 3 => match &vals[0] {
@@ -912,6 +973,7 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
             _ => Err(EvalError {
                 message: "`get_or` expects `(Map<K, V>, K, V)`".into(),
                 span,
+                related: None,
             }),
         },
         "keys" if vals.len() == 1 => match &vals[0] {
@@ -919,6 +981,7 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
             _ => Err(EvalError {
                 message: "`keys` expects `Map<K, V>`".into(),
                 span,
+                related: None,
             }),
         },
         "values" if vals.len() == 1 => match &vals[0] {
@@ -926,6 +989,7 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
             _ => Err(EvalError {
                 message: "`values` expects `Map<K, V>`".into(),
                 span,
+                related: None,
             }),
         },
         "starts_with" if vals.len() == 2 => match (&vals[0], &vals[1]) {
@@ -933,6 +997,7 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
             _ => Err(EvalError {
                 message: "`starts_with` expects `(Str, Str)`".into(),
                 span,
+                related: None,
             }),
         },
         "ends_with" if vals.len() == 2 => match (&vals[0], &vals[1]) {
@@ -940,6 +1005,7 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
             _ => Err(EvalError {
                 message: "`ends_with` expects `(Str, Str)`".into(),
                 span,
+                related: None,
             }),
         },
         "is_some" if vals.len() == 1 => match &vals[0] {
@@ -947,6 +1013,7 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
             _ => Err(EvalError {
                 message: "`is_some` expects `Option<T>`".into(),
                 span,
+                related: None,
             }),
         },
         "is_none" if vals.len() == 1 => match &vals[0] {
@@ -954,6 +1021,7 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
             _ => Err(EvalError {
                 message: "`is_none` expects `Option<T>`".into(),
                 span,
+                related: None,
             }),
         },
         "unwrap_or" if vals.len() == 2 => match vals.remove(0) {
@@ -962,6 +1030,7 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
             _ => Err(EvalError {
                 message: "`unwrap_or` expects `(Option<T>, T)`".into(),
                 span,
+                related: None,
             }),
         },
         name => {
@@ -977,6 +1046,7 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
                 return Err(EvalError {
                     message: format!("unknown function `{name}`"),
                     span: func.span,
+                    related: None,
                 });
             };
             if vals.len() != sig.params.len() {
@@ -987,11 +1057,14 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
                         vals.len()
                     ),
                     span,
+                    related: None,
                 });
             }
+            // A span of an included function indexes another file.
+            let def = (!ctx.model.included_fns.contains(name)).then_some(sig.span);
             let mut fn_vars = BTreeMap::new();
             for ((pname, ty), val) in sig.params.iter().zip(vals) {
-                require_type(&val, ty, ctx, pname, span)?;
+                require_arg(&val, ty, ctx, (name, pname), span, def)?;
                 fn_vars.insert(pname.clone(), val);
             }
             let fn_ctx = EvalCtx {
@@ -1001,26 +1074,66 @@ fn eval_call(func: &Ident, args: &[Expr], span: Span, ctx: &EvalCtx) -> Result<V
                 depth: ctx.depth + 1,
             };
             let value = eval_expr(&sig.body, &fn_ctx)?;
-            require_type(&value, &sig.ret_ty, ctx, name, span)?;
+            require_ret(&value, &sig.ret_ty, ctx, name, span, def)?;
             Ok(value)
         }
     }
 }
 
-fn require_type(
+/// A caller passed an argument outside the parameter's type: the caller is
+/// at fault, so the error points at the call and names the declaration.
+fn require_arg(
     value: &Val,
     ty: &Ty,
     ctx: &EvalCtx,
-    name: &str,
-    span: Span,
+    (func, param): (&str, &str),
+    call: Span,
+    def: Option<Span>,
 ) -> Result<(), EvalError> {
-    if !satisfies_in(value, ty, ctx)? {
-        return Err(EvalError {
-            message: format!("value for '{name}' violates {}", ty.display()),
-            span,
-        });
+    if satisfies_in(value, ty, ctx)? {
+        return Ok(());
     }
-    Ok(())
+    Err(EvalError {
+        message: format!(
+            "argument `{param}` of `{func}` is {}, which violates {}",
+            value.display(),
+            ty.display()
+        ),
+        span: call,
+        related: def.map(|d| (d, format!("`{func}` requires `{param}: {}`", ty.display()))),
+    })
+}
+
+/// A function returned a value outside its return type: the function is at
+/// fault, so the error points at its definition and names the call.
+fn require_ret(
+    value: &Val,
+    ty: &Ty,
+    ctx: &EvalCtx,
+    func: &str,
+    call: Span,
+    def: Option<Span>,
+) -> Result<(), EvalError> {
+    if satisfies_in(value, ty, ctx)? {
+        return Ok(());
+    }
+    let message = format!(
+        "`{func}` returned {}, which violates its return type {}",
+        value.display(),
+        ty.display()
+    );
+    Err(match def {
+        Some(d) => EvalError {
+            message,
+            span: d,
+            related: Some((call, "called here".into())),
+        },
+        None => EvalError {
+            message: format!("{message} (`{func}` is defined in an included file)"),
+            span: call,
+            related: None,
+        },
+    })
 }
 
 /// Apply the first matching row and enforce its signature on concrete inputs.
@@ -1039,6 +1152,7 @@ fn eval_decision_call(
                 vals.len()
             ),
             span,
+            related: None,
         });
     }
     let Some(row) = dec
@@ -1050,6 +1164,7 @@ fn eval_decision_call(
         return Err(EvalError {
             message: format!("decision `{name}` has no row for ({shown})"),
             span,
+            related: None,
         });
     };
     let mut vars = BTreeMap::new();
@@ -1060,8 +1175,16 @@ fn eval_decision_call(
             .ok_or_else(|| EvalError {
                 message: "unknown parameter type".into(),
                 span,
+                related: None,
             })?;
-        require_type(&v, &ty, ctx, &p.name.name, span)?;
+        require_arg(
+            &v,
+            &ty,
+            ctx,
+            (name, &p.name.name),
+            span,
+            Some(dec.name.span),
+        )?;
         vars.insert(p.name.name.clone(), v);
     }
     let row_ctx = EvalCtx {
@@ -1077,8 +1200,9 @@ fn eval_decision_call(
         .ok_or_else(|| EvalError {
             message: "unknown return type".into(),
             span,
+            related: None,
         })?;
-    require_type(&value, &ty, ctx, name, span)?;
+    require_ret(&value, &ty, ctx, name, span, Some(row.span))?;
     Ok(value)
 }
 
@@ -1098,8 +1222,7 @@ fn eval_quantifier(
     if !complete {
         return Err(EvalError {
             message: format!("cannot fully enumerate the domain of '{}'. Use a finite collection or a smaller range",first.name.name),
-            span:first.span,
-        });
+            span:first.span, related: None });
     }
     let mut next_ctx = EvalCtx {
         model: ctx.model,
@@ -1112,6 +1235,7 @@ fn eval_quantifier(
             return Err(EvalError {
                 message: "quantifier evaluation limit exceeded (100000 bindings)".into(),
                 span,
+                related: None,
             });
         }
         ctx.remaining.set(ctx.remaining.get() - 1);
@@ -1120,6 +1244,7 @@ fn eval_quantifier(
             return Err(EvalError {
                 message: "quantifier body must evaluate to `Bool`".into(),
                 span: body.span(),
+                related: None,
             });
         };
         match (kind, res) {

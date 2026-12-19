@@ -113,12 +113,20 @@ pub struct VerifiedMachine {
     pub exhaustive: bool,
     /// Why the search is bounded, when it is (`depth 10`, `sampled inputs`).
     pub bounds: Vec<String>,
+    /// The effective search depth limit.
+    pub depth_limit: usize,
+    /// The effective state limit.
+    pub state_limit: usize,
     pub diagram_initial: String,
     pub diagram_terminals: Vec<String>,
     pub diagram_edges: Vec<DiagramEdge>,
     pub traces: Vec<ConformanceTrace>,
     /// Present when the machine declares Markov weights, costs, or quantitative `expect`s.
     pub markov: Option<Box<MarkovSummary>>,
+    /// Why a declared Markov model was not analysed (the explored graph was incomplete).
+    /// Distinguishes "no Markov model" (`markov` absent, this absent) from "not analysable".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub markov_withheld: Option<String>,
     /// Present when the graph has at most [`MAX_DRAWN_STATES`] states.
     #[serde(skip)]
     pub graph: Option<Box<StateGraph>>,
@@ -191,6 +199,20 @@ impl VerifiedMachine {
                 plural(goals)
             ));
         }
+        let missed: Vec<&str> = self
+            .decl
+            .reachables
+            .iter()
+            .map(|g| g.name.name.as_str())
+            .filter(|g| !self.reachable_witnesses.iter().any(|w| w.name == *g))
+            .collect();
+        if !missed.is_empty() {
+            out.push_str(&format!(
+                "; goal{} {} not reached within the bound",
+                plural(missed.len()),
+                missed.join(", ")
+            ));
+        }
         let scs = self.scenarios_passed.len();
         if scs > 0 {
             out.push_str(&format!("; {scs} scenario{} passed", plural(scs)));
@@ -200,6 +222,9 @@ impl VerifiedMachine {
             if !note.is_empty() {
                 out.push_str(&format!("; {note}"));
             }
+        }
+        if let Some(why) = &self.markov_withheld {
+            out.push_str(&format!("; Markov analysis withheld ({why})"));
         }
         out
     }
@@ -777,21 +802,68 @@ pub(crate) fn verify_machine_with_trace(
         liveness_proved.push(prop.name.name.clone());
     }
 
-    // 6b. Exact Discrete-Time Markov Chain analysis & quantitative `expect` checks.
-    let markov = if markov::has_markov_model(mac) {
+    // 6b. Discrete-Time Markov Chain analysis & quantitative `expect` checks.
+    // Only an exhaustive graph is a Markov chain of the model: a truncated
+    // search or sampled inputs drop transitions, and the probability they
+    // carry would silently land on the states that remain.
+    let mut markov_withheld = None;
+    let markov = if !markov::has_markov_model(mac) {
+        None
+    } else if !exhaustive {
+        let why = format!("the explored graph is incomplete: {}", bounds.join(", "));
+        let open = ex.complete.iter().filter(|c| !**c).count();
+        let note = format!(
+            "{open} explored state{} had transitions that were not recorded; a missing transition's probability and cost would be redistributed over the rest",
+            crate::style::plural(open)
+        );
+        let help = "raise `--depth` / `--max-states` (or `verify { depth ... }`) until the search is exhaustive, or narrow sampled input domains";
+        if mac.expects.is_empty() {
+            diags.push(
+                Diagnostic::warning(
+                    "W0544",
+                    format!(
+                        "Markov analysis of machine `{}` skipped: {why}",
+                        mac.name.name
+                    ),
+                    mac.name.span,
+                )
+                .note(note)
+                .help(help),
+            );
+            markov_withheld = Some(why);
+            None
+        } else {
+            for ex_decl in &mac.expects {
+                diags.push(
+                    Diagnostic::error(
+                        "E0544",
+                        format!(
+                            "cannot decide `expect {}` in machine `{}`: {why}",
+                            crate::syntax::pretty::quant_expect(ex_decl),
+                            mac.name.name
+                        ),
+                        ex_decl.span,
+                    )
+                    .label("indeterminate")
+                    .note(note.clone())
+                    .help(help),
+                );
+            }
+            return (None, goal_capture);
+        }
+    } else {
         let Some(m) = markov::analyze_markov(
             mac,
             &ex.states,
             &ex.adj,
             &ex.terminal,
+            overrides.markov_work.unwrap_or(markov::DEFAULT_WORK_BUDGET),
             |e, st| mc.eval_pred_in(e, st),
             diags,
         ) else {
             return (None, goal_capture);
         };
         Some(Box::new(m))
-    } else {
-        None
     };
 
     // 6c. Named `scenario` regression tests (never affect exploration inputs or exhaustiveness).
@@ -910,6 +982,8 @@ pub(crate) fn verify_machine_with_trace(
                 .collect(),
             exhaustive,
             bounds,
+            depth_limit: max_depth,
+            state_limit: max_states,
             deadlocks_checked: check_deadlocks,
             threads_checked: check_blocked,
             threads: concurrent.then_some(mc.max_threads),
@@ -920,6 +994,7 @@ pub(crate) fn verify_machine_with_trace(
             diagram_edges,
             traces,
             markov,
+            markov_withheld,
             graph,
             decl: Box::new(mac.clone()),
         }),

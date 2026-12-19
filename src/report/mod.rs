@@ -2,6 +2,7 @@
 //! text for humans, AI agents, GitHub Actions, and SARIF 2.1.0 consumers.
 
 pub mod agent;
+pub mod evidence;
 pub mod github;
 pub mod human;
 pub mod sarif;
@@ -123,7 +124,13 @@ fn render_ndjson(report: &Report) -> String {
 }
 
 /// Render the `meta verify` formal verification certificate.
-pub fn render_verify(gate: &Gate, spec_rel: &str, format: Format, color: bool) -> String {
+pub fn render_verify(
+    gate: &Gate,
+    spec_rel: &str,
+    format: Format,
+    color: bool,
+    run: &evidence::VerifyRun<'_>,
+) -> String {
     let p = &gate.proof;
     match format {
         Format::Json | Format::Ndjson => {
@@ -134,6 +141,7 @@ pub fn render_verify(gate: &Gate, spec_rel: &str, format: Format, color: bool) -
                 "tier": gate.tier,
                 "verified": true,
                 "proof": p,
+                "evidence": evidence::evidence_json(gate, spec_rel, run),
             }))
             .expect("json")
                 + "\n"
@@ -161,6 +169,7 @@ pub fn render_verify(gate: &Gate, spec_rel: &str, format: Format, color: bool) -
                     m.traces.len()
                 ));
             }
+            out.push_str(&evidence::agent_followups(gate, run));
             out
         }
         Format::Human | Format::Github => {

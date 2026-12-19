@@ -202,6 +202,8 @@ These come from `meta verify`, which `meta check` and `meta compile` also run be
 | W0541 | A `reachable` goal was not reached within the search bound (or in `tier prototype`) |
 | E0542 | A quantitative Markov expectation (`expect prob(...)` or `expect cost(...)`) failed |
 | E0543 | A named `scenario` regression test on a state machine failed (`call`, `reject`, or `expect` did not hold) |
+| E0544 | A quantitative Markov expectation cannot be decided: the explored graph is incomplete (search bound or sampled inputs), the work budget ran out with the computed interval straddling the bound, or the metric is undefined (cost in a chain that both terminates and runs forever). Distinct from E0542, which means the bound is definitely violated |
+| W0544 | A machine declares Markov weights or costs (but no `expect`) and its explored graph is incomplete: no Markov numbers are reported, and the JSON carries `markov_withheld` with the reason |
 | W0545 | Symmetry of a `symmetric` enum is broken by a literal variant reference in a machine; symmetry reduction is disabled for that enum |
 
 ## Architecture, Decisions & Waivers (E004x, E06xx)
