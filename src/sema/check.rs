@@ -25,6 +25,9 @@ pub struct SemanticModel {
     /// Exact included file texts loaded during semantic analysis, keyed by
     /// normalized relative path (sorted for deterministic spec digest hashing).
     pub included_files: BTreeMap<String, String>,
+    /// Functions defined in included files: their spans index those files,
+    /// not the spec.
+    pub included_fns: std::collections::BTreeSet<String>,
 }
 
 impl SemanticModel {
@@ -363,6 +366,9 @@ impl Checker {
                             ),
                         );
                     } else {
+                        if let Item::Fn(f) = &ci {
+                            self.model.included_fns.insert(f.name.name.clone());
+                        }
                         out.push(ci);
                     }
                 }

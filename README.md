@@ -331,7 +331,7 @@ Real systems break between lines of code, across crashes, across time, and proba
 - **Multi-step races & deadlocks** ([`inventory.meta`](examples/concurrency/inventory.meta), [`transfers.meta`](examples/concurrency/transfers.meta)): multi-`step` actions interleave with `verify { threads 2  crashes true }`, `await`, `running(a)`, and `at(a.step)`. Deadlocks name every blocked thread and its `await`.
 - **Durable vs `ephemeral` crash recovery + `N!` symmetry reduction** ([`cache_recovery.meta`](examples/distributed/cache_recovery.meta)): `symmetric type Node = N1 | N2 | N3` (exact 6× reduction), `Map<Node, Ver>`, `ephemeral` volatile state, `enabled(recover)`, `always possibly`, and per-property `assume { fault commit }`.
 - **Full LTL temporal loopholes** ([`ticket_loophole.meta`](examples/distributed/ticket_loophole.meta)): arbitrary nested `always`, `eventually`, `until`, `unless`, `leads_to`, and CTL `possibly` checked via a Vardi–Wolper Büchi automaton with Emerson–Lei fair SCC refinement.
-- **Exact Markov chain probabilistic & tail-latency SLAs** ([`payment_sla.meta`](examples/performance/payment_sla.meta)): `weight` and `cost` on actions verify `expect prob(...) >= 99%` and `expect cost(latency, p95) <= 200` analytically in milliseconds.
+- **Exact Markov chain probabilistic & tail-latency SLAs** ([`payment_sla.meta`](examples/performance/payment_sla.meta)): `weight` and `cost` on actions verify `expect prob(...) >= 99%` and `expect cost(latency, p95) <= 200` analytically in milliseconds. Every value is a certified interval, the unabsorbed tail is never renormalised away, and a truncated or sampled graph makes a bound indeterminate (`E0544`, exit 2) rather than a pass.
 
 ---
 
@@ -414,7 +414,7 @@ Every save goes through a reviewable multi-file diff and an automatic snapshot. 
 | Agent-authored per-file index, hash-bound & grounded against real symbols (`meta.index`) | | | | | ✓ |
 | MCP server sharing the CLI's gate (`meta mcp`) | | | | | ✓ |
 
-When you need unbounded proofs or external solvers, `meta compile --emit tla` and `--emit smt2` export your models for TLC, Apalache, z3, or cvc5 (verified against TLC on all 144 fairness/temporal combinations in [`scripts/tlc-crosscheck.py`](scripts/tlc-crosscheck.py)).
+When you need unbounded proofs or external solvers, `meta compile --emit tla` and `--emit smt2` export your models for TLC, Apalache, z3, or cvc5 (verified against TLC on all 144 fairness/temporal combinations in [`scripts/tlc-crosscheck.py`](scripts/tlc-crosscheck.py)). Add `--coverage-out coverage.json` to list what was translated, skipped (with the reason) or outside the format, and `--require-complete` to fail when a required condition was left out.
 
 ---
 

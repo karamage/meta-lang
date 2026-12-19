@@ -301,11 +301,11 @@ impl Cx<'_> {
                         self.slice(bind.cmd.span),
                         vm.traces.len()
                     ),
-                    kind: CheckKind::MachineConform(MachineConformPlan {
+                    kind: CheckKind::MachineConform(Box::new(MachineConformPlan {
                         protocol: bind.protocol.into(),
                         run,
                         machine: vm,
-                    }),
+                    })),
                     hint,
                     advisory,
                     adrs,

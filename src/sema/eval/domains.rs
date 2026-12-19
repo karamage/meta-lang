@@ -29,6 +29,7 @@ fn candidates_for(
         return Err(EvalError {
             message: "recursive type has no finite enumeration".into(),
             span: Span::default(),
+            related: None,
         });
     }
     let model = ctx.model;
@@ -203,6 +204,7 @@ pub fn quant_domain(
                 .ok_or_else(|| EvalError {
                     message: "unknown quantifier domain type".into(),
                     span: te.span(),
+                    related: None,
                 })?;
             if let Some(values) = bounded_integers(&ty, ctx)? {
                 values
@@ -230,6 +232,7 @@ pub fn quant_domain(
                 return Err(EvalError {
                     message: "expected a finite collection or range".into(),
                     span: e.span(),
+                    related: None,
                 })
             }
         },

@@ -48,7 +48,7 @@ pub fn check_type_inhabitation(model: &SemanticModel, diags: &mut Vec<Diagnostic
             let domain = match checked_type_domain(ty, model, &empty_thresholds) {
                 Ok(values) => values,
                 Err(e) => {
-                    diags.push(Diagnostic::error("E0507", e.message, e.span));
+                    diags.push(e.to_diagnostic("E0507"));
                     continue;
                 }
             };
@@ -189,7 +189,7 @@ pub fn verify_law(
             None
         }
         Err(err) => {
-            diags.push(Diagnostic::error("E0507", err.message, err.span));
+            diags.push(err.to_diagnostic("E0507"));
             None
         }
     }
@@ -246,7 +246,8 @@ impl ForallRunner<'_> {
                 .label("does not hold for all inputs")
                 .note(format!("counterexample: ({})", self.witness(idx))),
                 Ok(_) => Diagnostic::error("E0507", "expected a Boolean law", self.body.span()),
-                Err(e) => Diagnostic::error("E0507", e.message, e.span)
+                Err(e) => e
+                    .to_diagnostic("E0507")
                     .note(format!("witness: ({})", self.witness(idx))),
             };
             self.diags.push(diagnostic);
@@ -261,12 +262,11 @@ impl ForallRunner<'_> {
         let (values, complete) = match quant_domain(binding, &self.ctx, self.thresholds) {
             Ok(domain) => domain,
             Err(e) => {
-                self.diags
-                    .push(Diagnostic::error("E0507", e.message, e.span).note(format!(
-                        "while enumerating '{}' with ({})",
-                        binding.name.name,
-                        self.witness(idx)
-                    )));
+                self.diags.push(e.to_diagnostic("E0507").note(format!(
+                    "while enumerating '{}' with ({})",
+                    binding.name.name,
+                    self.witness(idx)
+                )));
                 return true;
             }
         };

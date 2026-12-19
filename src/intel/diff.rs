@@ -47,22 +47,49 @@ pub fn run(
     base_rev: &str,
     head_rev: Option<&str>,
 ) -> Result<DiffReport, String> {
-    let base_spec_text = git_show(root, base_rev, spec_rel);
-    let head_spec_text = match head_rev {
-        Some(rev) => git_show(root, rev, spec_rel)
-            .ok_or_else(|| format!("cannot read `{spec_rel}` at revision `{rev}`"))?,
-        None => std::fs::read_to_string(root.join(spec_rel))
-            .map_err(|e| format!("cannot read `{spec_rel}`: {e}"))?,
+    // Each revision is compiled with its own `include`s, never the worktree's.
+    let head_gate = match head_rev {
+        Some(rev) => match snapshot(root, rev, spec_rel)? {
+            Snapshot::Files(files) => compile_snapshot(spec_rel, &files)?,
+            Snapshot::NoSpec => {
+                return Err(format!("cannot read `{spec_rel}` at revision `{rev}`"))
+            }
+            Snapshot::Missing(path) => {
+                return Err(format!(
+                    "cannot read `{path}`, included by `{spec_rel}`, at revision `{rev}`"
+                ))
+            }
+        },
+        None => {
+            let text = std::fs::read_to_string(root.join(spec_rel))
+                .map_err(|e| format!("cannot read `{spec_rel}`: {e}"))?;
+            let dir = root.join(Path::new(spec_rel).parent().unwrap_or(Path::new("")));
+            compile_text(spec_rel, &text, &dir)?
+        }
     };
-
-    let head_gate = compile_text(spec_rel, &head_spec_text, root)?;
-    let base_gate = match base_spec_text {
-        Some(text) => Some(compile_text(spec_rel, &text, root)?),
-        None => None,
+    let mut incomparable = None;
+    let base_gate = match snapshot(root, base_rev, spec_rel)? {
+        Snapshot::Files(files) => Some(compile_snapshot(spec_rel, &files)?),
+        Snapshot::NoSpec => None,
+        Snapshot::Missing(path) => {
+            incomparable = Some(path);
+            None
+        }
     };
 
     let mut items = Vec::new();
     match base_gate {
+        None if incomparable.is_some() => {
+            let path = incomparable.unwrap_or_default();
+            items.push(DiffItem {
+                tier: DiffTier::ReviewRequired,
+                category: "include",
+                id: path.clone(),
+                message: format!(
+                    "cannot compare: `{path}`, included by `{spec_rel}`, is missing at `{base_rev}`"
+                ),
+            });
+        }
         None => {
             items.push(DiffItem {
                 tier: DiffTier::NonBreaking,
@@ -718,6 +745,119 @@ fn diff_gates(base: &Gate, head: &Gate, items: &mut Vec<DiffItem>) {
             message: format!("added formal law `{l}`"),
         });
     }
+
+    diff_meaning(base, head, items);
+}
+
+/// Same-named claims whose meaning changed, assumptions that changed under
+/// them, and proofs that became bounded or sampled.
+fn diff_meaning(base: &Gate, head: &Gate, items: &mut Vec<DiffItem>) {
+    if base.model.proof_exhaustive && !head.model.proof_exhaustive {
+        items.push(DiffItem {
+            tier: DiffTier::Breaking,
+            category: "proof",
+            id: head.name.clone(),
+            message: "`proof exhaustive` removed: bounded and sampled results are accepted again"
+                .into(),
+        });
+    }
+
+    let base_status: BTreeMap<String, &'static str> = base
+        .condition_results()
+        .into_iter()
+        .map(|r| (r.id, r.status))
+        .collect();
+    for r in head.condition_results() {
+        let Some(was) = base_status.get(&r.id) else {
+            continue;
+        };
+        if *was == "proved" && r.status != "proved" {
+            items.push(DiffItem {
+                tier: DiffTier::Breaking,
+                category: r.kind,
+                id: r.id.clone(),
+                message: format!(
+                    "`{}` is no longer proved outright: {} -> {}{}",
+                    r.id,
+                    was,
+                    r.status,
+                    if r.reasons.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", r.reasons.join(", "))
+                    }
+                ),
+            });
+        }
+    }
+
+    let old = base.fingerprints();
+    let new = head.fingerprints();
+    let changed: BTreeSet<&str> = old
+        .iter()
+        .filter(|(id, f)| new.get(*id).is_some_and(|g| g.text != f.text))
+        .map(|(id, _)| id.as_str())
+        .collect();
+    for (id, f) in &old {
+        let Some(g) = new.get(id) else {
+            if matches!(f.kind, "assume" | "fairness" | "setting" | "terminal") {
+                items.push(DiffItem {
+                    tier: DiffTier::ReviewRequired,
+                    category: f.kind,
+                    id: id.clone(),
+                    message: format!("`{id}` removed (was `{}`)", f.text),
+                });
+            }
+            continue;
+        };
+        if g.text == f.text {
+            continue;
+        }
+        // An explicit `assume` change already explains the effective fairness.
+        if let Some(prop) = id.split("/effective/").nth(1) {
+            let assume = id.replace(&format!("/effective/{prop}"), &format!("/assume/{prop}"));
+            if changed.contains(assume.as_str()) {
+                continue;
+            }
+        }
+        let mut message = format!("`{id}` changed: `{}` -> `{}`", show(&f.text), show(&g.text));
+        if matches!(f.kind, "function" | "decision") {
+            let name = id.rsplit('/').next().unwrap_or(id);
+            let users: Vec<&str> = new
+                .iter()
+                .filter(|(uid, u)| *uid != id && u.calls.contains(name))
+                .map(|(uid, _)| uid.as_str())
+                .collect();
+            if !users.is_empty() {
+                message.push_str(&format!("; used by {}", users.join(", ")));
+            }
+        }
+        items.push(DiffItem {
+            tier: DiffTier::ReviewRequired,
+            category: f.kind,
+            id: id.clone(),
+            message,
+        });
+    }
+    for (id, g) in &new {
+        if !old.contains_key(id) && matches!(g.kind, "assume" | "fairness" | "setting" | "terminal")
+        {
+            items.push(DiffItem {
+                tier: DiffTier::ReviewRequired,
+                category: g.kind,
+                id: id.clone(),
+                message: format!("`{id}` added: `{}`", show(&g.text)),
+            });
+        }
+    }
+}
+
+fn show(text: &str) -> &str {
+    if text.is_empty() {
+        "(none)"
+    } else {
+        text
+    }
 }
 
 pub fn render_human(r: &DiffReport) -> String {
@@ -774,6 +914,92 @@ pub fn render_pr_comment(r: &DiffReport) -> String {
     out
 }
 
+/// The spec and its recursive `include`s as one revision stores them.
+enum Snapshot {
+    /// By path relative to the spec's directory.
+    Files(BTreeMap<String, String>),
+    /// The revision has no such spec.
+    NoSpec,
+    /// The revision lacks this included file (repository-relative path).
+    Missing(String),
+}
+
+fn snapshot(root: &Path, rev: &str, spec_rel: &str) -> Result<Snapshot, String> {
+    let include = regex::Regex::new(r#"(?m)^\s*include\s+"([^"]+)""#).map_err(|e| e.to_string())?;
+    let spec_dir = Path::new(spec_rel)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let in_repo = |rel: &str| {
+        if spec_dir.is_empty() {
+            rel.to_string()
+        } else {
+            format!("{spec_dir}/{rel}")
+        }
+    };
+    let name = Path::new(spec_rel)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| spec_rel.to_string());
+    let Some(text) = git_show(root, rev, spec_rel) else {
+        return Ok(Snapshot::NoSpec);
+    };
+    let mut files = BTreeMap::new();
+    let mut seen = BTreeSet::from([name.clone()]);
+    let mut queue = vec![(name, text)];
+    while let Some((rel, text)) = queue.pop() {
+        let dir = Path::new(&rel)
+            .parent()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        for cap in include.captures_iter(&text) {
+            let inc = &cap[1];
+            let child = if dir.is_empty() {
+                inc.to_string()
+            } else {
+                format!("{dir}/{inc}")
+            };
+            if !seen.insert(child.clone()) {
+                continue;
+            }
+            match git_show(root, rev, &in_repo(&child)) {
+                Some(t) => queue.push((child, t)),
+                None => return Ok(Snapshot::Missing(in_repo(&child))),
+            }
+        }
+        files.insert(rel, text);
+    }
+    Ok(Snapshot::Files(files))
+}
+
+/// Compile a snapshot from a private directory holding exactly its files.
+fn compile_snapshot(spec_rel: &str, files: &BTreeMap<String, String>) -> Result<Gate, String> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("meta-diff-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let write = || -> std::io::Result<()> {
+        for (rel, text) in files {
+            let path = dir.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, text)?;
+        }
+        Ok(())
+    };
+    let name = Path::new(spec_rel)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| spec_rel.to_string());
+    let result = match write() {
+        Ok(()) => compile_text(spec_rel, &files[&name], &dir),
+        Err(e) => Err(format!("cannot stage `{spec_rel}` for comparison: {e}")),
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
 fn compile_text(name: &str, text: &str, root: &Path) -> Result<Gate, String> {
     let src = Source::new(name, text);
     let compiled = compile::compile_with_dir(&src, Some(root));
@@ -804,4 +1030,205 @@ fn git_show(root: &Path, rev: &str, path: &str) -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Repo(tempfile::TempDir);
+
+    impl Repo {
+        fn new(files: &[(&str, &str)]) -> Repo {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let r = Repo(dir);
+            r.git(&["init", "-q"]);
+            r.git(&["config", "user.email", "test@example.com"]);
+            r.git(&["config", "user.name", "test"]);
+            for (p, t) in files {
+                r.write(p, t);
+            }
+            r.git(&["add", "."]);
+            r.git(&["commit", "-qm", "base"]);
+            r
+        }
+
+        fn git(&self, args: &[&str]) {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(self.0.path())
+                .args(args)
+                .status()
+                .expect("git")
+                .success();
+            assert!(ok, "git {args:?}");
+        }
+
+        fn write(&self, rel: &str, text: &str) {
+            let path = self.0.path().join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(path, text).expect("write");
+        }
+
+        fn diff(&self) -> DiffReport {
+            run(self.0.path(), "gate.meta", "HEAD", None).expect("diff")
+        }
+    }
+
+    fn worker() -> String {
+        std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/concurrency/retries.meta"),
+        )
+        .expect("example")
+    }
+
+    fn ids(r: &DiffReport) -> Vec<(DiffTier, &str)> {
+        r.items.iter().map(|i| (i.tier, i.id.as_str())).collect()
+    }
+
+    #[test]
+    fn an_added_assumption_needs_review() {
+        let base = worker();
+        let r = Repo::new(&[("gate.meta", &base)]);
+        r.write(
+            "gate.meta",
+            &base.replace(
+                "property Completes {",
+                "property Completes assume { strong fair succeed } {",
+            ),
+        );
+        let d = r.diff();
+        assert_eq!(
+            ids(&d),
+            [(DiffTier::ReviewRequired, "JOB-001/Worker/assume/Completes")],
+            "{:#?}",
+            d.items
+        );
+        assert!(d.items[0].message.contains("strong fair succeed"));
+    }
+
+    #[test]
+    fn a_weakened_property_under_the_same_name_needs_review() {
+        let base = worker();
+        let r = Repo::new(&[("gate.meta", &base)]);
+        r.write(
+            "gate.meta",
+            &base.replace("eventually job == Done", "eventually true"),
+        );
+        let d = r.diff();
+        assert_eq!(
+            ids(&d),
+            [(
+                DiffTier::ReviewRequired,
+                "JOB-001/Worker/property/Completes"
+            )]
+        );
+        assert!(
+            d.items[0]
+                .message
+                .contains("`eventually job == Done` -> `eventually true`"),
+            "{}",
+            d.items[0].message
+        );
+    }
+
+    #[test]
+    fn formatting_alone_changes_nothing() {
+        let base = worker();
+        let r = Repo::new(&[("gate.meta", &base)]);
+        let reformatted = format!(
+            "// reformatted\n{}",
+            base.replace("eventually job == Done", "eventually   (job == Done)")
+                .replace("\n\n", "\n\n\n")
+        );
+        r.write("gate.meta", &reformatted);
+        let d = r.diff();
+        assert!(d.items.is_empty(), "{:#?}", d.items);
+    }
+
+    #[test]
+    fn a_default_fairness_change_shows_every_affected_property() {
+        let base = worker();
+        let r = Repo::new(&[("gate.meta", &base)]);
+        r.write(
+            "gate.meta",
+            &base.replace("fair action succeed", "strong fair action succeed"),
+        );
+        let d = r.diff();
+        let got = ids(&d);
+        assert!(
+            got.contains(&(DiffTier::ReviewRequired, "JOB-001/Worker/fairness/succeed")),
+            "{got:?}"
+        );
+        assert!(
+            got.contains(&(
+                DiffTier::ReviewRequired,
+                "JOB-001/Worker/effective/Completes"
+            )),
+            "{got:?}"
+        );
+    }
+
+    const SHARED: &str = "fn cap(x: Int) -> Int = min(x, 10)\n";
+    const NESTED: &str = "include \"inner.meta\"\nfn limit(x: Int) -> Int = cap(x)\n";
+    const GATE: &str = r#"include "lib/outer.meta"
+spec s {
+  law Capped { forall x in 0..=20: limit(x) <= 10 }
+}
+"#;
+
+    #[test]
+    fn nested_includes_are_read_from_each_revision() {
+        let r = Repo::new(&[
+            ("gate.meta", GATE),
+            ("lib/outer.meta", NESTED),
+            ("lib/inner.meta", SHARED),
+        ]);
+        // Only the innermost shared function changes, in the worktree.
+        r.write("lib/inner.meta", "fn cap(x: Int) -> Int = min(x, 9)\n");
+        let d = r.diff();
+        let item = d
+            .items
+            .iter()
+            .find(|i| i.id == "function/cap")
+            .unwrap_or_else(|| panic!("{:#?}", d.items));
+        assert_eq!(item.tier, DiffTier::ReviewRequired);
+        assert!(item.message.contains("min(x, 10)"), "{}", item.message);
+        assert!(
+            item.message.contains("used by") && item.message.contains("law/Capped"),
+            "{}",
+            item.message
+        );
+        assert!(item.message.contains("function/limit"), "{}", item.message);
+    }
+
+    #[test]
+    fn a_missing_base_include_is_reported_as_incomparable() {
+        let r = Repo::new(&[("gate.meta", GATE), ("lib/outer.meta", NESTED)]);
+        r.write("lib/inner.meta", SHARED);
+        let d = r.diff();
+        assert_eq!(d.items.len(), 1, "{:#?}", d.items);
+        assert_eq!(d.items[0].category, "include");
+        assert_eq!(d.items[0].id, "lib/inner.meta");
+    }
+
+    #[test]
+    fn dropping_proof_exhaustive_or_exhaustiveness_is_breaking() {
+        let base = "spec s {\n  proof exhaustive\n  law L { forall x in 0..=3: x >= 0 }\n}\n";
+        let r = Repo::new(&[("gate.meta", base)]);
+        r.write("gate.meta", &base.replace("  proof exhaustive\n", ""));
+        let d = r.diff();
+        assert_eq!(ids(&d), [(DiffTier::Breaking, "s")], "{:#?}", d.items);
+
+        let r = Repo::new(&[("gate.meta", base)]);
+        r.write(
+            "gate.meta",
+            &base
+                .replace("  proof exhaustive\n", "")
+                .replace("0..=3", "0..=100000"),
+        );
+        let d = r.diff();
+        let got = ids(&d);
+        assert!(got.contains(&(DiffTier::Breaking, "law/L")), "{got:?}");
+    }
 }

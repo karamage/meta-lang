@@ -413,3 +413,45 @@ fn synthesized_vectors_span_large_products_and_replay_the_correct_row() {
         }
     }
 }
+
+#[test]
+fn a_broken_return_type_blames_the_function_and_names_the_call() {
+    let src = "type Bit = Int where self in 0..=1\nfn flip(x: Bit) -> Bit = x + 1\nspec bits {\n  proof exhaustive\n  law AtZero { flip(0) == 1 }\n}\n";
+    // The one call the law makes stays in range.
+    assert!(codes(src).is_empty(), "{:?}", codes(src));
+
+    let all = src.replace("flip(0) == 1", "forall x in Bit: flip(x) == 1 - x");
+    let c = compile_str(&all);
+    let d = c
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "E0507")
+        .expect("E0507");
+    assert!(d.message.contains("`flip` returned 2"), "{}", d.message);
+    let fn_at = all.find("fn flip").expect("fn");
+    assert_eq!(d.span.start, fn_at, "primary span is the definition");
+    let (call, label) = d.secondary.as_ref().expect("call site");
+    assert_eq!(&all[call.start..call.end], "flip(x)");
+    assert_eq!(label, "called here");
+    assert!(d.notes.iter().any(|n| n.contains("x = 1")), "{:?}", d.notes);
+}
+
+#[test]
+fn a_broken_argument_type_blames_the_caller_and_names_the_definition() {
+    let src = "type Bit = Int where self in 0..=1\nfn flip(x: Bit) -> Bit = 1 - x\nspec bits {\n  law Caller { forall x in 0..=2: flip(x) <= 1 }\n}\n";
+    let c = compile_str(src);
+    let d = c
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "E0507")
+        .expect("E0507");
+    assert!(
+        d.message.contains("argument `x` of `flip` is 2"),
+        "{}",
+        d.message
+    );
+    assert_eq!(&src[d.span.start..d.span.end], "flip(x)");
+    let (def, label) = d.secondary.as_ref().expect("definition");
+    assert_eq!(def.start, src.find("fn flip").expect("fn"));
+    assert!(label.contains("requires `x: Bit`"), "{label}");
+}

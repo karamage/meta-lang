@@ -143,6 +143,18 @@ pub struct Waiver {
 }
 
 impl Gate {
+    /// One result per verified condition, as `meta verify --format json` reports them.
+    pub fn condition_results(&self) -> Vec<crate::verify::evidence::ConditionResult> {
+        crate::verify::evidence::condition_results(&self.proof)
+    }
+
+    /// Canonical text of every claim and assumption, for semantic diffs.
+    pub fn fingerprints(
+        &self,
+    ) -> std::collections::BTreeMap<String, crate::verify::fingerprint::Fingerprint> {
+        crate::verify::fingerprint::fingerprints(&self.proof, &self.model)
+    }
+
     pub fn check_count(&self) -> usize {
         self.requirements.iter().map(|r| r.checks.len()).sum()
     }
@@ -516,7 +528,7 @@ pub enum CheckKind {
         summary: String,
     },
     DecisionConform(DecisionConformPlan),
-    MachineConform(MachineConformPlan),
+    MachineConform(Box<MachineConformPlan>),
     Run(RunPlan),
     Cases(CasesPlan),
     Forall(ForallPlan),

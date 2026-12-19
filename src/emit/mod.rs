@@ -17,10 +17,13 @@ use crate::sema::{SemanticModel, Ty};
 use crate::syntax::ast::{Expr, QuantDomain};
 use crate::syntax::pretty;
 
+pub mod coverage;
 mod html;
 pub mod itf;
 mod scaffold;
 mod smt;
+#[cfg(test)]
+mod tests;
 mod tla;
 
 pub const REPO_URL: &str = "https://github.com/karamage/meta-lang";
@@ -79,6 +82,36 @@ impl Emit {
     }
 }
 
+/// The exported text, and for `tla` / `smt2` what it covers.
+pub struct Emitted {
+    pub text: String,
+    pub coverage: Option<coverage::Coverage>,
+}
+
+/// Like [`emit`], also returning what a TLA+ or SMT-LIB export translated.
+pub fn emit_with_coverage(gate: &Gate, spec_rel: &str, what: Emit) -> Emitted {
+    match what {
+        Emit::Tla => {
+            let (text, cov) = tla::tla(gate, spec_rel);
+            Emitted {
+                text,
+                coverage: Some(cov),
+            }
+        }
+        Emit::Smt2 => {
+            let (text, cov) = smt::smt2(gate, spec_rel);
+            Emitted {
+                text,
+                coverage: Some(cov),
+            }
+        }
+        _ => Emitted {
+            text: emit(gate, spec_rel, what),
+            coverage: None,
+        },
+    }
+}
+
 pub fn emit(gate: &Gate, spec_rel: &str, what: Emit) -> String {
     match what {
         Emit::Plan => plan(gate, spec_rel),
@@ -87,14 +120,14 @@ pub fn emit(gate: &Gate, spec_rel: &str, what: Emit) -> String {
             serde_json::to_string_pretty(&v).expect("gate serializes") + "\n"
         }
         Emit::Markdown => markdown(gate, spec_rel),
-        Emit::Tla => tla::tla(gate, spec_rel),
+        Emit::Tla => tla::tla(gate, spec_rel).0,
         Emit::Dot => dot(gate, spec_rel),
         Emit::Html => html::html(gate, spec_rel),
         Emit::ScaffoldPy => scaffold::scaffold(gate, spec_rel, scaffold::ScaffoldLang::Python),
         Emit::ScaffoldTs => scaffold::scaffold(gate, spec_rel, scaffold::ScaffoldLang::TypeScript),
         Emit::ScaffoldGo => scaffold::scaffold(gate, spec_rel, scaffold::ScaffoldLang::Go),
         Emit::ScaffoldRust => scaffold::scaffold(gate, spec_rel, scaffold::ScaffoldLang::Rust),
-        Emit::Smt2 => smt::smt2(gate, spec_rel),
+        Emit::Smt2 => smt::smt2(gate, spec_rel).0,
         Emit::AgentPrompt => agent_prompt(gate, spec_rel),
         Emit::GithubActions => github_actions(gate, spec_rel),
     }

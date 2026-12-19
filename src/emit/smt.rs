@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::coverage::{Coverage, Recorder};
 use super::{collect_calls, definition_order};
 use crate::ir::Gate;
 use crate::sema::{SemanticModel, Ty};
@@ -16,14 +17,18 @@ use crate::syntax::ast::*;
 
 type Tr = Result<String, String>;
 
-pub(super) fn smt2(gate: &Gate, spec_rel: &str) -> String {
+pub(super) fn smt2(gate: &Gate, spec_rel: &str) -> (String, Coverage) {
     let model = &gate.model;
+    let mut rec = Recorder::default();
     let mut out = format!(
         "; SMT-LIB 2 proof obligations generated from {spec_rel} by meta-lang.\n\
          ; Run: z3 file.smt2   Every (check-sat) asserts a negated property: `unsat` = proved.\n\
          ; Invariant obligations prove the invariant is inductive (preserved by every\n\
          ; action from any state satisfying it). `sat` there means a real bug, or an\n\
          ; invariant that holds on reachable states but needs strengthening to be inductive.\n\
+         ; Integers here are unbounded; meta-lang's are checked 64-bit, so an overflow that\n\
+         ; `meta verify` reports as an error is not modelled. Division by a value that may\n\
+         ; be zero is never encoded: SMT-LIB leaves it unspecified.\n\
          (set-logic ALL)\n\n"
     );
 
@@ -46,10 +51,19 @@ pub(super) fn smt2(gate: &Gate, spec_rel: &str) -> String {
     };
 
     for name in definition_order(model) {
+        let kind = if model.fns.contains_key(&name) {
+            "function"
+        } else {
+            "decision"
+        };
         match cx.definition(&name) {
-            Ok(def) => out.push_str(&def),
+            Ok(def) => {
+                out.push_str(&def);
+                rec.emitted(kind, &name, None, "definition");
+            }
             Err(why) => {
                 out.push_str(&format!("; `{name}` not translated: {why}\n"));
+                rec.skipped(kind, &name, None, &why);
                 cx.unavailable.insert(name, why);
             }
         }
@@ -59,28 +73,92 @@ pub(super) fn smt2(gate: &Gate, spec_rel: &str) -> String {
     for (_, law) in &model.laws {
         out.push_str(&format!("; law {}\n", law.name.name));
         match cx.law(law) {
-            Ok(body) => out.push_str(&format!(
-                "(push)\n{body}(check-sat) ; expect unsat\n(pop)\n\n"
-            )),
-            Err(why) => out.push_str(&format!("; skipped: {why}\n\n")),
+            Ok(body) => {
+                out.push_str(&format!(
+                    "(push)\n{body}(check-sat) ; expect unsat\n(pop)\n\n"
+                ));
+                rec.emitted("law", &law.name.name, None, "obligation");
+            }
+            Err(why) => {
+                out.push_str(&format!("; skipped: {why}\n\n"));
+                rec.skipped("law", &law.name.name, None, &why);
+            }
         }
     }
 
     for vm in &gate.proof.machines {
+        let m = Some(vm.name.as_str());
         for act in &vm.decl.actions {
             out.push_str(&format!(
                 "; machine {}: `{}` preserves the invariants and state types\n",
                 vm.name, act.name.name
             ));
             match cx.preservation(&vm.decl, &vm.state_fields, act) {
-                Ok(body) => out.push_str(&format!(
-                    "(push)\n{body}(check-sat) ; expect unsat\n(pop)\n\n"
-                )),
-                Err(why) => out.push_str(&format!("; skipped: {why}\n\n")),
+                Ok(body) => {
+                    out.push_str(&format!(
+                        "(push)\n{body}(check-sat) ; expect unsat\n(pop)\n\n"
+                    ));
+                    rec.emitted("preservation", &act.name.name, m, "obligation");
+                }
+                Err(Skip::Nothing(why)) => {
+                    out.push_str(&format!("; skipped: {why}\n\n"));
+                    rec.out_of_scope("preservation", &act.name.name, m, &why);
+                }
+                Err(Skip::Unsupported(why)) => {
+                    out.push_str(&format!("; skipped: {why}\n\n"));
+                    rec.skipped("preservation", &act.name.name, m, &why);
+                }
             }
         }
+        let temporal =
+            "temporal and reachability conditions are not SMT obligations; export TLA+ for them";
+        for p in &vm.decl.properties {
+            rec.out_of_scope("property", &p.name.name, m, temporal);
+        }
+        for t in &vm.decl.transitions {
+            rec.out_of_scope("transition", &t.name.name, m, temporal);
+        }
+        for g in &vm.decl.reachables {
+            rec.out_of_scope("reachable", &g.name.name, m, temporal);
+        }
+        for ex in &vm.decl.expects {
+            rec.out_of_scope(
+                "expect",
+                &crate::syntax::pretty::quant_expect(ex),
+                m,
+                "quantitative Markov expectations are decided only by `meta verify`",
+            );
+        }
+        for sc in &vm.decl.scenarios {
+            rec.out_of_scope(
+                "scenario",
+                &sc.name.name,
+                m,
+                "scenarios are regression tests run by `meta verify`",
+            );
+        }
     }
-    out
+    (out, rec.finish("smt2", spec_rel))
+}
+
+/// Why an action has no preservation obligation.
+enum Skip {
+    /// There is nothing to prove.
+    Nothing(String),
+    /// The translation does not cover a construct the action uses.
+    Unsupported(String),
+}
+
+impl From<String> for Skip {
+    fn from(s: String) -> Self {
+        Skip::Unsupported(s)
+    }
+}
+
+impl From<&str> for Skip {
+    fn from(s: &str) -> Self {
+        Skip::Unsupported(s.to_string())
+    }
 }
 
 /// Functions and decision tables, callees first, so every `define-fun` only
@@ -272,13 +350,19 @@ impl Smt<'_> {
         }
     }
 
-    fn preservation(&mut self, mac: &MachineDecl, fields: &[(String, Ty)], act: &ActionDecl) -> Tr {
+    fn preservation(
+        &mut self,
+        mac: &MachineDecl,
+        fields: &[(String, Ty)],
+        act: &ActionDecl,
+    ) -> Result<String, Skip> {
         if act.is_multi_step() {
             return Err("multi-step actions (threads) are not encoded".into());
         }
         let Some(steps) = act.step() else {
             return Err("relational actions (no `step`) are not encoded".into());
         };
+        super::tla::step_is_encodable(act)?;
         let mut out = String::new();
         for (f, ty) in fields {
             self.declare(f, ty, &mut out)?;
@@ -338,7 +422,9 @@ impl Smt<'_> {
             }
         }
         if post.is_empty() {
-            return Err("nothing to prove (no invariants, `ensure` or refined fields)".into());
+            return Err(Skip::Nothing(
+                "nothing to prove (no invariants, `ensure` or refined fields)".into(),
+            ));
         }
         out.push_str(&format!("(assert (not {}))\n", and(post)));
         Ok(out)
@@ -428,6 +514,14 @@ impl Smt<'_> {
                     } else {
                         format!("(not {m})")
                     });
+                }
+                if matches!(op, BinOp::Div | BinOp::Rem)
+                    && !matches!(rhs.as_ref(), Expr::Int(n, _) if *n != 0)
+                {
+                    return Err(format!(
+                        "division by `{}`, which may be zero, is not encoded",
+                        crate::syntax::pretty::expr_top(rhs)
+                    ));
                 }
                 let (l, r) = (self.expr(lhs)?, self.expr(rhs)?);
                 let f = match op {
