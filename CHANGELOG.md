@@ -2,7 +2,9 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.3.1] - 2026-12-22
+
+Import boundaries now catch a forbidden dependency however it is written, and say so when they cannot tell.
 
 ### Changed (behaviour)
 - **Import boundaries catch dependencies they used to miss**, so a gate that passed may now fail. This affects `layers`, `acyclic imports`, component `forbids` and `internal`, `must not import`, `meta reconcile`, `meta scan` and the import evidence of `meta index`:
@@ -182,6 +184,7 @@ Initial release.
 - Claude Code integration: `meta hook claude-guard` (PreToolUse) and `meta hook claude-stop` (Stop).
 - A reusable GitHub Action and an install script for prebuilt binaries.
 
+[0.3.1]: https://github.com/karamage/meta-lang/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/karamage/meta-lang/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/karamage/meta-lang/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/karamage/meta-lang/compare/v0.2.0...v0.2.1
