@@ -3,8 +3,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub use crate::engine::fs::{read_text, to_slash};
+pub use crate::engine::fs::{line_starts, read_text, shorten, to_slash};
 use crate::engine::git::{self, GitState};
+use crate::engine::imports::Import;
+use crate::engine::resolve::Resolver;
 
 pub struct Workspace {
     pub root: PathBuf,
@@ -12,6 +14,7 @@ pub struct Workspace {
     pub files: Vec<String>,
     pub base: String,
     git: OnceLock<Result<GitState, String>>,
+    resolver: OnceLock<Resolver>,
 }
 
 impl Workspace {
@@ -40,6 +43,7 @@ impl Workspace {
             files,
             base: base.to_string(),
             git: OnceLock::new(),
+            resolver: OnceLock::new(),
         }
     }
 
@@ -52,18 +56,18 @@ impl Workspace {
         self.root.join(rel)
     }
 
+    /// The imports of the file at `rel`, resolved against the workspace.
+    pub fn imports(&self, rel: &str, text: &str) -> Vec<Import> {
+        self.resolver
+            .get_or_init(|| Resolver::new(&self.root, &self.files))
+            .imports(rel, text)
+    }
+
     /// Read a file as UTF-8 text. Binary files (NUL in the first 8 KiB) and
     /// unreadable files yield `None`.
     pub fn read_text(&self, rel: &str) -> Option<String> {
         read_text(&self.abs(rel))
     }
-}
-
-/// Byte offsets where each line starts.
-pub fn line_starts(text: &str) -> Vec<usize> {
-    let mut v = vec![0];
-    v.extend(text.match_indices('\n').map(|(i, _)| i + 1));
-    v
 }
 
 /// One-based `(line, column)` for a byte offset given precomputed line starts.
@@ -81,13 +85,4 @@ pub fn snippet(text: &str, starts: &[usize], line: usize) -> String {
     let start = starts[line - 1];
     let end = starts.get(line).map(|e| e - 1).unwrap_or(text.len());
     shorten(text[start..end].trim(), 160)
-}
-
-pub fn shorten(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    let mut out: String = s.chars().take(max - 1).collect();
-    out.push('…');
-    out
 }

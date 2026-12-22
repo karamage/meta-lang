@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed (behaviour)
+- **Import boundaries catch dependencies they used to miss**, so a gate that passed may now fail. This affects `layers`, `acyclic imports`, component `forbids` and `internal`, `must not import`, `meta reconcile`, `meta scan` and the import evidence of `meta index`:
+  - Rust paths written in place (`crate::infra::db::q()`), `super::`/`self::` paths, `use` inside a one-line body, and `crate::` in workspace members (`crates/*/src`).
+  - TypeScript `paths` and `baseUrl` aliases from `tsconfig.json`/`jsconfig.json` (with `extends` and `references`), and `` import(`x`) ``.
+  - Python `from pkg import submodule`, `importlib.import_module("x")`, `__import__("x")`, and source roots such as `src/`.
+- **Unresolved imports are reported.** Computed module names and unexplained aliases turn a passing boundary check into a warning; `--strict` fails on it.
+- An unresolved import or one inside the same component is no longer offered as an "allowed peer precedent".
+
+### Fixed
+- Rust character literals such as `'"'` no longer hide the imports after them, and import examples in Python docstrings are ignored.
+
 ## [0.3.0] - 2026-12-19
 
 Verification results that say what was checked, how, and under which assumptions; ideas from Anthropic's Rattle research preview, implemented independently in Rust (see [`docs/rattle-integration-plan.md`](docs/rattle-integration-plan.md)).

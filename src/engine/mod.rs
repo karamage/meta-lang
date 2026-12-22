@@ -20,6 +20,7 @@ pub mod json_check;
 pub mod log_validate;
 pub mod process;
 pub mod prop;
+pub mod resolve;
 pub mod symbols;
 pub mod workspace;
 
@@ -885,16 +886,18 @@ impl<'a> Ctx<'a> {
             return self.vacuous(set);
         }
         let mut findings = Vec::new();
+        let mut unresolved = Vec::new();
         for f in &files {
             let Some(text) = self.ws.read_text(f) else {
                 continue;
             };
-            let imports = imports::extract(f, &text);
+            let imports = self.ws.imports(f, &text);
             if imports.is_empty() {
                 continue;
             }
             let starts = line_starts(&text);
             for imp in imports {
+                let mut hit = false;
                 for t in targets {
                     if imp.candidates.iter().any(|c| t.set.is_match(c)) {
                         let resolved = imp
@@ -912,19 +915,24 @@ impl<'a> Ctx<'a> {
                             )
                             .snippet(snippet(&text, &starts, imp.line)),
                         );
+                        hit = true;
                         break;
                     }
                 }
+                if imp.unresolved && !hit {
+                    unresolved.push(arch::unresolved_finding(f, &imp));
+                }
             }
         }
-        if findings.is_empty() {
+        let outcome = if findings.is_empty() {
             Outcome::pass(format!(
                 "no forbidden imports in {}",
                 count(files.len(), "file")
             ))
         } else {
             Outcome::fail(count(findings.len(), "forbidden import"), findings)
-        }
+        };
+        arch::with_unresolved(outcome, unresolved)
     }
 
     fn added_lines(&self, set: &FileSet, pattern: &Pattern) -> Outcome {

@@ -5,6 +5,8 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
+use crate::engine::fs::line_starts;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Import {
     /// One-based line of the module specifier.
@@ -14,69 +16,125 @@ pub struct Import {
     /// Normalized forms to match against: repo-relative resolved paths for
     /// relative imports, `/`-separated module paths otherwise.
     pub candidates: Vec<String>,
+    /// The names in Python's `from module import a, b`.
+    pub names: Vec<String>,
+    /// The target cannot be determined statically: a computed module name or
+    /// an alias no configuration explains. Checks report these.
+    pub unresolved: bool,
 }
 
 fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pattern).expect("static import regex"))
 }
 
+/// One import as found in the source, before normalization.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Found {
+    offset: usize,
+    raw: String,
+    names: Vec<String>,
+    unresolved: bool,
+}
+
+impl Found {
+    fn module(offset: usize, raw: &str) -> Found {
+        Found {
+            offset,
+            raw: raw.to_string(),
+            names: Vec::new(),
+            unresolved: false,
+        }
+    }
+}
+
+/// Extract imports from the text alone. Checks go through
+/// `Workspace::imports`, which also resolves them against the file tree.
 pub fn extract(path: &str, text: &str) -> Vec<Import> {
     let ext = path.rsplit('.').next().unwrap_or("");
-    let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
     let cleaned = mask_comments_for_imports(ext, text);
-    let mut found: Vec<(usize, String)> = Vec::new();
+    let mut found: Vec<Found> = Vec::new();
+    // Inline `mod name { ... }` blocks, which shift what `super` means.
+    let mut inline_mods: Vec<(usize, usize, String)> = Vec::new();
+    let mut captures = |r: &Regex, src: &str| {
+        for c in r.captures_iter(src) {
+            let m = c.get(1).expect("group 1");
+            found.push(Found::module(m.start(), m.as_str()));
+        }
+    };
     match ext {
         "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" | "vue" | "svelte"
         | "astro" => {
             static FROM: OnceLock<Regex> = OnceLock::new();
             static BARE: OnceLock<Regex> = OnceLock::new();
             static CALL: OnceLock<Regex> = OnceLock::new();
-            let from = re(
-                &FROM,
-                r#"(?m)^\s*(?:import|export)\s+(?:type\s+)?[\w*{}\s,$]*?\s*from\s*['"]([^'"\n]+)['"]"#,
+            captures(
+                re(
+                    &FROM,
+                    r#"(?m)^\s*(?:import|export)\s+(?:type\s+)?[\w*{}\s,$]*?\s*from\s*['"]([^'"\n]+)['"]"#,
+                ),
+                &cleaned,
             );
-            let bare = re(&BARE, r#"(?m)^\s*import\s*['"]([^'"\n]+)['"]"#);
-            let call = re(
-                &CALL,
-                r#"\b(?:require|import)\s*\(\s*['"]([^'"\n]+)['"]\s*\)"#,
+            captures(
+                re(&BARE, r#"(?m)^\s*import\s*['"]([^'"\n]+)['"]"#),
+                &cleaned,
             );
-            for r in [from, bare, call] {
-                for c in r.captures_iter(&cleaned) {
-                    let m = c.get(1).expect("group 1");
-                    found.push((m.start(), m.as_str().to_string()));
-                }
-            }
+            let call = re(&CALL, r"\b(?:require|import)\s*\(");
+            extract_calls(&cleaned, call, &mut found);
         }
         "py" | "pyi" => {
             static FROM: OnceLock<Regex> = OnceLock::new();
             static IMPORT: OnceLock<Regex> = OnceLock::new();
-            let from = re(&FROM, r"(?m)^\s*from\s+(\.*[\w.]*)\s+import\b");
+            static CALL: OnceLock<Regex> = OnceLock::new();
+            let from = re(
+                &FROM,
+                r"(?m)^\s*from\s+(\.*[\w.]*)\s+import\b[ \t]*(\([^)]*\)|(?:[^\n\\]|\\\r?\n)*)",
+            );
             let import = re(
                 &IMPORT,
                 r"(?m)^\s*import\s+([\w.]+(?:\s+as\s+\w+)?(?:\s*,\s*[\w.]+(?:\s+as\s+\w+)?)*)",
             );
             for c in from.captures_iter(&cleaned) {
                 let m = c.get(1).expect("group 1");
-                found.push((m.start(), m.as_str().to_string()));
+                let names = c[2]
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .split(',')
+                    .filter_map(|n| {
+                        n.trim_matches(|c: char| c.is_whitespace() || "()\\".contains(c))
+                            .split_whitespace()
+                            .next()
+                    })
+                    .filter(|n| *n != "*")
+                    .map(str::to_string)
+                    .collect();
+                found.push(Found {
+                    names,
+                    ..Found::module(m.start(), m.as_str())
+                });
             }
             for c in import.captures_iter(&cleaned) {
                 let m = c.get(1).expect("group 1");
                 for part in m.as_str().split(',') {
                     let name = part.split_whitespace().next().unwrap_or("");
                     if !name.is_empty() {
-                        found.push((m.start(), name.to_string()));
+                        found.push(Found::module(m.start(), name));
                     }
                 }
             }
+            let call = re(&CALL, r"\b(?:import_module|__import__)\s*\(");
+            extract_calls(&cleaned, call, &mut found);
         }
         "rs" => {
             let no_tests = mask_rust_cfg_test(&cleaned);
-            extract_rust_uses(&no_tests, &mut found);
+            inline_mods = rust_inline_mods(&no_tests);
+            let paths = extract_rust_uses(&no_tests, &mut found);
+            extract_rust_paths(&paths, &mut found);
             static EXTERN: OnceLock<Regex> = OnceLock::new();
             let ext_re = re(&EXTERN, r"(?m)^\s*extern\s+crate\s+(\w+)");
             for c in ext_re.captures_iter(&no_tests) {
                 let m = c.get(1).expect("group 1");
-                found.push((m.start(), m.as_str().to_string()));
+                found.push(Found::module(m.start(), m.as_str()));
             }
         }
         "go" => {
@@ -88,13 +146,13 @@ pub fn extract(path: &str, text: &str) -> Vec<Import> {
             let item = re(&ITEM, r#""([^"]+)""#);
             for c in single.captures_iter(&cleaned) {
                 let m = c.get(1).expect("group 1");
-                found.push((m.start(), m.as_str().to_string()));
+                found.push(Found::module(m.start(), m.as_str()));
             }
             for c in block.captures_iter(&cleaned) {
                 let body = c.get(1).expect("group 1");
                 for i in item.captures_iter(body.as_str()) {
                     let m = i.get(1).expect("group 1");
-                    found.push((body.start() + m.start(), m.as_str().to_string()));
+                    found.push(Found::module(body.start() + m.start(), m.as_str()));
                 }
             }
         }
@@ -103,7 +161,7 @@ pub fn extract(path: &str, text: &str) -> Vec<Import> {
             let inc = re(&INC, r#"(?m)^\s*#\s*include\s*([<"][^>"\n]+[>"])"#);
             for c in inc.captures_iter(&cleaned) {
                 let m = c.get(1).expect("group 1");
-                found.push((m.start(), m.as_str().to_string()));
+                found.push(Found::module(m.start(), m.as_str()));
             }
         }
         "java" | "kt" | "kts" | "scala" => {
@@ -111,7 +169,7 @@ pub fn extract(path: &str, text: &str) -> Vec<Import> {
             let import = re(&IMPORT, r"(?m)^\s*import\s+(?:static\s+)?([\w.]+)");
             for c in import.captures_iter(&cleaned) {
                 let m = c.get(1).expect("group 1");
-                found.push((m.start(), m.as_str().to_string()));
+                found.push(Found::module(m.start(), m.as_str()));
             }
         }
         _ => {}
@@ -119,28 +177,139 @@ pub fn extract(path: &str, text: &str) -> Vec<Import> {
 
     found.sort();
     found.dedup();
-    let starts = crate::engine::workspace::line_starts(text);
-    found
-        .into_iter()
-        .map(|(offset, raw)| {
-            let line = match starts.binary_search(&offset) {
-                Ok(i) => i + 1,
-                Err(i) => i,
-            };
-            let candidates = normalize(ext, dir, &raw);
-            Import {
-                line,
-                raw,
-                candidates,
+    let starts = line_starts(text);
+    let mut out: Vec<Import> = Vec::with_capacity(found.len());
+    for f in found {
+        let line = match starts.binary_search(&f.offset) {
+            Ok(i) => i + 1,
+            Err(i) => i,
+        };
+        // One report per path and line is enough for `a::b::x(a::b::y())`.
+        if ext == "rs"
+            && out
+                .iter()
+                .rev()
+                .take_while(|i| i.line == line)
+                .any(|i| i.raw == f.raw)
+        {
+            continue;
+        }
+        let candidates = if f.unresolved {
+            vec![f.raw.clone()]
+        } else {
+            let mods: Vec<&str> = inline_mods
+                .iter()
+                .filter(|(start, end, _)| (*start..*end).contains(&f.offset))
+                .map(|(_, _, name)| name.as_str())
+                .collect();
+            normalize(ext, path, &mods, &f.raw)
+        };
+        out.push(Import {
+            line,
+            raw: f.raw,
+            candidates,
+            names: f.names,
+            unresolved: f.unresolved,
+        });
+    }
+    out
+}
+
+/// Module-loading calls. A literal argument is an import; anything computed
+/// is recorded as unresolved, because its target is unknown until run time.
+fn extract_calls(cleaned: &str, call: &Regex, found: &mut Vec<Found>) {
+    // Search with string contents blanked so quoted code never matches.
+    let code = blank_strings(cleaned);
+    let bytes = code.as_bytes();
+    for m in call.find_iter(&code) {
+        let before = code[..m.start()].trim_end();
+        let args = code[m.end()..].trim_start();
+        let start = code.len() - args.len();
+        let Some(first) = args.chars().next().filter(|c| *c != ')') else {
+            continue;
+        };
+        if matches!(first, '"' | '\'' | '`') {
+            if let Some(len) = args[1..].find(first) {
+                let literal = &cleaned[start + 1..start + 1 + len];
+                let next = args[len + 2..].trim_start().chars().next();
+                let interpolated = first == '`' && literal.contains("${");
+                if matches!(next, Some(')' | ',')) && !interpolated {
+                    if !literal.is_empty() {
+                        found.push(Found::module(start + 1, literal));
+                    }
+                    continue;
+                }
             }
-        })
-        .collect()
+        }
+        // Another object's method, or a declaration rather than a call.
+        if (before.ends_with('.') && !before.ends_with("importlib."))
+            || before.ends_with("function")
+            || before.ends_with("def")
+        {
+            continue;
+        }
+        let mut depth = 1usize;
+        let mut end = m.end();
+        while end < bytes.len() && depth > 0 {
+            match bytes[end] {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            end += 1;
+        }
+        let after = code[end..].trim_start();
+        if after.starts_with('{') || after.starts_with(':') || after.starts_with("=>") {
+            continue;
+        }
+        let text: String = cleaned[m.start()..end]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        found.push(Found {
+            unresolved: true,
+            ..Found::module(m.start(), &crate::engine::fs::shorten(&text, 60))
+        });
+    }
+}
+
+/// Blank the contents of quoted strings, keeping quotes, newlines and offsets.
+fn blank_strings(cleaned: &str) -> String {
+    let mut out = cleaned.as_bytes().to_vec();
+    let mut i = 0;
+    while i < out.len() {
+        let q = out[i];
+        i += 1;
+        if !matches!(q, b'"' | b'\'' | b'`') {
+            continue;
+        }
+        while i < out.len() && out[i] != q {
+            if out[i] == b'\n' {
+                if q != b'`' {
+                    break;
+                }
+            } else if out[i] == b'\\' && i + 1 < out.len() && out[i + 1] != b'\n' {
+                out[i] = b' ';
+                out[i + 1] = b' ';
+                i += 1;
+            } else {
+                out[i] = b' ';
+            }
+            i += 1;
+        }
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| cleaned.to_string())
 }
 
 /// Replace comments with spaces while keeping byte offsets and newlines identical,
 /// so regex matches never fire on commented-out imports and line numbers stay exact.
 fn mask_comments_for_imports(ext: &str, text: &str) -> String {
     let hash_comments = matches!(ext, "py" | "pyi");
+    let js = matches!(
+        ext,
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" | "vue" | "svelte" | "astro"
+    );
     let bytes = text.as_bytes();
     let mut out = bytes.to_vec();
     let mut i = 0;
@@ -177,17 +346,60 @@ fn mask_comments_for_imports(ext: &str, text: &str) -> String {
                 continue;
             }
         }
+        // Python docstrings: mask, they often quote example imports.
+        if hash_comments && (bytes[i..].starts_with(b"\"\"\"") || bytes[i..].starts_with(b"'''")) {
+            i += 3;
+            while i < n && !(bytes[i] == b && bytes[i..].starts_with(&[b; 3])) {
+                let step = if bytes[i] == b'\\' { 2 } else { 1 };
+                for o in &mut out[i..(i + step).min(n)] {
+                    if *o != b'\n' {
+                        *o = b' ';
+                    }
+                }
+                i += step;
+            }
+            i += 3;
+            continue;
+        }
+        // Rust character literals, so that `'"'` and `'{'` are not syntax.
+        if ext == "rs" && b == b'\'' {
+            let close = if bytes.get(i + 1) == Some(&b'\\') {
+                (i + 3..n.min(i + 13)).find(|&j| bytes[j] == b'\'')
+            } else {
+                let width = text[i + 1..].chars().next().map_or(0, char::len_utf8);
+                Some(i + 1 + width).filter(|&j| width > 0 && bytes.get(j) == Some(&b'\''))
+            };
+            if let Some(close) = close {
+                out[i + 1..close].fill(b' ');
+                i = close;
+            }
+            // Otherwise a lifetime or a loop label.
+            i += 1;
+            continue;
+        }
         // Quoted strings: preserve for languages whose imports are quoted, keep intact so `//` inside URLs isn't a comment
         if b == b'"' || (b == b'\'' && ext != "rs") || (b == b'`' && ext != "rs") {
             let q = b;
             i += 1;
             while i < n {
                 if bytes[i] == b'\\' && i + 1 < n {
+                    if ext == "rs" {
+                        // Escapes are string content too.
+                        for o in &mut out[i..i + 2] {
+                            if *o != b'\n' {
+                                *o = b' ';
+                            }
+                        }
+                    }
                     i += 2;
                     continue;
                 }
                 if bytes[i] == q {
                     i += 1;
+                    break;
+                }
+                // An apostrophe in markup or a regex must not swallow the file.
+                if bytes[i] == b'\n' && (hash_comments || (js && q != b'`')) {
                     break;
                 }
                 // In Rust regular strings, mask interior so `use crate::...` inside test strings isn't parsed as an import.
@@ -314,11 +526,12 @@ fn mask_rust_cfg_test(cleaned: &str) -> String {
 
 /// Parse Rust `use` statements (including multi-line and nested brace groups
 /// like `use crate::{a, b::{self, c as d}};`) and emit every concrete path
-/// with its exact byte offset in `src`.
-fn extract_rust_uses(src: &str, found: &mut Vec<(usize, String)>) {
+/// with its exact byte offset in `src`. Returns `src` with them masked.
+fn extract_rust_uses(src: &str, found: &mut Vec<Found>) -> String {
     static USE_START: OnceLock<Regex> = OnceLock::new();
-    let use_start = re(&USE_START, r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+");
+    let use_start = re(&USE_START, r"\buse\s+");
     let bytes = src.as_bytes();
+    let mut rest = bytes.to_vec();
     for m in use_start.find_iter(src) {
         let start = m.end();
         // Find terminating `;`
@@ -335,16 +548,107 @@ fn extract_rust_uses(src: &str, found: &mut Vec<(usize, String)>) {
         }
         if end > start {
             expand_rust_use_tree(&src[start..end], start, "", found);
+            for b in &mut rest[start..end] {
+                if *b != b'\n' {
+                    *b = b' ';
+                }
+            }
         }
+    }
+    String::from_utf8(rest).unwrap_or_else(|_| src.to_string())
+}
+
+/// Paths written in place, such as `crate::infra::db::connect()`. They reach
+/// another module without any `use`.
+fn extract_rust_paths(src: &str, found: &mut Vec<Found>) {
+    static PATH: OnceLock<Regex> = OnceLock::new();
+    let path = re(
+        &PATH,
+        r"\b(?:crate|super|self)(?:\s*::\s*(?:r#)?[A-Za-z_]\w*)+",
+    );
+    for m in path.find_iter(src) {
+        let before = src[..m.start()].trim_end();
+        // `$crate::` is another crate; `pub(in crate::a)` imports nothing.
+        if before.ends_with('$') || before.ends_with("(in") {
+            continue;
+        }
+        let raw: String = m.as_str().split_whitespace().collect();
+        found.push(Found::module(m.start(), &raw));
     }
 }
 
-fn expand_rust_use_tree(
-    tree: &str,
-    base_offset: usize,
-    prefix: &str,
-    found: &mut Vec<(usize, String)>,
-) {
+fn rust_inline_mods(src: &str) -> Vec<(usize, usize, String)> {
+    static MOD: OnceLock<Regex> = OnceLock::new();
+    let bytes = src.as_bytes();
+    re(&MOD, r"\bmod\s+(\w+)\s*\{")
+        .captures_iter(src)
+        .map(|c| {
+            let start = c.get(0).expect("match").end();
+            let mut end = start;
+            let mut depth = 1usize;
+            while end < bytes.len() && depth > 0 {
+                match bytes[end] {
+                    b'{' => depth += 1,
+                    b'}' => depth -= 1,
+                    _ => {}
+                }
+                end += 1;
+            }
+            (start, end, c[1].to_string())
+        })
+        .collect()
+}
+
+/// The directory holding the crate root of the Rust file at `path`.
+pub(super) fn rust_root(path: &str) -> &str {
+    let mut root = None;
+    let mut start = 0;
+    for (end, _) in path.match_indices('/') {
+        match &path[start..end] {
+            "src" => root = Some(&path[..end]),
+            "tests" | "examples" | "benches" if root.is_none() => root = Some(&path[..end]),
+            _ => {}
+        }
+        start = end + 1;
+    }
+    root.unwrap_or("src")
+}
+
+/// Turn a `crate::`, `self::` or `super::` path into segments below the crate
+/// root. `None` for other crates.
+fn rust_segments(path: &str, inline_mods: &[&str], raw: &str) -> Option<Vec<String>> {
+    let mut segments = raw.split("::").peekable();
+    let mut module: Vec<String> = match *segments.peek()? {
+        "crate" => {
+            segments.next();
+            Vec::new()
+        }
+        "self" | "super" => {
+            let inner = path
+                .strip_prefix(rust_root(path))
+                .unwrap_or(path)
+                .trim_start_matches('/')
+                .trim_end_matches(".rs");
+            let mut m: Vec<String> = inner.split('/').map(str::to_string).collect();
+            let root_file = m.len() == 1 && matches!(m[0].as_str(), "lib" | "main");
+            if root_file || m.last().is_some_and(|l| l == "mod") {
+                m.pop();
+            }
+            m.extend(inline_mods.iter().map(|s| s.to_string()));
+            m
+        }
+        _ => return None,
+    };
+    while let Some(s) = segments.next_if(|s| matches!(*s, "self" | "super")) {
+        if s == "super" {
+            module.pop();
+        }
+    }
+    module.extend(segments.map(|s| s.trim_start_matches("r#").to_string()));
+    Some(module)
+}
+
+fn expand_rust_use_tree(tree: &str, base_offset: usize, prefix: &str, found: &mut Vec<Found>) {
     // Split `tree` by top-level commas (outside `{ ... }`)
     let bytes = tree.as_bytes();
     let mut seg_start = 0usize;
@@ -368,12 +672,7 @@ fn expand_rust_use_tree(
     expand_rust_use_item(&tree[seg_start..], base_offset + seg_start, prefix, found);
 }
 
-fn expand_rust_use_item(
-    raw_item: &str,
-    offset: usize,
-    prefix: &str,
-    found: &mut Vec<(usize, String)>,
-) {
+fn expand_rust_use_item(raw_item: &str, offset: usize, prefix: &str, found: &mut Vec<Found>) {
     let lead = raw_item.len() - raw_item.trim_start().len();
     let item = raw_item.trim();
     if item.is_empty() {
@@ -412,7 +711,7 @@ fn expand_rust_use_item(
         join_rust_path(prefix, leaf)
     };
     if !full.is_empty() {
-        found.push((item_offset, full));
+        found.push(Found::module(item_offset, &full));
     }
 }
 
@@ -427,7 +726,18 @@ fn join_rust_path(prefix: &str, part: &str) -> String {
     }
 }
 
-fn normalize(ext: &str, dir: &str, raw: &str) -> Vec<String> {
+/// The directory a relative Python import starts from.
+pub(super) fn python_package(path: &str, raw: &str) -> String {
+    let dots = raw.chars().take_while(|c| *c == '.').count();
+    let mut base: Vec<&str> = path.split('/').collect();
+    for _ in 0..dots {
+        base.pop();
+    }
+    base.join("/")
+}
+
+fn normalize(ext: &str, path: &str, inline_mods: &[&str], raw: &str) -> Vec<String> {
+    let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
     let mut out = Vec::new();
     match ext {
         "py" | "pyi" => {
@@ -436,11 +746,7 @@ fn normalize(ext: &str, dir: &str, raw: &str) -> Vec<String> {
             let module = rest.replace('.', "/");
             if dots > 0 {
                 // `from ..pkg import x` is relative to the file's package.
-                let mut base: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
-                for _ in 1..dots {
-                    base.pop();
-                }
-                let mut joined = base.join("/");
+                let mut joined = python_package(path, raw);
                 if !module.is_empty() {
                     if !joined.is_empty() {
                         joined.push('/');
@@ -454,7 +760,23 @@ fn normalize(ext: &str, dir: &str, raw: &str) -> Vec<String> {
             out.push(raw.to_string());
         }
         "rs" => {
-            let slash = raw.replace("::", "/");
+            let segments = rust_segments(path, inline_mods, raw);
+            if segments.as_ref().is_some_and(Vec::is_empty) {
+                return vec![raw.to_string()];
+            }
+            // The real location first: `crate` is a different directory in
+            // each crate of a workspace.
+            let mut absolute = raw.to_string();
+            if let Some(s) = segments {
+                let file = format!("{}/{}", rust_root(path), s.join("/"));
+                let parent = file.rsplit_once('/').map(|(p, _)| p.to_string());
+                out.push(file);
+                if s.len() > 1 {
+                    out.extend(parent);
+                }
+                absolute = format!("crate::{}", s.join("::"));
+            }
+            let slash = absolute.replace("::", "/");
             out.push(slash.clone());
             // For `crate::infra::db::Pool`, also offer parent module `crate/infra/db`
             // so symbol imports match component files/globs cleanly.
@@ -463,6 +785,7 @@ fn normalize(ext: &str, dir: &str, raw: &str) -> Vec<String> {
                     out.push(parent.to_string());
                 }
             }
+            out.push(absolute);
             out.push(raw.to_string());
         }
         "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" => {

@@ -8,7 +8,6 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::engine::arch::{import_hits_fileset, import_hits_packages};
-use crate::engine::imports;
 use crate::engine::symbols;
 use crate::engine::workspace::Workspace;
 use crate::intel::{git_activity, is_non_production, is_source_file};
@@ -165,7 +164,7 @@ pub fn run(gate: &Gate, spec_rel: &str, root: &Path, git_window: usize) -> Recon
         let Some(text) = ws.read_text(rel) else {
             continue;
         };
-        for imp in imports::extract(rel, &text) {
+        for imp in ws.imports(rel, &text) {
             let mut matched = None;
             for target in &internal_comps {
                 if !target.owns.is_empty() && import_hits_fileset(&imp, &target.owns) {

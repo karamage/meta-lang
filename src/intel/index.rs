@@ -11,7 +11,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use serde::Serialize;
 
 use crate::engine::cognition::{self, Audit, Entry, Index, SourceFacts};
-use crate::engine::imports;
 use crate::engine::workspace::Workspace;
 use crate::intel::{estimate_tokens, is_non_production, is_source_file};
 use crate::ir::{CheckKind, Component, FileSet, Gate, DEFAULT_INDEX};
@@ -128,7 +127,7 @@ impl ImportGraph {
             let Some(text) = ws.read_text(rel) else {
                 continue;
             };
-            for imp in imports::extract(rel, &text) {
+            for imp in ws.imports(rel, &text) {
                 let mut target = None;
                 for cand in &imp.candidates {
                     let mut c = cand.as_str();

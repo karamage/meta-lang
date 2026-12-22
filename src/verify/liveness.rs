@@ -26,7 +26,7 @@
 
 use std::collections::VecDeque;
 
-use super::machine::Edge;
+use super::graph::Edge;
 use crate::syntax::ast::Fairness;
 
 /// One transition of a lasso: the source state and the index of the edge in
