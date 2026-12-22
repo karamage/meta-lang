@@ -7,7 +7,7 @@ use crate::diag::suggest;
 use crate::engine::imports;
 use crate::engine::symbols::{self, LabelInfo, SymbolInfo};
 use crate::engine::workspace::{line_starts, shorten, Workspace};
-use crate::engine::{Finding, Outcome};
+use crate::engine::{Finding, Outcome, Status};
 use crate::ir::{CheckKind, FileSet, Gate, LayerSpec, Tier};
 use crate::lock::{self, Entries, LOCK_FILE};
 use crate::style::plural;
@@ -15,6 +15,7 @@ use crate::style::plural;
 pub(super) fn check_layers(ws: &Workspace, tier: Tier, layers: &[LayerSpec]) -> Outcome {
     let mut total_files = 0usize;
     let mut findings = Vec::new();
+    let mut unresolved = Vec::new();
 
     for (i, lower) in layers.iter().enumerate() {
         let selected: Vec<&str> = ws
@@ -30,7 +31,8 @@ pub(super) fn check_layers(ws: &Workspace, tier: Tier, layers: &[LayerSpec]) -> 
                 continue;
             };
             let starts = line_starts(&text);
-            for imp in imports::extract(rel, &text) {
+            for imp in ws.imports(rel, &text) {
+                let mut hit = false;
                 for higher in &layers[i + 1..] {
                     let hits_files = import_hits_fileset(&imp, &higher.files);
                     let hits_targets = higher
@@ -58,8 +60,12 @@ pub(super) fn check_layers(ws: &Workspace, tier: Tier, layers: &[LayerSpec]) -> 
                             )
                             .snippet(raw_line),
                         );
+                        hit = true;
                         break;
                     }
+                }
+                if imp.unresolved && !hit && i + 1 < layers.len() {
+                    unresolved.push(unresolved_finding(rel, &imp));
                 }
             }
         }
@@ -74,7 +80,7 @@ pub(super) fn check_layers(ws: &Workspace, tier: Tier, layers: &[LayerSpec]) -> 
         };
     }
 
-    if findings.is_empty() {
+    let outcome = if findings.is_empty() {
         Outcome::pass(format!(
             "verified {}-layer architecture DAG across {total_files} file{}",
             layers.len(),
@@ -89,7 +95,8 @@ pub(super) fn check_layers(ws: &Workspace, tier: Tier, layers: &[LayerSpec]) -> 
             ),
             findings,
         )
-    }
+    };
+    with_unresolved(outcome, unresolved)
 }
 
 pub(super) fn check_acyclic_imports(ws: &Workspace, tier: Tier, files: &FileSet) -> Outcome {
@@ -133,11 +140,16 @@ pub(super) fn check_acyclic_imports(ws: &Workspace, tier: Tier, files: &FileSet)
     // Build directed adjacency list: `adj[u]` holds `(v, line, raw)`
     let n = selected.len();
     let mut adj: Vec<BTreeMap<usize, (usize, String)>> = vec![BTreeMap::new(); n];
+    let mut unresolved = Vec::new();
     for (u, &rel) in selected.iter().enumerate() {
         let Some(text) = ws.read_text(rel) else {
             continue;
         };
-        for imp in imports::extract(rel, &text) {
+        for imp in ws.imports(rel, &text) {
+            if imp.unresolved {
+                unresolved.push(unresolved_finding(rel, &imp));
+                continue;
+            }
             let mut target_node = None;
             for cand in &imp.candidates {
                 if let Some(&v) = key_to_node.get(cand) {
@@ -152,7 +164,13 @@ pub(super) fn check_acyclic_imports(ws: &Workspace, tier: Tier, files: &FileSet)
                 }
             }
             if let Some(v) = target_node {
-                if v != u {
+                // A submodule using items of the module that declares it is how
+                // Rust modules nest, not a cycle between peers.
+                let nests = imp.raw.starts_with("super")
+                    && selected[v]
+                        .strip_suffix("mod.rs")
+                        .is_some_and(|dir| rel.starts_with(dir));
+                if v != u && !nests {
                     adj[u].entry(v).or_insert((imp.line, imp.raw.clone()));
                 }
             }
@@ -220,11 +238,12 @@ pub(super) fn check_acyclic_imports(ws: &Workspace, tier: Tier, files: &FileSet)
     }
 
     if tarjan.sccs.is_empty() {
-        return Outcome::pass(format!(
+        let outcome = Outcome::pass(format!(
             "no circular imports across {} file{}",
             selected.len(),
             plural(selected.len())
         ));
+        return with_unresolved(outcome, unresolved);
     }
 
     let mut findings = Vec::new();
@@ -313,46 +332,74 @@ fn strip_ext(path: &str) -> &str {
     }
 }
 
+pub(super) fn unresolved_finding(rel: &str, imp: &imports::Import) -> Finding {
+    Finding::at(
+        rel,
+        Some(imp.line),
+        None,
+        format!("cannot resolve `{}` statically", imp.raw),
+    )
+}
+
+/// An import nobody could resolve may cross the boundary, so a clean result
+/// becomes a warning, which `--strict` turns into a failure.
+pub(super) fn with_unresolved(mut outcome: Outcome, unresolved: Vec<Finding>) -> Outcome {
+    if unresolved.is_empty() {
+        return outcome;
+    }
+    outcome.summary.push_str(&format!(
+        "; {} unresolved import{} not checked",
+        unresolved.len(),
+        plural(unresolved.len())
+    ));
+    if outcome.status == Status::Pass {
+        outcome.status = Status::Warn;
+        outcome.findings = unresolved;
+    }
+    outcome
+}
+
 /// Returns true if an extracted import candidate matches any file in `target_files`.
 pub fn import_hits_fileset(imp: &imports::Import, target_files: &FileSet) -> bool {
     if target_files.is_empty() {
         return false;
     }
     imp.candidates.iter().any(|c| {
-        let mut variants = vec![c.clone()];
-        if let Some(sub) = c.strip_prefix("crate/") {
-            variants.push(format!("src/{sub}"));
-        }
-        variants.iter().any(|v| {
-            target_files.matches(v)
-                || target_files.matches(&format!("{v}.rs"))
-                || target_files.matches(&format!("{v}.ts"))
-                || target_files.matches(&format!("{v}.tsx"))
-                || target_files.matches(&format!("{v}.mts"))
-                || target_files.matches(&format!("{v}.cts"))
-                || target_files.matches(&format!("{v}.js"))
-                || target_files.matches(&format!("{v}.jsx"))
-                || target_files.matches(&format!("{v}.mjs"))
-                || target_files.matches(&format!("{v}.cjs"))
-                || target_files.matches(&format!("{v}.py"))
-                || target_files.matches(&format!("{v}.go"))
-                || target_files.matches(&format!("{v}.c"))
-                || target_files.matches(&format!("{v}.h"))
-                || target_files.matches(&format!("{v}.cc"))
-                || target_files.matches(&format!("{v}.cpp"))
-                || target_files.matches(&format!("{v}.hpp"))
-                || target_files.matches(&format!("{v}.java"))
-                || target_files.matches(&format!("{v}.kt"))
-                || target_files.matches(&format!("{v}.scala"))
-                || target_files.matches(&format!("{v}/mod.rs"))
-                || target_files.matches(&format!("{v}/index.ts"))
-                || target_files.matches(&format!("{v}/index.tsx"))
-                || target_files.matches(&format!("{v}/index.js"))
-                || target_files.matches(&format!("{v}/index.jsx"))
-                || target_files.matches(&format!("{v}/__init__.py"))
-        })
+        target_files.matches(c)
+            || MODULE_SUFFIXES
+                .iter()
+                .any(|suffix| target_files.matches(&format!("{c}{suffix}")))
     })
 }
+
+/// What a module path may be missing to name its file.
+const MODULE_SUFFIXES: [&str; 25] = [
+    ".rs",
+    ".ts",
+    ".tsx",
+    ".mts",
+    ".cts",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".py",
+    ".go",
+    ".c",
+    ".h",
+    ".cc",
+    ".cpp",
+    ".hpp",
+    ".java",
+    ".kt",
+    ".scala",
+    "/mod.rs",
+    "/index.ts",
+    "/index.tsx",
+    "/index.js",
+    "/index.jsx",
+    "/__init__.py",
+];
 
 /// Returns true if an extracted import matches any declared external package.
 pub fn import_hits_packages(path: &str, imp: &imports::Import, packages: &[String]) -> bool {
@@ -412,13 +459,14 @@ pub(super) fn check_component_forbid(ws: &Workspace, tier: Tier, cfg: &ForbidChe
     // helpful so agents see how peer files route dependencies cleanly.
     let mut findings = Vec::new();
     let mut allowed_precedent: Option<String> = None;
+    let mut unresolved = Vec::new();
 
     for &rel in &selected {
         let Some(text) = ws.read_text(rel) else {
             continue;
         };
         let starts = line_starts(&text);
-        for imp in imports::extract(rel, &text) {
+        for imp in ws.imports(rel, &text) {
             let hits_internal = import_hits_fileset(&imp, target_files);
             let hits_pkg = import_hits_packages(rel, &imp, target_packages);
             if hits_internal || hits_pkg {
@@ -442,8 +490,10 @@ pub(super) fn check_component_forbid(ws: &Workspace, tier: Tier, cfg: &ForbidChe
                     )
                     .snippet(raw_line),
                 );
+            } else if imp.unresolved {
+                unresolved.push(unresolved_finding(rel, &imp));
             } else if allowed_precedent.is_none()
-                && !files.matches(imp.candidates.first().map(String::as_str).unwrap_or(""))
+                && !import_hits_fileset(&imp, files)
                 && !imp.raw.starts_with("std::")
             {
                 allowed_precedent = Some(format!("{rel}:{} imports `{}`", imp.line, imp.raw));
@@ -451,7 +501,7 @@ pub(super) fn check_component_forbid(ws: &Workspace, tier: Tier, cfg: &ForbidChe
         }
     }
 
-    if findings.is_empty() {
+    let outcome = if findings.is_empty() {
         Outcome::pass(format!(
             "component `{component}` respects `forbids {target}` across {} file{}",
             selected.len(),
@@ -473,7 +523,8 @@ pub(super) fn check_component_forbid(ws: &Workspace, tier: Tier, cfg: &ForbidChe
             ),
             findings,
         )
-    }
+    };
+    with_unresolved(outcome, unresolved)
 }
 
 /// Resolve all symbols matching `symbol` (optionally scoped to `file`) in `ws`.
@@ -729,6 +780,7 @@ pub(super) fn check_component_visibility(
 ) -> Outcome {
     let mut findings = Vec::new();
     let mut scanned = 0usize;
+    let mut unresolved = Vec::new();
     for rel in &ws.files {
         if allowed_files.matches(rel) || target_files.matches(rel) {
             continue;
@@ -738,7 +790,7 @@ pub(super) fn check_component_visibility(
         };
         scanned += 1;
         let starts = line_starts(&text);
-        for imp in imports::extract(rel, &text) {
+        for imp in ws.imports(rel, &text) {
             if import_hits_fileset(&imp, target_files) {
                 let raw_line = starts
                     .get(imp.line - 1)
@@ -759,10 +811,12 @@ pub(super) fn check_component_visibility(
                     )
                     .snippet(raw_line),
                 );
+            } else if imp.unresolved {
+                unresolved.push(unresolved_finding(rel, &imp));
             }
         }
     }
-    if findings.is_empty() {
+    let outcome = if findings.is_empty() {
         Outcome::pass(format!(
             "internal component `{component}` stays private to `{parent}` across {scanned} external file{}",
             plural(scanned)
@@ -776,7 +830,8 @@ pub(super) fn check_component_visibility(
             ),
             findings,
         )
-    }
+    };
+    with_unresolved(outcome, unresolved)
 }
 
 /// Verify that a component's `verified_by` verifier file exists and (when

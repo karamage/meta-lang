@@ -5,6 +5,7 @@
 pub mod decision;
 pub mod evidence;
 pub mod fingerprint;
+mod graph;
 pub mod law;
 pub(crate) mod liveness;
 pub(crate) mod ltl;

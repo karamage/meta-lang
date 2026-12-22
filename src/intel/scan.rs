@@ -307,7 +307,7 @@ pub fn run(root: &Path, opts: &ScanOptions) -> ScanReport {
         *group_loc.entry(g.clone()).or_insert(0) += loc;
         *group_syms.entry(g.clone()).or_insert(0) += pub_count;
 
-        for imp in imports::extract(rel, &text) {
+        for imp in ws.imports(rel, &text) {
             let mut target_file = None;
             for cand in &imp.candidates {
                 if let Some(tf) = key_to_file.get(cand) {

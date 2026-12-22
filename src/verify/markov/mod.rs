@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use super::machine::{Edge, StateMap};
+use super::graph::{fmt_state, Edge, StateMap};
 use crate::diag::Diagnostic;
 use crate::syntax::ast::{Expr, MachineDecl, QuantCmp, QuantExpectDecl, QuantMetric};
 use solve::{Budget, Chain, ClassKind, CostDp, Interval, Passage, Trans, PROB_EPS};
@@ -387,7 +387,7 @@ where
         .iter()
         .zip(&reach)
         .filter(|(c, &p)| c.kind == ClassKind::Absorbing && p > 1e-6)
-        .map(|(c, &p)| (super::machine::fmt_state(&states[c.states[0]]), p))
+        .map(|(c, &p)| (fmt_state(&states[c.states[0]]), p))
         .collect();
     terminal_probs.sort_by(|a, b| b.1.total_cmp(&a.1));
     if chain_kind == "mixed" {

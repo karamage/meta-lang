@@ -606,13 +606,21 @@ Imports are extracted per language:
 
 | Language | Extensions | Recognized forms |
 |---|---|---|
-| JavaScript / TypeScript | `js jsx ts tsx mjs cjs mts cts vue svelte astro` | `import … from "x"`, `import "x"`, `export … from "x"`, `require("x")`, `import("x")` |
-| Python | `py pyi` | `import a.b`, `from a.b import c`, relative `from ..x import y` |
-| Rust | `rs` | `use a::b::…`, `pub use`, `extern crate` |
+| JavaScript / TypeScript | `js jsx ts tsx mjs cjs mts cts vue svelte astro` | `import … from "x"`, `import "x"`, `export … from "x"`, `require("x")`, `import("x")`, and `` import(`x`) `` without interpolation |
+| Python | `py pyi` | `import a.b`, `from a.b import c`, relative `from ..x import y`, `from pkg import submodule`, `importlib.import_module("a.b")`, `__import__("a")` |
+| Rust | `rs` | `use a::b::…`, `pub use`, `extern crate`, and paths written in place: `crate::a::f()`, `super::a::f()`, `self::a::f()` |
 | Go | `go` | single imports and `import ( … )` blocks |
 | Java / Kotlin / Scala | `java kt kts scala` | `import a.b.C`, `import static …` |
 
 Relative JavaScript imports are resolved against the importing file, so `../infra/db` from `src/domain/order.ts` becomes `src/infra/db` (with and without extension). Python modules become `a/b`, Rust paths `crate/infra/db`, Java packages `com/acme/x`. A target matches a module if the glob matches it **or anything beneath it**: `"src/infra"` forbids `src/infra/db`, and `"crate::infra"` forbids `crate::infra::db`.
+
+Before matching, imports are resolved against the workspace:
+
+- **Rust:** `super` and `self` become the module they name, and `crate` is the `src` directory of the crate the file belongs to. Names brought in without `crate`, `self` or `super` (`mod a; a::f()`, or a package's own library name) are not followed.
+- **TypeScript:** `paths` and `baseUrl` of the nearest `tsconfig.json` or `jsconfig.json` apply, including relative `extends` and `references` to config files. A base config from an npm package is not read.
+- **Python:** `from pkg import name` counts as `pkg.name` when that is a module. Absolute imports are found from the repository root, `src`, or a parent directory of the importing file that is not a package.
+
+An import whose target cannot be determined is **unresolved**: a computed name such as `import(name)` or `import_module(name)`, an alias whose target does not exist (generated code, for example), or an `@/`, `~` or `#` import that no configuration explains. Checks of layers, cycles, `forbids`, `internal` and `must not import` list unresolved imports and report a warning instead of a pass. `meta check --strict` turns that warning into a failure.
 
 ### `added lines in … must not contain`
 
