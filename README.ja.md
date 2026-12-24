@@ -11,6 +11,10 @@
 </p>
 
 <p align="center">
+  <a href="https://karamage.github.io/meta-lang-ide/"><b>ブラウザの IDE で試す ↗</b></a>
+</p>
+
+<p align="center">
   <a href="https://github.com/karamage/meta-lang/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/karamage/meta-lang/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="Rust" src="https://img.shields.io/badge/rust-1.88%2B-orange">
   <img alt="License" src="https://img.shields.io/badge/license-MIT%2FApache--2.0-blue">
@@ -23,6 +27,7 @@
   <a href="#アーキテクチャと形式証明を-1-ファイルに">アーキテクチャ＋証明</a> ·
   <a href="#1-ファイルで-2-種類のバグを捕まえる">モデル検査＆適合テスト</a> ·
   <a href="#エージェント開発ループ">エージェント運用</a> ·
+  <a href="#meta-lang-ide-ブラウザで仕様を書く">IDE</a> ·
   <a href="#spec-studio-meta-仕様のライブエディタ">Spec Studio</a> ·
   <a href="#他ツールとの比較">比較</a> ·
   <a href="https://karamage.github.io/meta-lang/ja/">入門ガイド</a>
@@ -52,6 +57,8 @@ cargo run -- verify examples/release/gate.meta
 cargo run -- compile examples/release/gate.meta --emit plan
 cargo run -- check examples/release/gate.meta --format agent
 ```
+
+手元に環境がなくても、[ブラウザの IDE でこの仕様を開き](https://karamage.github.io/meta-lang-ide/?gh=karamage/meta-lang/examples/release/gate.meta)、本番の緊急修正に必要な承認数を 0 に変えて試せます。
 
 | 試すこと | 判定 | 終了コード |
 |---|---|---|
@@ -280,6 +287,23 @@ meta mcp install claude-code      # 17 ツールの MCP サーバーを登録（
 meta doctor                       # Git・仕様・meta.lock・waiver 期限・フック・Skills・インデックス・MCP・PATH の健全性診断
 meta doc                          # オフライン内蔵リファレンス
 ```
+
+---
+
+## meta-lang IDE: ブラウザで仕様を書く
+
+[**meta-lang IDE**](https://karamage.github.io/meta-lang-ide/) は、このコンパイラを WebAssembly としてブラウザ内で動かします。インストールは不要で、ファイルがブラウザの外へ送られることもありません。初めて開くと、バグが入った 6 つの小さな仕様を順に直すツアーが始まります。
+
+<p align="center">
+  <a href="https://karamage.github.io/meta-lang-ide/"><img src="https://raw.githubusercontent.com/karamage/meta-lang-ide/main/docs/images/demo.gif" alt="meta-lang IDE: デシジョンテーブルの不足行を追加し、反例を再生してバグを直す様子" width="880"></a>
+</p>
+
+- **構造でもテキストでも編集**: 表、状態機械、ADR、コンポーネントをフィールドや表として編集できます。ソースと常に同期し、コメントも残ります。
+- **反例の再生**: 成り立たなかった性質を状態グラフ上で 1 手ずつ再生し、途中から別の手も試せます。
+- **JSON としての仕様**: すべての構文を [`meta-spec/v1`](https://github.com/karamage/meta-lang-ide/blob/main/docs/meta-spec.md) と相互変換できます。JSON Schema があるので、LLM の構造化出力にも使えます。
+- **GitHub 上の仕様へのリンク**: `https://karamage.github.io/meta-lang-ide/?gh=owner/repo/path/to/spec.meta` で直接開けます。
+
+仕様に書いたコマンド（`run`、`bind`）は実行しません。実行には `meta check` を使ってください。ソースコードは [karamage/meta-lang-ide](https://github.com/karamage/meta-lang-ide) にあります。
 
 ---
 

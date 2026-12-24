@@ -11,6 +11,10 @@
 </p>
 
 <p align="center">
+  <a href="https://karamage.github.io/meta-lang-ide/"><b>Try it in the browser IDE ↗</b></a>
+</p>
+
+<p align="center">
   <a href="https://github.com/karamage/meta-lang/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/karamage/meta-lang/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="Rust" src="https://img.shields.io/badge/rust-1.88%2B-orange">
   <img alt="License" src="https://img.shields.io/badge/license-MIT%2FApache--2.0-blue">
@@ -24,6 +28,7 @@
   <a href="#two-bugs-one-file">Model Checking &amp; Conformance</a> ·
   <a href="#cognition-index-the-system-knowledge-your-agent-forgets-kept-true-by-the-gate">Cognition Index &amp; MCP</a> ·
   <a href="#agentic-engineering-loop">Agent Loop</a> ·
+  <a href="#meta-lang-ide-write-specs-in-your-browser">IDE</a> ·
   <a href="#spec-studio-a-live-editor-for-meta-specs">Spec Studio</a> ·
   <a href="#how-it-compares">Comparison</a> ·
   <a href="https://karamage.github.io/meta-lang/">Beginner's Guide</a>
@@ -53,6 +58,8 @@ cargo run -- verify examples/release/gate.meta
 cargo run -- compile examples/release/gate.meta --emit plan
 cargo run -- check examples/release/gate.meta --format agent
 ```
+
+Without a checkout, [open the policy in the browser IDE](https://karamage.github.io/meta-lang-ide/?gh=karamage/meta-lang/examples/release/gate.meta) and set the production hotfix threshold to 0.
 
 | Change | Outcome | Exit |
 |---|---|---|
@@ -375,6 +382,23 @@ In CI, compare against the target branch so even committed ruler tampering is ca
 ```
 
 And post a structured contract diff on pull requests with `meta diff --base origin/main --pr-comment --fail-on-breaking`.
+
+---
+
+## meta-lang IDE: write specs in your browser
+
+[**meta-lang IDE**](https://karamage.github.io/meta-lang-ide/) runs this compiler as WebAssembly, so there is nothing to install and your files stay in the browser. It opens with a tour of six small specs, each with a bug to find.
+
+<p align="center">
+  <a href="https://karamage.github.io/meta-lang-ide/"><img src="https://raw.githubusercontent.com/karamage/meta-lang-ide/main/docs/images/demo.gif" alt="meta-lang IDE: a decision table with a missing row is completed, then a counterexample is replayed and the bug is fixed" width="880"></a>
+</p>
+
+- **Edit structures or text**: tables, state machines, ADRs and components are fields and grids that stay in step with the source, comments included.
+- **Replay counterexamples**: step through a failed property on the state graph, or branch off with your own move.
+- **Specs as JSON**: every construct converts to [`meta-spec/v1`](https://github.com/karamage/meta-lang-ide/blob/main/docs/meta-spec.md) and back, with a JSON Schema for structured LLM output.
+- **Link to any spec on GitHub**: `https://karamage.github.io/meta-lang-ide/?gh=owner/repo/path/to/spec.meta`.
+
+It never runs the commands in a spec (`run`, `bind`); use `meta check` for those. Source: [karamage/meta-lang-ide](https://github.com/karamage/meta-lang-ide).
 
 ---
 
