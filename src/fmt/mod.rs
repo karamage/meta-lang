@@ -373,12 +373,8 @@ impl<'a> Printer<'a> {
             }
             Expr::Binary { op, lhs, rhs, .. } => {
                 let prec = bin_prec(*op);
-                let l = self.expr_prec(lhs, prec);
-                let r_min = if *op == BinOp::Implies {
-                    prec
-                } else {
-                    prec + 1
-                };
+                let (l_min, r_min) = operand_prec(*op);
+                let l = self.expr_prec(lhs, l_min);
                 let r = self.expr_prec(rhs, r_min);
                 let s = format!("{l} {} {r}", op.symbol());
                 wrap_if(s, prec < parent_prec)
@@ -403,7 +399,7 @@ impl<'a> Printer<'a> {
                 let s = format!(
                     "let {} = {} in {}",
                     name.name,
-                    self.expr(value),
+                    wrap_if(self.expr(value), shows_in(value, 0)),
                     self.expr(body)
                 );
                 wrap_if(s, parent_prec > 0)
@@ -430,7 +426,7 @@ impl<'a> Printer<'a> {
                     .iter()
                     .map(|b| {
                         let d = match &b.domain {
-                            QuantDomain::Expr(e) => self.expr(e),
+                            QuantDomain::Expr(e) => self.expr_prec(e, 55),
                             QuantDomain::Type(t) => self.type_expr(t),
                         };
                         format!("{} in {d}", b.name.name)
@@ -1347,6 +1343,34 @@ fn wrap_if(s: String, cond: bool) -> String {
     }
 }
 
+/// Would `e`, printed inside `parent_prec`, show a bare `in` or take one that
+/// follows? The value of a `let` ends at the first `in`, so it needs
+/// parentheses then.
+fn shows_in(e: &Expr, parent_prec: u8) -> bool {
+    match e {
+        Expr::Binary { op, lhs, rhs, .. } => {
+            let (l_min, r_min) = operand_prec(*op);
+            bin_prec(*op) >= parent_prec
+                && (matches!(op, BinOp::In | BinOp::NotIn)
+                    || shows_in(lhs, l_min)
+                    || shows_in(rhs, r_min))
+        }
+        Expr::If { .. } | Expr::LetIn { .. } | Expr::Quantifier { .. } => parent_prec == 0,
+        _ => false,
+    }
+}
+
+/// The loosest operator each side may show without parentheses. `implies`
+/// groups to the right, everything else to the left.
+fn operand_prec(op: BinOp) -> (u8, u8) {
+    let prec = bin_prec(op);
+    if op == BinOp::Implies {
+        (prec + 1, prec)
+    } else {
+        (prec, prec + 1)
+    }
+}
+
 fn bin_prec(op: BinOp) -> u8 {
     match op {
         BinOp::Iff => 10,
@@ -1367,104 +1391,4 @@ fn bin_prec(op: BinOp) -> u8 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn long_match_bodies_get_one_arm_per_line() {
-        let input = "type T = Alpha | Beta | Gamma\nfn f(t: T, n: Int) -> Int = match t { Alpha => n * 1000 + 1, Beta => n * 2000 + 2, Gamma => n * 3000 + 3 }\n";
-        let out = format(input).expect("formats cleanly");
-        assert!(
-            out.contains("fn f(t: T, n: Int) -> Int =\n  match t {\n    Alpha => n * 1000 + 1,\n"),
-            "{out}"
-        );
-        assert_eq!(
-            format(&out).expect("re-formats"),
-            out,
-            "formatting must be idempotent"
-        );
-    }
-
-    #[test]
-    fn idempotent_on_formal_constructs() {
-        let input = r#"// Top comment
-type Status = Pending|Funded|Released
-type Cents = Int where self >= 0 and self <= 1000
-
-fn fee(x: Cents) -> Int = if x < 100 then 0 else x / 20
-
-spec demo {
-  tier standard
-
-  decision allow(s: Status, x: Cents) -> Bool {
-    |s|x|->|Bool|
-    |Pending|0..=100|->|true|
-    |Pending|101..=1000|->|false|
-    |Funded, Released|_|->|false|
-  }
-
-  machine Wallet {
-    state { status: Status, balance: Cents }
-    init { status: Pending, balance: 0 }
-    invariant NonNeg { balance >= 0 }
-    action fund(a: Cents) {
-      require status == Pending and a > 0
-      step { status = Funded, balance = a }
-      ensure balance == a
-    }
-  }
-}
-"#;
-        let once = format(input).expect("formats cleanly");
-        let twice = format(&once).expect("re-formats cleanly");
-        assert_eq!(once, twice, "formatter must be idempotent:\n{once}");
-        assert!(
-            once.contains("| s                | x          | -> | Bool  |"),
-            "{once}"
-        );
-    }
-
-    #[test]
-    fn machines_keep_comments_and_new_syntax() {
-        let input = r#"spec s {
-  machine M {
-    state { n: Int where self in 0..=2 }
-    init { n: 0 }
-    // progress
-    property P { n == 0 leads_to n == 2 }
-    reachable Two { n == 2 }
-    transition Up { n >= old.n }
-    // the worker
-    fair action work() {
-      var t: Int = 0
-      require n < 2
-      step read { t = n }
-      // write back
-      step write { await n == t  n = t + 1 }
-    }
-    strong fair action noop() { require n == 2  step { n = n } }
-    fault action glitch() { require false  step { n = 0 } }
-    verify { threads 2  crashes true }
-  }
-}
-"#;
-        let out = format(input).expect("formats cleanly");
-        for needle in [
-            "    // progress\n    property P {\n      n == 0 leads_to n == 2\n    }",
-            "    transition Up {",
-            "    reachable Two {",
-            "    // the worker\n    fair action work() {\n      var t: Int = 0\n      require n < 2\n      step read {",
-            "      // write back\n      step write {\n        await n == t\n        n = t + 1\n      }",
-            "    strong fair action noop() {",
-            "    fault action glitch() {",
-            "      threads 2\n      crashes true",
-        ] {
-            assert!(out.contains(needle), "missing {needle:?} in:\n{out}");
-        }
-        assert_eq!(
-            format(&out).expect("formats cleanly"),
-            out,
-            "not idempotent"
-        );
-    }
-}
+mod tests;
