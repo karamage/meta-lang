@@ -375,7 +375,7 @@ In CI, compare against the target branch so even committed ruler tampering is ca
 - uses: actions/checkout@v4
   with:
     fetch-depth: 0
-- uses: karamage/meta-lang@v0.3.1
+- uses: karamage/meta-lang@v0.3.2
   with:
     spec: gate.meta
     args: --strict

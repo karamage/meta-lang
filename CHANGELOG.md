@@ -2,7 +2,9 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.3.2] - 2026-12-24
+
+`meta fmt` keeps every pair of parentheses that carries meaning, and `meta diff` sees when one moves.
 
 ### Fixed
 - **`meta fmt` no longer changes what a spec means by dropping parentheses.** A failing property could verify after formatting. If you formatted a spec containing one of these shapes with 0.3.1 or earlier, check that it still says what you intended:
@@ -194,6 +196,7 @@ Initial release.
 - Claude Code integration: `meta hook claude-guard` (PreToolUse) and `meta hook claude-stop` (Stop).
 - A reusable GitHub Action and an install script for prebuilt binaries.
 
+[0.3.2]: https://github.com/karamage/meta-lang/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/karamage/meta-lang/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/karamage/meta-lang/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/karamage/meta-lang/compare/v0.2.1...v0.2.2
