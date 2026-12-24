@@ -1133,6 +1133,22 @@ mod tests {
     }
 
     #[test]
+    fn moving_parentheses_in_a_property_is_a_change() {
+        let spec = |formula: &str| {
+            format!("spec s {{\n  machine M {{\n    state {{ done: Bool, failed: Bool }}\n    init {{ done: true, failed: false }}\n    fair action fail() {{ require not failed step {{ failed = true }} }}\n    reachable Failed {{ failed }}\n    property P {{ {formula} }}\n  }}\n}}\n")
+        };
+        let r = Repo::new(&[("gate.meta", &spec("(eventually done) or failed"))]);
+        r.write("gate.meta", &spec("eventually (done or failed)"));
+        let d = r.diff();
+        assert_eq!(
+            ids(&d),
+            [(DiffTier::ReviewRequired, "M/property/P")],
+            "{:#?}",
+            d.items
+        );
+    }
+
+    #[test]
     fn formatting_alone_changes_nothing() {
         let base = worker();
         let r = Repo::new(&[("gate.meta", &base)]);

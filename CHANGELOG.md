@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- **`meta fmt` no longer changes what a spec means by dropping parentheses.** A failing property could verify after formatting. If you formatted a spec containing one of these shapes with 0.3.1 or earlier, check that it still says what you intended:
+  - `(a implies b) implies c`, in any expression.
+  - `let x = (a in s) in ...`, and `let` values that are themselves an `if`, `let` or quantifier.
+  - In a `property`: `(eventually p) or q` and the like (`always`, `possibly`, `not eventually`; `and`, `implies`), `(p or q) and eventually r`, `(p iff q) leads_to r`, and a quantifier, `if` or `let` followed by another operator, as in `(forall x in s: p) and q`.
+- `meta diff` reports a property that changed only in where its parentheses stand; `(eventually p) or q` and `eventually (p or q)` used to compare equal.
+- Strings in properties and generated text keep characters such as the full-width space, which came out as an escape that `meta` could not read back.
+
 ## [0.3.1] - 2026-12-22
 
 Import boundaries now catch a forbidden dependency however it is written, and say so when they cannot tell.

@@ -306,6 +306,8 @@ property Stable { eventually always leader_elected }
 | `possibly p` | (CTL `EF`) from that state, some crash-free path reaches a `p`-state |
 | `always p` | keeps `p` in every state (nested: `always (tier == Basic implies always not refunded)`) |
 
+A prefix operator takes the whole state predicate after it: `eventually p or q` means `eventually (p or q)`. Write `(eventually p) or q` for the other reading.
+
 Per-property fairness assumptions let one machine verify properties under different environment assumptions without duplicating the spec:
 
 ```meta
