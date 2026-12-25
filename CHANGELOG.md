@@ -2,9 +2,9 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-25
 
-Checks for the checks. Ideas from [blood](https://github.com/anomalyco/blood), implemented independently (see [`docs/blood-integration-plan.md`](docs/blood-integration-plan.md)).
+Checks for the checks: `meta mutate` finds the rules a spec forgot, and `meta linearize` judges a recorded concurrent run. Ideas from [blood](https://github.com/anomalyco/blood), implemented independently (see [`docs/blood-integration-plan.md`](docs/blood-integration-plan.md)).
 
 ### Added
 - **`meta mutate`** plants bugs in a spec's guards, steps, tables, functions and fairness, and lists those its claims do not catch, each with the shortest run that shows the difference. Equivalent mutants are recognised exactly and not counted. `--min-score`, `--target`, `--max-mutants`, `--format json` (`meta-mutation/v1`).
@@ -216,6 +216,7 @@ Initial release.
 - Claude Code integration: `meta hook claude-guard` (PreToolUse) and `meta hook claude-stop` (Stop).
 - A reusable GitHub Action and an install script for prebuilt binaries.
 
+[0.4.0]: https://github.com/karamage/meta-lang/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/karamage/meta-lang/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/karamage/meta-lang/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/karamage/meta-lang/compare/v0.2.2...v0.3.0
