@@ -23,9 +23,10 @@
 
 <p align="center">
   <a href="#live-workbenches">Live Workbenches</a> ·
-  <a href="#beyond-agentsmd--harness-engineering">Beyond AGENTS.md (Harness)</a> ·
+  <a href="#beyond-agentsmd--claudemd-deterministic-harness-engineering">Beyond AGENTS.md (Harness)</a> ·
   <a href="#architecture--formal-proof-one-file">Architecture + Proof</a> ·
   <a href="#two-bugs-one-file">Model Checking &amp; Conformance</a> ·
+  <a href="#who-checks-the-spec">Mutation Testing for Specs</a> ·
   <a href="#cognition-index-the-system-knowledge-your-agent-forgets-kept-true-by-the-gate">Cognition Index &amp; MCP</a> ·
   <a href="#agentic-engineering-loop">Agent Loop</a> ·
   <a href="#meta-lang-ide-write-specs-in-your-browser">IDE</a> ·
@@ -173,7 +174,7 @@ Writes are all-or-nothing, compare-and-swap on the source hash you read and on t
 meta mcp install claude-code   # or cursor, vscode, codex, all — writes `meta` on PATH, so the config is safe to commit
 ```
 
-`meta mcp` exposes 15 tools over stdio: `meta_map`, `meta_contract`, `meta_check` (`strict`/`only_new`/`static_only`), `meta_verify`, `meta_inspect` (`snippets`), `meta_reconcile`, `meta_scan` (`anchors`), `meta_diff`, `meta_history`, and `meta_index_overview` / `_plan` / `_update` / `_search` / `_impact` / `_status`. Every tool runs the same `meta` binary, so an agent calling `meta_check` gets exactly the verdict CI and the Stop hook get.
+`meta mcp` exposes 19 tools over stdio: `meta_map`, `meta_contract`, `meta_check` (`strict`/`only_new`/`static_only`), `meta_verify`, `meta_mutate`, `meta_linearize`, `meta_sim`, `meta_trace`, `meta_inspect` (`snippets`), `meta_reconcile`, `meta_scan` (`anchors`), `meta_diff`, `meta_history`, and `meta_index_overview` / `_plan` / `_update` / `_search` / `_impact` / `_status`. Every tool runs the same `meta` binary, so an agent calling `meta_check` gets exactly the verdict CI and the Stop hook get.
 
 The Cognition Index adapts the per-file FRAS idea of [AOCI-CODE](https://github.com/aoci-spec/aoci-code) to meta-lang's deterministic gate: AOCI governs a model-written map through MCP workflows (and also indexes database schemas); meta-lang adds symbol and path grounding, a one-line gate, and ties each line to the components, ADRs, and contracts already in your spec.
 
@@ -331,6 +332,48 @@ meta trace  examples/scenarios/escrow_scenarios.meta --scenario DisputeFreezesFu
 
 ---
 
+## Who checks the spec?
+
+A green proof only covers the claims somebody thought to write. `meta mutate` plants bugs in the spec's own guards, updates, tables and functions, and lists the ones that `meta verify` still accepts.
+
+It found one in our own showcase. The escrow requirement is titled *"Money is conserved and a dispute freezes the funds"*, the spec verified since the first release, and nothing in it froze anything:
+
+```console
+$ meta mutate examples/escrow/escrow.meta          # before the fix
+SURVIVED Escrow release require  [enum value] examples/escrow/escrow.meta:67
+  - Funded
+  + Disputed
+    after deposit(amount: 100), dispute(), release() reaches { held: 0, status: Released }; the spec does not allow this step
+```
+
+One `transition DisputeFreezesFunds { ... }` later, that bug is caught. Mutants that behave exactly like the original are recognised by comparing complete state graphs and are not counted. `--min-score 90` turns the score into a gate.
+
+### Did the real, concurrent run obey the spec?
+
+`bind` replays one call at a time. Real clients overlap. Log what they saw, one JSON object per call, and `meta linearize` decides whether *any* one-at-a-time order explains it, with your `machine` as the reference:
+
+```console
+$ meta linearize examples/linearizability/shop.meta examples/linearizability/oversold.jsonl
+FAIL 7 calls by 5 processes on `Shop`: not linearizable
+  no order of the calls explains line 7 (process dan):
+    buy() → ok
+
+  with every other returned call explained:
+    in { sold: 3, stock: 0 } `require stock > 0` is false, but `buy` was accepted
+
+  ann  buy() → ok, saw { stock: 2 }  ├───┤
+  bob  buy() → ok, saw { stock: 1 }    ├───┤
+  ann  buy() → ok                            ├───────┤
+  bob  buy() → ok                              ├───┤
+  eve  refund() → ?                              ├───────────╌
+  cat  read { stock: 0 }                               ├─┤
+  dan  buy() → ok                                          ├─┤  ◀
+```
+
+Timeouts count as "may have happened, any time later, or never", as in Jepsen. [`shop.py`](examples/linearizability/shop.py) runs real threads, with a lock and without (`--broken`). The search is Wing and Gong's with Lowe's memoisation, and the test suite holds it to a brute-force oracle on 4,000 random histories.
+
+---
+
 ## Races, deadlocks, distributed crashes, LTL & Markov SLAs
 
 Real systems break between lines of code, across crashes, across time, and probabilistically. `meta-lang` verifies all four in the same single binary:
@@ -457,6 +500,7 @@ Inside any repository:
 ```sh
 meta setup                           # scan repo, scaffold gate.meta, install 6 Agent Skills & handoff prompt
 meta verify                          # model-check formal types, laws, decision tables & state machines
+meta mutate                          # plant bugs in the spec: do its claims notice?
 meta reconcile                       # check component coverage, divergences, cohesion & hidden co-change
 meta index plan                      # what the agent should describe in meta.index (then `meta index set`)
 meta mcp install claude-code         # expose map, contract, check & the index to your agent over MCP
@@ -483,6 +527,8 @@ Exit codes for `meta check`: `0` (passed), `1` (failed), `2` (spec or usage erro
 | `bind json "cmd"` / `bind cli "cmd {arg}"` | Model-based conformance testing with automatic trace shrinking |
 | `protect "..."`, `layers [...]`, `must not import`, `must have acyclic imports` | Tamper-proof ruler, topological DAGs & cycle detection |
 | `added lines in G must not contain ESCAPE_HATCHES \| SECRETS` | Diff-aware bans without failing on legacy code |
+| `files G must contain /p/ at most N times` | A ratchet: today's debt passes, more of it fails, and `meta diff` calls a raised limit breaking |
+| `files "**/*.md" must have live links`, `must have at most N bytes` | Docs that point at real files, headings and lines, and an `AGENTS.md` that stays short |
 | `run`, `cases`, `forall`, `json`, `each ... requires`, `trace` | Commands, example tables, property tests, JSON contracts, pairing |
 
 Reference: [docs/language.md](docs/language.md) · [docs/agents.md](docs/agents.md) · [docs/diagnostics.md](docs/diagnostics.md) · [examples/](examples/) · or run `meta doc` offline.

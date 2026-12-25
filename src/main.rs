@@ -1,5 +1,6 @@
 mod cli_ext;
 mod cli_index;
+mod cli_proof;
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -53,6 +54,10 @@ enum Cmd {
     Sim(SimArgs),
     /// Replay a guided trace step-by-step and optionally fan out N steps ahead.
     Trace(TraceArgs),
+    /// Mutation-test the spec: plant small bugs in it and list the ones no invariant, law or property catches.
+    Mutate(cli_proof::MutateArgs),
+    /// Check a recorded concurrent history (JSON Lines) for linearizability against a machine.
+    Linearize(cli_proof::LinearizeArgs),
     /// Formally verify the spec, compile it, and execute the full Quality Gate.
     Check(CheckArgs),
     /// Compile the spec and emit derived artifacts (markdown, tla, smt2, html, workbench, scaffold-py|ts|go|rust, agent-prompt, json, plan, github-actions).
@@ -403,6 +408,8 @@ fn main() -> ExitCode {
         Cmd::Verify(a) => cmd_verify(a, color_out, color_err),
         Cmd::Sim(a) => cmd_sim(a, color_out, color_err),
         Cmd::Trace(a) => cmd_trace(a, color_out, color_err),
+        Cmd::Mutate(a) => cli_proof::cmd_mutate(a, color_out, color_err),
+        Cmd::Linearize(a) => cli_proof::cmd_linearize(a, color_out, color_err),
         Cmd::Check(a) => cmd_check(a, color_out, color_err),
         Cmd::Compile(a) => cmd_compile(a, color_err),
         Cmd::Scan(a) => cli_ext::cmd_scan(a, color_out),

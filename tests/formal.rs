@@ -36,7 +36,7 @@ fn verify_proves_the_escrow_showcase() {
     assert!(s.contains("complete and disjoint"), "{s}");
     assert!(
         s.contains(
-            "1 invariant, 1 liveness property + deadlock freedom proved over the full state space"
+            "1 invariant, 2 transition rules, 1 liveness property + deadlock freedom proved over the full state space"
         ),
         "{s}"
     );

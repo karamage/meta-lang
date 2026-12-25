@@ -115,7 +115,7 @@ error[E0534]: invariant `NoCarsOnWalk` violated in machine `Crossing` after 2 st
 | E0305 | `trace` in a requirement without an id |
 | E0306 | A requirement has no checks |
 | E0307 | More than one `hint` on a check |
-| E0308 | Non-positive line limit |
+| E0308 | Non-positive limit in `at most N lines`, `bytes` or `times` |
 | E0309 | Invalid path template in `each` (no capture, unknown capture, wildcard in a required path, …) |
 | E0310 | Empty command |
 | E0311 | A `run` option is repeated or invalid |

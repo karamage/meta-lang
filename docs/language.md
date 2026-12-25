@@ -500,6 +500,30 @@ step 3: the implementation accepted `release()` although `require status == Fund
   │ 3. release() -> accepted, but `require status == Funded` is false here; expected a rejection
 ```
 
+### Recorded concurrent runs: `meta linearize`
+
+`bind` replays one call at a time. `meta linearize <spec> <history.jsonl>` judges a run in which calls overlapped: it passes when the calls could have run one at a time, each taking effect somewhere between its start and its end, on the `machine` as specified. All steps of a multi-step action count as one.
+
+The history has one JSON object per line (`-` reads stdin):
+
+```json
+{"process": "c1", "action": "withdraw", "args": {"amount": 60}, "start": 10, "end": 25, "ok": true}
+{"process": "c2", "start": 12, "end": 14, "ok": true, "state": {"balance": 40}}
+{"process": "c3", "action": "withdraw", "args": {"amount": 60}, "start": 11, "ok": null}
+```
+
+| Key | Meaning |
+|---|---|
+| `process` | Who called: one per thread or connection. Its calls may not overlap. |
+| `action`, `args` | An action of the machine and its arguments. Without `action` the line is an atomic read of `state`. |
+| `start`, `end` | Non-negative integers from one clock, for example `time.monotonic_ns()`. Equal times count as overlapping. |
+| `ok` | `true`: accepted. `false`: refused, so the guard must be false and the state unchanged. `null`: unknown (timeout, crash); the call may take effect at any time after `start`, or never. Its process must not call again: give the client a new `process`. |
+| `state` | Optional: any state fields the caller saw right after its call took effect. |
+
+Exit codes: `0` linearizable (one valid order is printed), `1` not linearizable, `2` malformed history, a spec that does not verify, or no answer within `--max-configs`. A failure names the first call that no order explains and draws the calls up to its return. Unknown keys, a missing `ok` and overlapping calls of one process are errors, so a logging mistake is never read as a pass. An action that only has an `ensure` cannot be used here, because it does not say which state follows.
+
+A linearizable history shows that this run was fine, not that every run is. Long histories with few concurrent calls are cheap; the cost grows with the number of overlapping calls.
+
 ## Proof policy
 
 Add `proof exhaustive` once inside `spec` to make proof coverage a compile-time condition across all requirements and included laws. It works at every tier. The default permits a clearly marked bounded or sampled result.
@@ -529,6 +553,31 @@ For unbounded proofs, `meta compile --emit smt2` restates laws, decision tables 
 **What an export covers.** Every condition the target format is meant to carry is either translated or skipped with a reason; nothing is approximated. A TLA+ machine is all or nothing: every action is a disjunct of `Next`, so one untranslatable action (a `choose` or `await` in a step, `var` locals, multi-step threads) or `terminal` leaves the whole machine out, and the `\* TLC:` comment lists only the invariants and properties actually emitted. SMT-LIB obligations are per law and per action; function and decision definitions are counted apart from obligations, and division by a value that may be zero is never encoded. `--coverage-out FILE` writes the list (`emitted`, `skipped` with the reason, or `out_of_scope` for conditions the format does not carry, such as Markov `expect`s and scenarios; for SMT, temporal properties too) as JSON, and stderr gets a one-line summary whenever something was skipped. `--require-complete` exits 2 unless every required condition was translated, and a spec with no condition the format expresses never counts as complete. `scripts/smt-check.py` runs an export through z3 and fails on a non-zero exit, a solver error, an answer count that differs from the emitted obligations (empty output included) or any answer other than `unsat`.
 
 `meta compile --emit dot` draws the explored state graph of every machine (up to 400 states) for Graphviz, with crashes as dashed red edges. Constructs the exporters do not cover are left out with a comment, never approximated.
+
+### What the claims do not cover: `meta mutate`
+
+`meta verify` proves the claims you wrote. `meta mutate <spec>` asks whether you wrote enough of them. It makes one small change at a time to the behaviour and verifies each result:
+
+| Changed | How |
+|---|---|
+| Guards, `await`s and conditions | drop, negate, shift a comparison, swap an enum value, drop one part of an `and`/`or` |
+| `init` and steps | drop an assignment, change a constant, an operator or an enum value, reorder steps |
+| `decision` rows and `fn` bodies | change constants, operators and enum values |
+| `fair` / `strong fair` | weaken by one level |
+
+Claims (`invariant`, `transition`, `property`, `reachable`, `ensure`, `law`, `scenario`, `expect`) are never changed. Each mutant ends as one of:
+
+| Result | Meaning |
+|---|---|
+| caught | `meta verify` rejects it. |
+| `SURVIVED` | It behaves differently and still verifies. The shortest run that shows the difference is printed. |
+| equivalent | Its complete state graph, or its value on the whole domain, is the same. Not counted. |
+| `UNDECIDED` | The search was bounded, so it is neither. Counts against the score. |
+| `UNNEEDED` | A fairness assumption no property relies on. Not counted. |
+
+A claim that catches none of the bugs, even when it is the only claim, is listed as `idle`. That can mean it is redundant, or that another check such as a type refinement always stops the mutants first.
+
+The command exits `0` when the score reaches `--min-score` (default 100), `1` when it does not or when there was nothing to test, and `2` when the spec itself does not verify. `--target` limits it to one model, `--max-mutants` checks an evenly spread sample, `--format json` prints `meta-mutation/v1`. Constants that are business data, such as the exact fee in a table, survive unless a `law` pins them; use `--min-score` instead of repeating the table.
 
 ## Values and `let`
 
@@ -592,11 +641,37 @@ files "src/payments/**" except "**/*.test.ts" must not contain /parseFloat|toFix
 
 `must contain` requires a match in **every** selected file. `must not contain` reports **every** match with `file:line:col` and the offending line. Binary files are skipped.
 
-### `files … must have at most N lines`
+### `files … must contain … at most N times`
+
+```meta
+files "src/**/*.ts" except "**/*.test.ts" must contain /as any/ at most 41 times
+```
+
+A ratchet for debt you cannot remove today. Matches are counted over **all** selected files together, so a use may move between files, but the total may not grow. Above the limit, every match is listed. Below it the check passes and tells you the number to lower the limit to. `N` must be positive; to allow none, write `must not contain`.
+
+The limit lives in the spec, which is protected, so an agent cannot raise it to make room for its own change. `meta diff` reports a raised limit as breaking and a lowered one as non-breaking, here and for the size limits below.
+
+### `files … must have at most N lines` / `bytes`
 
 ```meta
 files "src/**/*.rs" must have at most 600 lines
+files "AGENTS.md", "CLAUDE.md" must have at most 8000 bytes
 ```
+
+Each file is measured on its own.
+
+### `files … must have live links`
+
+```meta
+files "**/*.md" must have live links
+```
+
+Every relative link in the selected files must lead somewhere:
+
+- `[text](path)`, `![alt](path)`, `[ref]: path`, and `href`/`src` of `<a>`, `<img>`, `<source>` and `<video>`. Links in fenced code, code spans and HTML comments are ignored.
+- The file or directory must exist, spelled with the same upper and lower case (a wrong case works on macOS and breaks on Linux). A path starting with `/` counts from the repository root.
+- `#heading` must be a heading of the target Markdown file, using GitHub's anchor rules, or an explicit `id`/`name`. `#L10` and `#L10-L20` must be lines the file has.
+- Web links, and links that leave the repository such as `../../issues`, are not checked: the result must not depend on somebody's server.
 
 ### `files … must not import`
 
@@ -909,7 +984,9 @@ check_head  = "file" value ( "exists" | "absent" )
             | "forall" binding { "," binding } "{" { forall_item } "}" ;
 selection   = values [ "except" values ] ;
 files_rule  = "contain" value | "not" "contain" value | "not" "import" values
-            | "have" "acyclic" "imports" | "have" "at" "most" INT "lines" ;
+            | "contain" value "at" "most" INT "times"
+            | "have" "acyclic" "imports" | "have" "at" "most" INT ( "lines" | "bytes" )
+            | "have" "live" "links" | "be" "indexed" [ "in" STRING ] ;
 json_op     = "exists" | "absent" | ( "==" | "!=" ) JSON | ( "<" | "<=" | ">" | ">=" ) INT
             | "contains" STRING | "matches" value | [ "not" ] "has_key" STRING ;
 

@@ -373,6 +373,54 @@ impl Cx<'_> {
                             },
                         )
                     }
+                    ast::FilesAssert::MaxMatches(p, n, nspan) => {
+                        if *n <= 0 {
+                            self.err(
+                                Diagnostic::error(
+                                    "E0308",
+                                    "the number of allowed matches must be positive",
+                                    *nspan,
+                                )
+                                .help("to allow none, write `must not contain ...`"),
+                            );
+                            return None;
+                        }
+                        let label = format!(
+                            "files {sel_text} must contain {} at most {n} times",
+                            self.slice(p.span())
+                        );
+                        let pattern = self.pattern(p)?;
+                        (
+                            label,
+                            CheckKind::MaxMatches {
+                                files: files?,
+                                pattern,
+                                max: *n as usize,
+                            },
+                        )
+                    }
+                    ast::FilesAssert::MaxBytes(n, nspan) => {
+                        if *n <= 0 {
+                            self.err(Diagnostic::error(
+                                "E0308",
+                                "size limit must be positive",
+                                *nspan,
+                            ));
+                            return None;
+                        }
+                        let label = format!("files {sel_text} must have at most {n} bytes");
+                        (
+                            label,
+                            CheckKind::MaxBytes {
+                                files: files?,
+                                max: *n as usize,
+                            },
+                        )
+                    }
+                    ast::FilesAssert::LiveLinks => {
+                        let label = format!("files {sel_text} must have live links");
+                        (label, CheckKind::LiveLinks { files: files? })
+                    }
                     ast::FilesAssert::MaxLines(n, nspan) => {
                         if *n <= 0 {
                             self.err(Diagnostic::error(

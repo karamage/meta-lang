@@ -180,6 +180,21 @@ Check the verdict line carefully:
 - `checked (bounded: ...)` → hit a depth, state, or input-sampling bound; tighten domains or raise limits.
 - `[symmetry reduced]` → exact `N!` canonicalization was active.
 
+### Are the claims strong enough? (`meta mutate`)
+A verified spec can still miss the rule that matters. Plant bugs in it and see which ones survive:
+```sh
+meta mutate path/to/spec.meta                  # exit 1 while a planted bug survives
+meta mutate path/to/spec.meta --target Worker --verbose
+```
+For every `SURVIVED` entry, read the run it prints and decide: if the behaviour is wrong, add an `invariant`, `transition`, `law`, `ensure` or `scenario` that forbids it. If it is harmless business data, leave it and gate with `--min-score`. Never delete behaviour to raise the score.
+
+### Did a real concurrent run obey the model? (`meta linearize`)
+Log one JSON object per call (`process`, `action`, `args`, `start`, `end`, `ok`, optional `state`) and check the log:
+```sh
+meta linearize path/to/spec.meta history.jsonl --machine Shop
+```
+Use `"ok": null` for timeouts, never `false`: a timed-out call may still have happened.
+
 ## 2. Monte Carlo Simulation & Goal Observation (`meta sim`)
 Use `meta sim` when the state space is too large for exhaustive BFS, to check action coverage & empirical costs, or to hunt for a `reachable` goal without altering the PRNG stream:
 ```sh

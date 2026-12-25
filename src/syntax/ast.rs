@@ -323,6 +323,62 @@ impl Expr {
             Expr::Var(i) => i.span,
         }
     }
+
+    /// Visit this expression and everything below it, parents first.
+    pub fn walk<'a>(&'a self, f: &mut dyn FnMut(&'a Expr)) {
+        f(self);
+        match self {
+            Expr::Int(..) | Expr::Bool(..) | Expr::Str(_) | Expr::Var(_) => {}
+            Expr::List(xs, _) | Expr::Set(xs, _) | Expr::Call { args: xs, .. } => {
+                xs.iter().for_each(|x| x.walk(f));
+            }
+            Expr::Map(entries, _) => entries.iter().for_each(|(k, v)| {
+                k.walk(f);
+                v.walk(f);
+            }),
+            Expr::Record { fields, .. } => fields.iter().for_each(|(_, v)| v.walk(f)),
+            Expr::With { base, updates, .. } => {
+                base.walk(f);
+                updates.iter().for_each(|(_, v)| v.walk(f));
+            }
+            Expr::Field { base: x, .. } | Expr::Unary { expr: x, .. } => x.walk(f),
+            Expr::Index {
+                base: a, index: b, ..
+            }
+            | Expr::Range { lo: a, hi: b, .. }
+            | Expr::Binary { lhs: a, rhs: b, .. }
+            | Expr::LetIn {
+                value: a, body: b, ..
+            } => {
+                a.walk(f);
+                b.walk(f);
+            }
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                cond.walk(f);
+                then_branch.walk(f);
+                else_branch.walk(f);
+            }
+            Expr::Quantifier { bindings, body, .. } => {
+                for b in bindings {
+                    if let QuantDomain::Expr(e) = &b.domain {
+                        e.walk(f);
+                    }
+                }
+                body.walk(f);
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                scrutinee.walk(f);
+                arms.iter().for_each(|a| a.body.walk(f));
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -1039,7 +1095,12 @@ pub enum CheckKind {
 pub enum FilesAssert {
     Contain(Value),
     NotContain(Value),
+    /// `must contain <pattern> at most N times`, counted over all files together.
+    MaxMatches(Value, i64, Span),
     MaxLines(i64, Span),
+    MaxBytes(i64, Span),
+    /// `must have live links`: relative Markdown links lead somewhere.
+    LiveLinks,
     NotImport(Vec<Value>),
     AcyclicImports,
     /// `must be indexed [in "meta.index"]`: every file has a fresh, valid

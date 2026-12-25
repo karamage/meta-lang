@@ -166,6 +166,32 @@ pub fn run(
     })
 }
 
+/// Pairs of checks that differ only in the number of their `at most N`.
+fn moved_limits<'a>(
+    base: &'a crate::ir::Requirement,
+    head: &'a crate::ir::Requirement,
+) -> Vec<(&'a crate::ir::Check, &'a crate::ir::Check)> {
+    fn rule(c: &crate::ir::Check) -> Option<(&'static str, String)> {
+        let n = c.limit()?;
+        let (before, after) = c.label.rsplit_once(&format!(" at most {n} "))?;
+        Some((c.kind.name(), format!("{before} at most _ {after}")))
+    }
+    let kept = |c: &crate::ir::Check, other: &crate::ir::Requirement| {
+        other.checks.iter().any(|o| o.label == c.label)
+    };
+    let mut pairs: Vec<(&crate::ir::Check, &crate::ir::Check)> = Vec::new();
+    for b in base.checks.iter().filter(|c| !kept(c, head)) {
+        let Some(key) = rule(b) else { continue };
+        let moved = head.checks.iter().find(|h| {
+            !kept(h, base)
+                && rule(h).as_ref() == Some(&key)
+                && !pairs.iter().any(|(_, taken)| std::ptr::eq(*taken, *h))
+        });
+        pairs.extend(moved.map(|h| (b, h)));
+    }
+    pairs
+}
+
 fn diff_gates(base: &Gate, head: &Gate, items: &mut Vec<DiffItem>) {
     // 1. Tier changes
     if head.tier < base.tier {
@@ -479,16 +505,35 @@ fn diff_gates(base: &Gate, head: &Gate, items: &mut Vec<DiffItem>) {
                 message: format!("removed requirement `{id}`"),
             }),
             Some(hr) => {
-                let b_checks: BTreeMap<(&str, &str), bool> = br
+                let mut b_checks: BTreeMap<(&str, &str), bool> = br
                     .checks
                     .iter()
                     .map(|c| ((c.kind.name(), c.label.as_str()), c.advisory))
                     .collect();
-                let h_checks: BTreeMap<(&str, &str), bool> = hr
+                let mut h_checks: BTreeMap<(&str, &str), bool> = hr
                     .checks
                     .iter()
                     .map(|c| ((c.kind.name(), c.label.as_str()), c.advisory))
                     .collect();
+                for (b, h) in moved_limits(br, hr) {
+                    let (was, now) = (b.limit(), h.limit());
+                    let (tier, verb) = if now > was || (!b.advisory && h.advisory) {
+                        (DiffTier::Breaking, "loosened")
+                    } else {
+                        (DiffTier::NonBreaking, "tightened")
+                    };
+                    items.push(DiffItem {
+                        tier,
+                        category: "req",
+                        id: (*id).to_string(),
+                        message: format!(
+                            "requirement `{id}` {verb} `{}` to `{}`",
+                            b.label, h.label
+                        ),
+                    });
+                    b_checks.remove(&(b.kind.name(), b.label.as_str()));
+                    h_checks.remove(&(h.kind.name(), h.label.as_str()));
+                }
                 for ((kind, label), &was_adv) in &b_checks {
                     match h_checks.get(&(*kind, *label)) {
                         None => items.push(DiffItem {
@@ -1246,5 +1291,39 @@ spec s {
         let d = r.diff();
         let got = ids(&d);
         assert!(got.contains(&(DiffTier::Breaking, "law/L")), "{got:?}");
+    }
+
+    #[test]
+    fn raising_a_limit_is_breaking_and_lowering_it_is_not() {
+        let gate = |todo: u32, lines: u32| {
+            format!(
+                "spec s {{\n  req R \"r\" {{\n    files \"src/**\" must contain \"TODO\" at most {todo} times\n    files \"src/**\" must have at most {lines} lines\n  }}\n}}\n"
+            )
+        };
+        let r = Repo::new(&[("gate.meta", &gate(5, 100))]);
+        r.write("gate.meta", &gate(3, 200));
+        let d = r.diff();
+        let got: Vec<(DiffTier, &str)> = d
+            .items
+            .iter()
+            .map(|i| (i.tier, i.message.as_str()))
+            .collect();
+        assert_eq!(got.len(), 2, "{got:?}");
+        for (tier, words) in [
+            (
+                DiffTier::Breaking,
+                ["loosened", "at most 100 lines", "at most 200 lines"],
+            ),
+            (
+                DiffTier::NonBreaking,
+                ["tightened", "at most 5 times", "at most 3 times"],
+            ),
+        ] {
+            assert!(
+                got.iter()
+                    .any(|(t, m)| *t == tier && words.iter().all(|w| m.contains(w))),
+                "{got:?}"
+            );
+        }
     }
 }

@@ -455,3 +455,14 @@ fn a_broken_argument_type_blames_the_caller_and_names_the_definition() {
     assert_eq!(def.start, src.find("fn flip").expect("fn"));
     assert!(label.contains("requires `x: Bit`"), "{label}");
 }
+
+#[test]
+fn limits_must_be_positive() {
+    let with = |rule: &str| codes(&format!("spec s {{\n  files \"src/**\" must {rule}\n}}\n"));
+    assert!(with("contain \"TODO\" at most 3 times").is_empty());
+    assert!(with("have at most 3 bytes").is_empty());
+    assert!(with("have live links").is_empty());
+    assert_eq!(with("contain \"TODO\" at most 0 times"), ["E0308"]);
+    assert_eq!(with("have at most 0 bytes"), ["E0308"]);
+    assert_eq!(with("have at most -1 lines"), ["E0308"]);
+}

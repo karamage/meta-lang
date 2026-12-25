@@ -203,7 +203,7 @@ scenario DisputeFreezesFunds {
 | PR 9a 並行・関係的遷移 | PR 3〜5 完了後。`EdgeKind`、ステップ位置、スレッドの起動順と局所値、選択値、クラッシュ種別を記録。関係的遷移は後状態の型と事後条件を再評価する | [在庫](../examples/concurrency/inventory.meta)で同名・同引数の並行実行を区別し、別スレッドへの誤適用を拒否する |
 | PR 9b 対称性と活性 | [正規化](../src/verify/symmetry.rs)で採用した置換を追跡して具体名に戻す。[`Lasso`](../src/verify/liveness.rs)の導入経路、ループ入口、周期、停止状態での無限反復を保持する | [キャッシュ復旧](../examples/distributed/cache_recovery.meta)の具体状態で経路を再計算する。`retries.meta` の `fault` を外した反例では周期が閉じ、[公平性の仮定](../src/verify/machine/live.rs)を再確認できる。確認できない例は閲覧専用と明示 |
 | PR 10 エディタとエージェント | PR 5 後。`include` 元のファイルと位置を保持し、定義移動・参照検索を追加する。診断は文書版を照合し、古い結果を破棄。[Workbench](../src/serve/workbench.rs) では保存済み経路の差分を表示 | 編集競合、別ファイルの同名定義、日本語を含む位置、描画上限超過を試験する。[MCP](../src/mcp.rs)に公開する場合は CLI を呼ぶ。既存の [Skills](../src/skills.rs) に観測・再生の手順を追加し、[Quint のガイド構成][q-skills]を参考にする |
-| PR 11 探索コスト | 大きな入力で固定候補や `choose` 展開の負荷を計測した後。遅延列挙、明示的な乱択モード、上限付きの複数トレース保存を個別に評価 | 小さい有限機械で全列挙と比較。重み付き分布、同一 seed の決定性、空集合と予算超過を確認。`sim` の改善を [Markov 解析](../src/verify/markov.rs)に流用しない |
+| PR 11 探索コスト | 大きな入力で固定候補や `choose` 展開の負荷を計測した後。遅延列挙、明示的な乱択モード、上限付きの複数トレース保存を個別に評価 | 小さい有限機械で全列挙と比較。重み付き分布、同一 seed の決定性、空集合と予算超過を確認。`sim` の改善を [Markov 解析](../src/verify/markov/mod.rs)に流用しない |
 
 ## 5. リリース前の確認
 

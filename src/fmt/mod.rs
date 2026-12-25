@@ -1062,7 +1062,12 @@ impl<'a> Printer<'a> {
                 let tail = match assert {
                     FilesAssert::Contain(v) => format!("must contain {}", self.value(v)),
                     FilesAssert::NotContain(v) => format!("must not contain {}", self.value(v)),
+                    FilesAssert::MaxMatches(v, n, _) => {
+                        format!("must contain {} at most {n} times", self.value(v))
+                    }
                     FilesAssert::MaxLines(n, _) => format!("must have at most {n} lines"),
+                    FilesAssert::MaxBytes(n, _) => format!("must have at most {n} bytes"),
+                    FilesAssert::LiveLinks => "must have live links".to_string(),
                     FilesAssert::NotImport(vs) => format!("must not import {}", self.values(vs)),
                     FilesAssert::AcyclicImports => "must have acyclic imports".to_string(),
                     FilesAssert::Indexed(None) => "must be indexed".to_string(),

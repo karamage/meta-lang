@@ -241,6 +241,16 @@ impl Check {
         )
     }
 
+    /// The number in an `at most N` rule: raising it weakens the rule.
+    pub fn limit(&self) -> Option<usize> {
+        match self.kind {
+            CheckKind::MaxMatches { max, .. }
+            | CheckKind::MaxLines { max, .. }
+            | CheckKind::MaxBytes { max, .. } => Some(max),
+            _ => None,
+        }
+    }
+
     pub fn is_ruler(&self) -> bool {
         matches!(self.kind, CheckKind::RulerDiff | CheckKind::RulerLock)
     }
@@ -261,8 +271,18 @@ impl Check {
             CheckKind::NotContains { .. } => {
                 "Remove or rewrite the offending code. Do not suppress the check or weaken the pattern.".into()
             }
+            CheckKind::MaxMatches { pattern, max, .. } => format!(
+                "Do not add another use of {}; remove one instead. The limit of {max} only ever goes down.",
+                pattern.source
+            ),
             CheckKind::MaxLines { max, .. } => {
                 format!("Split the file into smaller modules (limit: {max} lines).")
+            }
+            CheckKind::MaxBytes { max, .. } => format!(
+                "Cut what the reader does not need, or move details into a linked file (limit: {max} bytes)."
+            ),
+            CheckKind::LiveLinks { .. } => {
+                "Point each link at the file or heading that exists now, or delete the sentence if its target is gone.".into()
             }
             CheckKind::NoImport { .. }
             | CheckKind::Layers { .. }
@@ -461,9 +481,23 @@ pub enum CheckKind {
         files: FileSet,
         pattern: Pattern,
     },
+    /// At most `max` matches over all selected files together.
+    MaxMatches {
+        files: FileSet,
+        pattern: Pattern,
+        max: usize,
+    },
     MaxLines {
         files: FileSet,
         max: usize,
+    },
+    MaxBytes {
+        files: FileSet,
+        max: usize,
+    },
+    /// Relative links in Markdown files lead to a file, heading or line.
+    LiveLinks {
+        files: FileSet,
     },
     NoImport {
         files: FileSet,
@@ -546,7 +580,10 @@ impl CheckKind {
             CheckKind::FileAbsent(_) => "file_absent",
             CheckKind::Contains { .. } => "contains",
             CheckKind::NotContains { .. } => "not_contains",
+            CheckKind::MaxMatches { .. } => "max_matches",
             CheckKind::MaxLines { .. } => "max_lines",
+            CheckKind::MaxBytes { .. } => "max_bytes",
+            CheckKind::LiveLinks { .. } => "live_links",
             CheckKind::NoImport { .. } => "no_import",
             CheckKind::AcyclicImports { .. } => "acyclic_imports",
             CheckKind::Indexed { .. } => "indexed",

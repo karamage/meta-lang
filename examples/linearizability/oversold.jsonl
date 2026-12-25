@@ -1,0 +1,7 @@
+{"process": "ann", "action": "buy", "start": 10, "end": 20, "ok": true, "state": {"stock": 2}}
+{"process": "bob", "action": "buy", "start": 15, "end": 40, "ok": true, "state": {"stock": 1}}
+{"process": "ann", "action": "buy", "start": 50, "end": 80, "ok": true}
+{"process": "bob", "action": "buy", "start": 55, "end": 75, "ok": true}
+{"process": "eve", "action": "refund", "start": 60, "ok": null}
+{"process": "cat", "start": 90, "end": 95, "ok": true, "state": {"stock": 0}}
+{"process": "dan", "action": "buy", "start": 100, "end": 120, "ok": true}

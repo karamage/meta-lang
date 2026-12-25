@@ -259,3 +259,17 @@ fn random_formulas_keep_their_meaning() {
         failures.len()
     );
 }
+
+#[test]
+fn file_rules_keep_their_limits() {
+    let input = r#"spec s {
+  tier standard
+
+  files "**/*.md" must have live links
+  files "AGENTS.md" must have at most 8000 bytes
+  files "src/**" except "src/gen/**" must contain /unwrap\(/ at most 12 times
+  files "src/**" must have at most 500 lines
+}
+"#;
+    assert_eq!(format(input).expect("formats cleanly"), input);
+}
