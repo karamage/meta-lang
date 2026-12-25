@@ -105,7 +105,7 @@ impl MutationReport {
     /// mutants count against it. `None` when there was nothing to catch.
     pub fn score(&self) -> Option<f64> {
         let total = self.killed + self.survived + self.undecided;
-        (total > 0).then(|| 100.0 * self.killed as f64 / total as f64)
+        (total > 0).then_some(100.0 * self.killed as f64 / total as f64)
     }
 }
 
