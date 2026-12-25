@@ -13,8 +13,10 @@ pub mod arch;
 pub mod cognition;
 mod cognition_check;
 pub mod conform;
+mod doc_links;
 pub mod fs;
 pub mod git;
+pub mod history;
 pub mod imports;
 pub mod json_check;
 pub mod log_validate;
@@ -22,6 +24,7 @@ pub mod process;
 pub mod prop;
 pub mod resolve;
 pub mod symbols;
+mod text_check;
 pub mod workspace;
 
 use std::path::PathBuf;
@@ -637,7 +640,14 @@ impl<'a> Ctx<'a> {
             CheckKind::FileAbsent(p) => self.file_absent(p),
             CheckKind::Contains { files, pattern } => self.contains(files, pattern),
             CheckKind::NotContains { files, pattern } => self.not_contains(files, pattern),
+            CheckKind::MaxMatches {
+                files,
+                pattern,
+                max,
+            } => self.max_matches(files, pattern, *max),
             CheckKind::MaxLines { files, max } => self.max_lines(files, *max),
+            CheckKind::MaxBytes { files, max } => self.max_bytes(files, *max),
+            CheckKind::LiveLinks { files } => self.live_links(files),
             CheckKind::NoImport { files, targets } => self.no_import(files, targets),
             CheckKind::AcyclicImports { files } => {
                 arch::check_acyclic_imports(self.ws, self.gate.tier, files)
@@ -765,118 +775,6 @@ impl<'a> Ctx<'a> {
             )
         } else {
             Outcome::pass(format!("{p} is absent"))
-        }
-    }
-
-    fn contains(&self, set: &FileSet, pattern: &Pattern) -> Outcome {
-        let files = self.select(set);
-        if files.is_empty() {
-            return self.vacuous(set);
-        }
-        let mut findings = Vec::new();
-        for f in &files {
-            if let Some(text) = self.ws.read_text(f) {
-                if !pattern.regex.is_match(&text) {
-                    findings.push(Finding::at(
-                        f,
-                        None,
-                        None,
-                        format!("does not contain {}", pattern.source),
-                    ));
-                }
-            }
-        }
-        if findings.is_empty() {
-            Outcome::pass(format!(
-                "all {} contain {}",
-                count(files.len(), "file"),
-                pattern.source
-            ))
-        } else {
-            Outcome::fail(
-                format!(
-                    "{} of {} do not contain {}",
-                    findings.len(),
-                    count(files.len(), "file"),
-                    pattern.source
-                ),
-                findings,
-            )
-        }
-    }
-
-    fn not_contains(&self, set: &FileSet, pattern: &Pattern) -> Outcome {
-        let files = self.select(set);
-        if files.is_empty() {
-            return self.vacuous(set);
-        }
-        let mut findings = Vec::new();
-        let mut hit_files = 0;
-        for f in &files {
-            let Some(text) = self.ws.read_text(f) else {
-                continue;
-            };
-            let mut starts: Option<Vec<usize>> = None;
-            let mut hit = false;
-            for m in pattern.regex.find_iter(&text) {
-                hit = true;
-                let starts = starts.get_or_insert_with(|| line_starts(&text));
-                let (line, col) = position(&text, starts, m.start());
-                findings.push(
-                    Finding::at(
-                        f,
-                        Some(line),
-                        Some(col),
-                        format!("matches {}", pattern.source),
-                    )
-                    .snippet(snippet(&text, starts, line)),
-                );
-            }
-            hit_files += usize::from(hit);
-        }
-        if findings.is_empty() {
-            Outcome::pass(format!("no matches in {}", count(files.len(), "file")))
-        } else {
-            Outcome::fail(
-                format!(
-                    "{} in {}",
-                    count(findings.len(), "forbidden match"),
-                    count(hit_files, "file")
-                ),
-                findings,
-            )
-        }
-    }
-
-    fn max_lines(&self, set: &FileSet, max: usize) -> Outcome {
-        let files = self.select(set);
-        if files.is_empty() {
-            return self.vacuous(set);
-        }
-        let mut findings = Vec::new();
-        for f in &files {
-            if let Some(text) = self.ws.read_text(f) {
-                let n = text.lines().count();
-                if n > max {
-                    findings.push(Finding::at(
-                        f,
-                        None,
-                        None,
-                        format!("has {n} lines (limit {max})"),
-                    ));
-                }
-            }
-        }
-        if findings.is_empty() {
-            Outcome::pass(format!(
-                "all {} are within {max} lines",
-                count(files.len(), "file")
-            ))
-        } else {
-            Outcome::fail(
-                format!("{} over {max} lines", count(findings.len(), "file")),
-                findings,
-            )
         }
     }
 

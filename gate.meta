@@ -143,7 +143,7 @@ spec meta-lang {
 
   component cli "CLI Entrypoint, Driver, Formatter, LSP & Ops" {
     doc "Top-level CLI binary, driver, canonical formatter, built-in LSP and MCP servers, offline docs, skills, and setup/watch/doctor."
-    owns "src/main.rs", "src/cli_ext.rs", "src/cli_index.rs", "src/lib.rs", "src/driver.rs", "src/fmt/**", "src/lsp.rs", "src/mcp.rs", "src/index_ops.rs", "src/init.rs", "src/skills.rs", "src/doc.rs", "src/ops.rs"
+    owns "src/main.rs", "src/cli_ext.rs", "src/cli_index.rs", "src/cli_proof.rs", "src/lib.rs", "src/driver.rs", "src/fmt/**", "src/lsp.rs", "src/mcp.rs", "src/index_ops.rs", "src/init.rs", "src/skills.rs", "src/doc.rs", "src/ops.rs"
     uses style, diag, syntax, sema, verify, ir, compile, lock, engine, report, emit, intel, serve, hook
   }
 
@@ -176,6 +176,11 @@ spec meta-lang {
       expect stdout contains "QUALITY GATE PASSED"
     run "cargo run --quiet -- check examples/architecture/redis_reactor.meta --format agent" timeout 5m
       expect stdout contains "QUALITY GATE PASSED"
+    run "python3 examples/linearizability/shop.py | cargo run --quiet -- linearize examples/linearizability/shop.meta -" timeout 5m
+    run "cargo run --quiet -- linearize examples/linearizability/shop.meta examples/linearizability/oversold.jsonl" timeout 5m
+      expect exit 1, stdout contains "explains line 7 (process dan)"
+    run "cargo run --quiet -- mutate examples/linearizability/shop.meta" timeout 5m
+    run "cargo run --quiet -- mutate examples/escrow/escrow.meta --min-score 95" timeout 5m
     run "cargo run --quiet -- verify examples/concurrency/transfers.meta" timeout 5m
     run "cargo run --quiet -- verify examples/concurrency/retries.meta" timeout 5m
     run "cargo run --quiet -- verify examples/distributed/cache_recovery.meta" timeout 5m
@@ -214,6 +219,10 @@ spec meta-lang {
       "/contributes/grammars/0/path" == "./syntaxes/meta-lang.tmLanguage.json"
     }
     file "editors/vscode/syntaxes/meta-lang.tmLanguage.json" exists
+  }
+
+  req DOCS "Documentation points at things that exist" {
+    files "**/*.md" must have live links
   }
 
   req HYGIENE "Changes do not cheat" {

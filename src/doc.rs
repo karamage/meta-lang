@@ -217,6 +217,10 @@ const DOC_MODELS: &str = r#"# Formal Models in meta-lang
   multi-step concurrent threads (`step`, `await`, `choose`), crash recovery
   (`ephemeral`, `crashes true`), full LTL + CTL `possibly` (`property`), and
   exact Markov chain probabilities & latency percentiles (`weight`, `cost`, `expect`).
+- **Strength of the spec:** `meta mutate` plants bugs in guards, steps, tables and
+  functions and lists the ones no claim catches.
+- **Recorded concurrent runs:** `meta linearize <spec> <history.jsonl>` checks whether
+  overlapping calls have a one-at-a-time order that the `machine` allows.
 - **Simulation & traces:** `meta sim` (Monte Carlo) and `meta trace --steps "..." --extend 1`.
 - **Exporters:** `meta compile --emit tla|smt2|dot|html|workbench|markdown|scaffold-py|ts|go|rust`.
 "#;
@@ -249,7 +253,9 @@ const DOC_RULES: &str = r#"# Checks & Rules Reference
 ## Static & Architecture
 - `file "<path>" exists | absent`
 - `files <glob> [except <glob>] must [not] contain <pattern>`
-- `files <glob> must have at most <N> lines`
+- `files <glob> must contain <pattern> at most <N> times` (total over all files: a ratchet for debt you cannot remove today)
+- `files <glob> must have at most <N> lines` | `<N> bytes`
+- `files <glob> must have live links` (relative Markdown links, `#headings`, `#L10` lines)
 - `files <glob> must not import <target>, ...`
 - `files <glob> must have acyclic imports`
 - `files <glob> must be indexed [in "meta.index"]` (Cognition Index: fresh, grounded entry per file)

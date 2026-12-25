@@ -232,6 +232,37 @@ impl Server {
                 &self.spec_positional("verify", &["--format".into(), "agent".into()]),
                 None,
             ),
+            "meta_mutate" => {
+                let mut extra = vec!["--format".to_string(), "json".into()];
+                if let Some(t) = s("target") {
+                    extra.push("--target".into());
+                    extra.push(t);
+                }
+                if let Some(m) = args.get("min_score").and_then(Value::as_f64) {
+                    extra.push("--min-score".into());
+                    extra.push(m.to_string());
+                }
+                if let Some(m) = n("max_mutants") {
+                    extra.push("--max-mutants".into());
+                    extra.push(m.to_string());
+                }
+                self.run(&self.spec_positional("mutate", &extra), None)
+            }
+            "meta_linearize" => {
+                let mut a = vec!["--no-color".to_string(), "linearize".into()];
+                a.push(self.spec.display().to_string());
+                a.push(need("history")?);
+                a.extend(["--format".to_string(), "json".into()]);
+                if let Some(m) = s("machine") {
+                    a.push("--machine".into());
+                    a.push(m);
+                }
+                if let Some(m) = n("max_configs") {
+                    a.push("--max-configs".into());
+                    a.push(m.to_string());
+                }
+                self.run(&a, None)
+            }
             "meta_sim" => {
                 let mut extra = vec!["--format".to_string(), "json".into()];
                 if let Some(m) = s("machine") {
@@ -554,6 +585,26 @@ pub fn tools() -> Vec<Value> {
             "annotations": { "readOnlyHint": true },
         }),
         json!({
+            "name": "meta_mutate",
+            "description": "Plant bugs in the spec's own guards, updates, tables and functions, and list the ones its claims do not catch (each with the shortest run that shows the difference). Exit 1 when the score is below `min_score`. Fix survivors by adding claims, never by lowering the score.",
+            "inputSchema": obj(json!({
+                "target": { "type": "string", "description": "Only this machine, decision table or function." },
+                "min_score": { "type": "number", "minimum": 0, "maximum": 100, "description": "Percentage of planted bugs that must be caught (default 100)." },
+                "max_mutants": { "type": "integer", "minimum": 1, "description": "Check at most this many, spread evenly (default 1000)." }
+            }), &[]),
+            "annotations": { "readOnlyHint": true },
+        }),
+        json!({
+            "name": "meta_linearize",
+            "description": "Decide whether a recorded concurrent history (JSON Lines, one call per line) is linearizable with a `machine` as the sequential specification. A failure names the first call that no order explains.",
+            "inputSchema": obj(json!({
+                "history": { "type": "string", "description": "Path to the recorded history." },
+                "machine": { "type": "string", "description": "Machine name, when the spec has several." },
+                "max_configs": { "type": "integer", "minimum": 1, "description": "Search budget; exit 2 (undecided) beyond it." }
+            }), &["history"]),
+            "annotations": { "readOnlyHint": true },
+        }),
+        json!({
             "name": "meta_sim",
             "description": "Run deterministic Monte Carlo simulations of a state machine with optional `reachable` goal observation (`--observe`, `--stop-on-hit`).",
             "inputSchema": obj(json!({
@@ -824,7 +875,9 @@ mod tests {
         assert!(names.contains(&"meta_history"));
         assert!(names.contains(&"meta_sim"));
         assert!(names.contains(&"meta_trace"));
-        assert_eq!(names.len(), 17);
+        assert!(names.contains(&"meta_mutate"));
+        assert!(names.contains(&"meta_linearize"));
+        assert_eq!(names.len(), 19);
     }
 
     #[test]

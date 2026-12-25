@@ -1,0 +1,62 @@
+// Is the real, concurrent shop correct? Record what its clients saw and ask
+// whether any one-at-a-time order of the calls explains it.
+//
+//   meta check     examples/linearizability/shop.meta
+//   meta linearize examples/linearizability/shop.meta examples/linearizability/oversold.jsonl
+//
+// `shop.py` runs real threads and prints the history it observed. With
+// `--broken` it checks the stock and decrements it without holding the lock.
+
+type Units = Int where self in 0..=3
+
+spec shop {
+  tier standard
+
+  req SHOP-001 "Two customers never buy the same unit" {
+    machine Shop {
+      state {
+        stock: Units,
+        sold: Units,
+      }
+
+      init {
+        stock: 3,
+        sold: 0,
+      }
+
+      invariant Conservation {
+        stock + sold == 3
+      }
+
+      // A unit moves exactly when `buy` or `refund` says so.
+      transition OneUnitAtATime {
+        abs(stock - old.stock) <= 1
+      }
+
+      reachable SoldOut {
+        stock == 0
+      }
+
+      action buy() {
+        require stock > 0
+        step {
+          stock = stock - 1
+          sold = sold + 1
+        }
+        ensure stock == old.stock - 1
+      }
+
+      action refund() {
+        require sold > 0
+        step {
+          stock = stock + 1
+          sold = sold - 1
+        }
+        ensure stock == old.stock + 1
+      }
+    }
+
+    run "python3 shop.py --seed 7 | meta linearize shop.meta -" timeout 1m
+      hint "Two threads interfered. Hold the lock from the stock check to the update."
+  }
+}

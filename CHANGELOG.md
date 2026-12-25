@@ -2,6 +2,26 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+Checks for the checks. Ideas from [blood](https://github.com/anomalyco/blood), implemented independently (see [`docs/blood-integration-plan.md`](docs/blood-integration-plan.md)).
+
+### Added
+- **`meta mutate`** plants bugs in a spec's guards, steps, tables, functions and fairness, and lists those its claims do not catch, each with the shortest run that shows the difference. Equivalent mutants are recognised exactly and not counted. `--min-score`, `--target`, `--max-mutants`, `--format json` (`meta-mutation/v1`).
+- **`meta linearize`** decides whether a recorded concurrent history (JSON Lines) is linearizable with a `machine` as the sequential specification, including calls with unknown outcomes. A failure names the first call that no order explains. `--format json` (`meta-linearizability/v1`).
+- **`files … must contain <pattern> at most N times`**: a limit on the total number of matches, for debt that may shrink but not grow.
+- **`files … must have live links`**: relative Markdown links, heading anchors and `#L10` line references must exist.
+- **`files … must have at most N bytes`**.
+- MCP tools `meta_mutate` and `meta_linearize` (19 in total), and matching sections in the `meta-verify` skill.
+- `examples/linearizability`: a threaded shop with and without its lock.
+
+### Changed
+- `meta diff` pairs `at most N` rules whose number changed: a raised limit is `loosened` (breaking), a lowered one `tightened` (non-breaking). Lowering a line limit used to be reported as a removed check.
+
+### Fixed
+- `examples/escrow` now states the rule in its title. Nothing in it said that a dispute freezes the funds; `meta mutate` found the gap.
+- Dead links in the README and the design notes, found by `live links`.
+
 ## [0.3.2] - 2026-12-24
 
 `meta fmt` keeps every pair of parentheses that carries meaning, and `meta diff` sees when one moves.

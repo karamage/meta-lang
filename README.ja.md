@@ -160,7 +160,7 @@ meta mcp install claude-code         # MCP サーバーを .mcp.json に登録�
 
 書き込みは全件成功か全件失敗のどちらかで、読んだソースのハッシュとインデックスファイル自体の両方に対する compare-and-swap、一時ファイルからの rename による原子的な置き換えで行います。`meta contract <file>` はそのファイルの行と依存元を表示し、`meta map` と SessionStart フックはインデックス全体を配信します（大きい場合はカーソル付きで分割）。Workbench には絞り込み可能な **Cognition Index** ビューがあります。
 
-`meta mcp` は stdio で 15 個のツール（`meta_map`・`meta_contract`・`meta_check`・`meta_verify`・`meta_inspect`・`meta_reconcile`・`meta_scan`・`meta_diff`・`meta_history`・`meta_index_overview` / `_plan` / `_update` / `_search` / `_impact` / `_status`）を公開します。すべてのツールは同じ `meta` バイナリを実行するので、`meta_check` の判定は CI や Stop フックの判定と一致します。
+`meta mcp` は stdio で 19 個のツール（`meta_map`・`meta_contract`・`meta_check`・`meta_verify`・`meta_mutate`・`meta_linearize`・`meta_sim`・`meta_trace`・`meta_inspect`・`meta_reconcile`・`meta_scan`・`meta_diff`・`meta_history`・`meta_index_overview` / `_plan` / `_update` / `_search` / `_impact` / `_status`）を公開します。すべてのツールは同じ `meta` バイナリを実行するので、`meta_check` の判定は CI や Stop フックの判定と一致します。
 
 Cognition Index は [AOCI-CODE](https://github.com/aoci-spec/aoci-code) のファイル単位 FRAS の考え方を、meta-lang の決定論的ゲートに合わせて取り込んだものです。AOCI はモデルが書いたマップを MCP ワークフローで管理し、データベーススキーマも索引化します。meta-lang はシンボルとパスによる裏付け検査と 1 行のゲートを加え、各行を仕様内のコンポーネント・ADR・コントラクトと結び付けます。
 
@@ -242,6 +242,46 @@ ESCROW_BUG=1 meta check examples/escrow/escrow.meta --save-failure fail.log.json
 meta trace  examples/escrow/escrow.meta --validate-log fail.log.json   # 外部プロセスなしでオフライン検査
 ```
 
+### 仕様そのものは十分か: `meta mutate`
+
+検証に合格しても、確かめたのは誰かが書いた条件だけです。`meta mutate` は仕様のガード・更新・決定表・関数にわざとバグを埋め込み、それでも `meta verify` が通ってしまうものを一覧にします。
+
+このコマンドは、看板にしていたエスクローの例から穴を見つけました。要求のタイトルは「係争中は資金を凍結する」なのに、凍結を確かめる条件がどこにも書かれていませんでした。
+
+```console
+$ meta mutate examples/escrow/escrow.meta          # 修正前
+SURVIVED Escrow release require  [enum value] examples/escrow/escrow.meta:67
+  - Funded
+  + Disputed
+    after deposit(amount: 100), dispute(), release() reaches { held: 0, status: Released }; the spec does not allow this step
+```
+
+`transition DisputeFreezesFunds { ... }` を 1 つ足すと、このバグは検出されます。元の仕様と動作がまったく同じ変異は、状態グラフ全体を比べて見分け、点数に含めません。`--min-score 90` を付ければ、点数をそのままゲートにできます。
+
+### 並行に動いた本物のシステムは仕様どおりか: `meta linearize`
+
+`bind` は呼び出しを 1 つずつ再生しますが、実際のクライアントの呼び出しは重なります。クライアントが見た結果を 1 行 1 呼び出しの JSON で記録すると、`meta linearize` は「1 つずつ順番に実行した」と説明できる並びがあるかを、`machine` を基準に判定します。
+
+```console
+$ meta linearize examples/linearizability/shop.meta examples/linearizability/oversold.jsonl
+FAIL 7 calls by 5 processes on `Shop`: not linearizable
+  no order of the calls explains line 7 (process dan):
+    buy() → ok
+
+  with every other returned call explained:
+    in { sold: 3, stock: 0 } `require stock > 0` is false, but `buy` was accepted
+
+  ann  buy() → ok, saw { stock: 2 }  ├───┤
+  bob  buy() → ok, saw { stock: 1 }    ├───┤
+  ann  buy() → ok                            ├───────┤
+  bob  buy() → ok                              ├───┤
+  eve  refund() → ?                              ├───────────╌
+  cat  read { stock: 0 }                               ├─┤
+  dan  buy() → ok                                          ├─┤  ◀
+```
+
+タイムアウトした呼び出しは、Jepsen と同じく「開始後のどこかで効いたかもしれないし、効かなかったかもしれない」として扱います。[`shop.py`](examples/linearizability/shop.py) は本物のスレッドを、ロックあり・なし（`--broken`）で動かします。探索は Wing と Gong の方法に Lowe のメモ化を加えたもので、ランダムな履歴 4,000 件で総当たりの結果と一致することをテストしています。
+
 ### 再現可能な型付きトレース・到達目標の観測・名前付きシナリオ
 
 最短 BFS 到達経路や安全性反例を型付き記録（`meta-trace/v1`）や実験的 ITF（ADR-015）として保存し、CI で厳密再生したり、シミュレーション中に乱数列を変えず到達目標を観測したり、仕様内の `scenario` ブロックとして回帰テストに残せます。
@@ -283,7 +323,7 @@ meta trace  examples/scenarios/escrow_scenarios.meta --scenario DisputeFreezesFu
 meta hook install claude-code     # SessionStart / PreToolUse (改ざん防止) / PostToolUse (`--only-new`) / Stop (ゲート強制)
 meta hook install git-pre-commit  # ステージ済みスナップショットで検証する Git pre-commit フックを導入
 meta hook status                  # Claude Code / Git フックの導入状態を確認
-meta mcp install claude-code      # 17 ツールの MCP サーバーを登録（.mcp.json。cursor / vscode / codex / all）
+meta mcp install claude-code      # 19 ツールの MCP サーバーを登録（.mcp.json。cursor / vscode / codex / all）
 meta doctor                       # Git・仕様・meta.lock・waiver 期限・フック・Skills・インデックス・MCP・PATH の健全性診断
 meta doc                          # オフライン内蔵リファレンス
 ```

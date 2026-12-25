@@ -203,7 +203,10 @@ pub fn build(gate: &Gate, spec_rel: &str, root: &Path, raw_file: &str) -> FileCo
                 }
                 CheckKind::Contains { files, .. }
                 | CheckKind::NotContains { files, .. }
+                | CheckKind::MaxMatches { files, .. }
                 | CheckKind::MaxLines { files, .. }
+                | CheckKind::MaxBytes { files, .. }
+                | CheckKind::LiveLinks { files }
                 | CheckKind::AddedLines { files, .. }
                     if files.matches(&file) =>
                 {

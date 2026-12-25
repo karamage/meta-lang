@@ -289,7 +289,14 @@ impl Parser<'_> {
 
     pub(super) fn parse_files_assert(&mut self) -> Option<FilesAssert> {
         if self.eat_kw("contain").is_some() {
-            Some(FilesAssert::Contain(self.parse_value()?))
+            let pattern = self.parse_value()?;
+            if self.eat_kw("at").is_none() {
+                return Some(FilesAssert::Contain(pattern));
+            }
+            self.expect_kw("most")?;
+            let (n, sp) = self.parse_signed_int("a maximum number of matches")?;
+            self.expect_kw("times")?;
+            Some(FilesAssert::MaxMatches(pattern, n, sp))
         } else if self.eat_kw("not").is_some() {
             if self.eat_kw("contain").is_some() {
                 Some(FilesAssert::NotContain(self.parse_value()?))
@@ -332,9 +339,16 @@ impl Parser<'_> {
                 self.expect_kw("imports")?;
                 return Some(FilesAssert::AcyclicImports);
             }
+            if self.eat_kw("live").is_some() {
+                self.expect_kw("links")?;
+                return Some(FilesAssert::LiveLinks);
+            }
             self.expect_kw("at")?;
             self.expect_kw("most")?;
-            let (n, sp) = self.parse_signed_int("a maximum line count")?;
+            let (n, sp) = self.parse_signed_int("a maximum size")?;
+            if self.eat_kw("bytes").is_some() {
+                return Some(FilesAssert::MaxBytes(n, sp));
+            }
             self.expect_kw("lines")?;
             Some(FilesAssert::MaxLines(n, sp))
         } else {
@@ -343,7 +357,7 @@ impl Parser<'_> {
                 Diagnostic::error(
                     "E0022",
                     format!(
-                        "expected `contain`, `not contain`, `not import`, `have acyclic imports`, `have at most N lines` or `be indexed` after `must`, found {}",
+                        "expected `contain`, `not contain`, `not import`, `have acyclic imports`, `have at most N lines`, `have at most N bytes`, `have live links` or `be indexed` after `must`, found {}",
                         tok.kind.describe()
                     ),
                     tok.span,

@@ -130,7 +130,7 @@ pub struct VerifiedMachine {
     /// Distinguishes "no Markov model" (`markov` absent, this absent) from "not analysable".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub markov_withheld: Option<String>,
-    /// Present when the graph has at most [`MAX_DRAWN_STATES`] states.
+    /// Present when the graph has at most [`MAX_DRAWN_STATES`] states, or on request.
     #[serde(skip)]
     pub graph: Option<Box<StateGraph>>,
     #[serde(skip)]
@@ -845,7 +845,8 @@ pub(crate) fn verify_machine_with_trace(
     let (diagram_initial, diagram_terminals, diagram_edges) =
         project_state_diagram(&fields, &ex.states, &ex.adj, &ex.terminal, mac);
     let mcr = &mc;
-    let graph = (ex.states.len() <= MAX_DRAWN_STATES).then(|| {
+    let keep_graph = overrides.keep_graph || ex.states.len() <= MAX_DRAWN_STATES;
+    let graph = keep_graph.then(|| {
         let fields = ex
             .states
             .iter()
@@ -1079,7 +1080,7 @@ fn expr_uses_call(e: &Expr, target: &str) -> bool {
 }
 
 /// Every expression of a machine, for collecting partition thresholds and checking symmetry.
-fn machine_exprs(mac: &MachineDecl) -> Vec<&Expr> {
+pub(super) fn machine_exprs(mac: &MachineDecl) -> Vec<&Expr> {
     let mut out: Vec<&Expr> = Vec::new();
     out.extend(mac.init.iter().map(|(_, e)| e));
     out.extend(mac.invariants.iter().map(|i| &i.expr));

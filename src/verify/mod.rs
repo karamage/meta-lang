@@ -7,10 +7,12 @@ pub mod evidence;
 pub mod fingerprint;
 mod graph;
 pub mod law;
+pub mod linear;
 pub(crate) mod liveness;
 pub(crate) mod ltl;
 pub mod machine;
 pub mod markov;
+pub mod mutate;
 pub(crate) mod symmetry;
 
 use std::time::Instant;
@@ -111,6 +113,8 @@ pub struct VerifyOverrides {
     pub crashes: Option<bool>,
     /// Work budget for the Markov analysis (transition relaxations).
     pub markov_work: Option<u64>,
+    /// Keep the explored graph whatever its size, so two runs can be compared.
+    pub keep_graph: bool,
 }
 
 /// Optional request to extract a concrete typed trace during `meta verify`.

@@ -48,6 +48,14 @@ spec escrow {
         status == Funded leads_to status in [Released, Refunded]
       }
 
+      transition DepositComesFirst {
+        old.status == Open implies status == Funded
+      }
+
+      transition DisputeFreezesFunds {
+        old.status == Disputed implies status in [Disputed, Refunded]
+      }
+
       action deposit(amount: Int where self in [100, 2_500]) {
         require status == Open
         step {
@@ -61,6 +69,7 @@ spec escrow {
         step {
           status = Disputed
         }
+        ensure status == Disputed and held == old.held
       }
 
       action release() {
